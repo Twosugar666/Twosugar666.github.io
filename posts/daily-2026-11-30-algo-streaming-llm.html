@@ -1,0 +1,166 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>学习笔记｜StreamingLLM：别把开头几个 token 当废话扔掉——4 个 attention sink + 滑动窗口把 KV cache 钉在 O(L)，Llama-2-13B 在 PG-19 长文本上 PPL 5158.07→5.40、4M token 稳定，单卡最高 22.2× 加速 · Xuanbo Guo</title>
+  <link rel="stylesheet" href="../assets/style.css" />
+</head>
+<body>
+  <nav class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="../index.html">Xuanbo&nbsp;Guo</a>
+      <div class="nav-links">
+        <a href="../index.html#blog">Blog</a>
+        <button id="theme-toggle" aria-label="切换主题">◐</button>
+      </div>
+    </div>
+  </nav>
+
+  <article class="post-body">
+    <a class="back-link" href="../index.html#blog">← 返回博客列表</a>
+    <h1>学习笔记｜StreamingLLM：别把开头几个 token 当废话扔掉——4 个 attention sink + 滑动窗口把 KV cache 钉在 O(L)，Llama-2-13B 在 PG-19 长文本上 PPL 5158.07→5.40、4M token 稳定，单卡最高 22.2× 加速</h1>
+    <p class="post-meta">2026-11-30 · 收藏夹：算法 / Infra · 学习笔记<br />
+      来源：Guangxuan Xiao、Yuandong Tian、Beidi Chen、Song Han、Mike Lewis（MIT / Meta / CMU / NVIDIA 等，ICLR 2024）· <em>Efficient Streaming Language Models with Attention Sinks</em>（<a href="https://arxiv.org/abs/2309.17453" target="_blank" rel="noopener">arXiv:2309.17453</a>，v1 2023-09-29，v4 2024-04-07）。代码：<a href="https://github.com/mit-han-lab/streaming-llm" target="_blank" rel="noopener">mit-han-lab/streaming-llm</a>。
+      数字按原文 Tables 1–6、Figures 1/3/4/10 抄录；「box 小实验」是本文在 box 上的最小复算，明确不是论文数据。
+      交叉：
+      <a href="daily-2026-10-13-algo-rope.html">RoPE</a>、
+      <a href="daily-2026-10-19-algo-mqa-gqa-mla.html">MQA / GQA / MLA</a>、
+      <a href="daily-2026-10-19-kv-tier-pcp.html">KV cache 分层</a>、
+      <a href="daily-2026-10-22-harness-cache-engineering.html">Cache Engineering</a>、
+      <a href="daily-2026-11-30-frontline-maco-rl.html">今日一线：Maco-RL</a>、
+      <a href="daily-2026-11-30-harness-vsft.html">今日 Harness：vSFT</a>。</p>
+
+    <h2>背景与动机</h2>
+    <p>
+      长对话的推理成本有两条独立的墙：KV cache 随 token 数线性增长，解码延迟跟着涨；而模型的有效上下文有训练窗口限制，超出后质量崩掉。论文把常见应对方式分成三类，并指出各自的硬伤（Figure 1）：
+    </p>
+    <table>
+      <thead><tr><th>方案</th><th>缓存</th><th>复杂度 / 行为</th><th>问题</th></tr></thead>
+      <tbody>
+        <tr><td>Dense Attention</td><td>全部历史 KV</td><td>O(T²) 注意力</td><td>显存无上界；超过预训练长度后质量下降</td></tr>
+        <tr><td>Window Attention</td><td>最近 L 个 token</td><td>每步 O(L)</td><td>一旦把开头 token 挤出缓存，PPL 直接爆掉</td></tr>
+        <tr><td>Sliding Window + Recomputation</td><td>最近 L 个 token，每步重算 KV</td><td>O(TL²)</td><td>质量尚可，但慢到无法实用</td></tr>
+        <tr><td><strong>StreamingLLM</strong></td><td><strong>4 个 sink + 最近 L−4 个 token</strong></td><td>每步 O(L)</td><td>稳定且快；但只保「注意力稳定」，不保长期记忆</td></tr>
+      </tbody>
+    </table>
+    <p>
+      关键观察是 <strong>attention sink</strong>：自回归模型会把大量注意力分数投给最初的几个 token，哪怕它们在语义上无关紧要。原因是 Softmax 要求所有上下文位置的分数和为 1——当当前 query 在附近找不到足够强的匹配时，模型得把「多余的注意力」倒给某处；而开头的 token 几乎被后续所有位置看见，最容易在训练中被学成这个垃圾桶（§3.1、Figure 2）。
+    </p>
+
+    <h2>机制拆解</h2>
+    <h3>① 缓存布局：4 个 sink 钉住注意力分布，其余给滑动窗口</h3>
+    <pre><code># 解码第 t 步的 KV cache（Figure 4）
+cache = KV[0:4]  +  KV[t-L+4 : t]      # x + y = L，默认 x = 4
+         ^attention sinks   ^recent window
+
+做法：
+  1. 预填充阶段保留前 4 个 token 的 K/V，永不被驱逐；
+  2. 之后每生成一个 token，把窗口最旧的 K/V 丢弃，新 K/V 追加；
+  3. dense / window / recompute 三种基线都在这个缓存预算下对比。</code></pre>
+    <p>
+      Table 1 给出了最直接的证据：Llama-2-13B 在第一本 PG-19 书（65K token）上，纯窗口 <code>0+1024</code> 的 PPL 是 <strong>5158.07</strong>；把开头 4 个 token 放回来变成 <code>4+1020</code>（总缓存仍是 1024），PPL 掉到 <strong>5.40</strong>。更狠的是把那 4 个 token 换成四个换行符 <code>4"\n"+1020</code>，PPL 是 <strong>5.60</strong>，几乎一样——起作用的不是语义，而是「绝对位置 + 注意力汇聚点」。
+    </p>
+
+    <h3>② 为什么是 4 个：Table 2 的边际收益曲线</h3>
+    <table>
+      <thead><tr><th>缓存配置（sink + recent）</th><th>Llama-2-7B PPL</th><th>Falcon-7B</th><th>MPT-7B</th><th>Pythia-12B</th></tr></thead>
+      <tbody>
+        <tr><td>0 + 全部窗口（纯窗口）</td><td>3359.95（0+4096）</td><td>17.90（0+2048）</td><td>460.29（0+2048）</td><td>21.62（0+2048）</td></tr>
+        <tr><td>1 sink</td><td>11.88</td><td>12.12</td><td>14.99</td><td>11.95</td></tr>
+        <tr><td>2 sinks</td><td>10.51</td><td>12.12</td><td>15.00</td><td>12.09</td></tr>
+        <tr><td><strong>4 sinks</strong></td><td><strong>9.59</strong></td><td><strong>12.12</strong></td><td><strong>14.99</strong></td><td><strong>12.02</strong></td></tr>
+        <tr><td>8 sinks</td><td>9.54</td><td>12.12</td><td>14.98</td><td>12.09</td></tr>
+      </tbody>
+    </table>
+    <p>
+      1 个 sink 只能部分恢复，2 个仍不够，4 个基本到平台期，8 个几乎不再降（Llama-2-7B 只从 9.59 到 9.54）。所以默认取 4：缓存开销在 L=1024 时只有 <strong>0.39%</strong>。注意 PPL 是在拼接后的 PG-19 测试集 400K token 上算的，Llama-2 缓存 4096、其余模型 2048。
+    </p>
+
+    <h3>③ 位置编码 rebase：用缓存内位置，不用原文绝对位置</h3>
+    <pre><code># §3.3：滚动缓存会让 RoPE / ALiBi 的相对距离失真
+原文位置:  [0, 1, 2, 3, 6, 7, 8, 9]   # 中间的旧 token 已被驱逐
+缓存内位置: [0, 1, 2, 3, 4, 5, 6, 7]   # 解码第 9 个 token 时实际使用的下标
+
+实现要点：
+  - 计算相对距离/位置编码时只看 token 在 rolling cache 里的 index；
+  - 每步对缓存中的 key 做位置变换，避免被驱逐后留下的「跳变」造成 attention score 突变。</code></pre>
+    <p>
+      这一步容易漏：只改缓存布局、不改位置计算，RoPE 模型会在驱逐点看到 &gt;L 的相对距离，产生论文所说的 “jumping bias”。论文同时测了 RoPE 系（Llama-2 / Falcon / Pythia）和 ALiBi 系（MPT），说明这套处理不绑定某一种位置编码。<a href="daily-2026-10-13-algo-rope.html">RoPE 的相对性</a>在固定窗口内成立，一旦窗口滚动就必须显式重算。
+    </p>
+
+    <h3>④ 预训练专用 sink token：从「借用开头」到「指定垃圾桶」</h3>
+    <p>
+      既然模型本来就在找注意力汇聚点，不如训练时就在每个样本开头放一个可学习的 placeholder token。论文用 Pythia-160M 做了对照（batch size 256，其余沿用 Pythia 配置）：带 sink token 的模型在流式设定下只需这一个专用位置就稳定，而无需再依赖多个初始 token；zero sink（零向量化）只能部分缓解。这条路径需要改预训练，和「不改权重、拿来就能用」的默认 StreamingLLM 是两种部署策略。
+    </p>
+
+    <h2>实验：4M token 稳定性与 22.2× 加速</h2>
+    <ul>
+      <li>模型家族覆盖 Llama-2-[7,13,70]B、Falcon-[7,40]B、Pythia-[2.9,6.9,12]B、MPT-[7,30]B，在拼接 PG-19（100 本书）上做语言建模，长度<strong>超过 4M token</strong> 时 PPL 仍稳定（Figure 5；波动来自书籍切换）。</li>
+      <li>StreamEval：每 10 行新信息问一次，答案在 20 行之前，输入接近 <strong>120K token</strong> 时 StreamingLLM 仍保持合理准确率；dense 在预训练长度处 OOM，window 在缓存大小处失效。</li>
+      <li>ARC 多轮问答：把 ARC-Challenge/Easy 的问答串成连续流喂给 Llama-2-Chat，dense 同样 OOM，window 因输入超过缓存而随机输出；StreamingLLM 的 exact match 接近逐条 sample 的基线。</li>
+      <li>效率（Figure 10，单卡 NVIDIA A6000，HuggingFace Transformers，Llama-2-7B / 13B）：相对「滑窗 + 重算」基线，每 token 解码最高 <strong>22.2× 加速</strong>，显存占用与基线同量级。</li>
+    </ul>
+    <p>
+      Table 6 还给了一条反直觉结论：<strong>加大缓存不保证 PPL 更低</strong>。Falcon-7B 在 4+252 / 4+508 / 4+1020 / 4+2044 下是 13.61 / 12.84 / 12.34 / 12.84；MPT-7B 是 14.12 / 14.25 / 14.33 / 14.99。模型并没有充分利用给它的全部上下文，所以「窗口越大越好」在这套框架里不成立——这是容量问题之外的另一堵墙。
+    </p>
+
+    <h2>box 小实验：Softmax 分母与缓存预算的最小复算</h2>
+    <pre><code># 纯 Python（无 numpy），seed 20261130；logits 是 toy，不是论文数据
+=== BOX C: StreamingLLM softmax sink + cache budget ===
+  logits [10.0, 0.0, 0.0, 0.0, 0.0] -> full softmax p0=0.999818 others=[4.5e-05, 4.5e-05, 4.5e-05, 4.5e-05]
+  drop sink -> softmax [0.25, 0.25, 0.25, 0.25] ; mass that left = 0.000182 redistributed
+  0+1024 window PPL 5158.07 vs 4+1020 PPL 5.40 = 955.2x
+  0+4096 window PPL 3359.95 vs 4+4092 PPL 9.59 = 350.4x
+  sink fraction of 4+1020 cache = 4/1024 = 0.39%
+  position jump with rolling cache: prior tokens 0..1023, next token position = 1024 (no recomp)</code></pre>
+    <p>
+      读法：(1) toy logits 里只要有一个位置拿到 10 而其他是 0，它一个人就吃掉 99.98% 的 softmax 质量；把它驱逐后，这点质量被均匀摊给剩下的 4 个位置——这就是窗口注意力“只丢一个 token 就崩”的分母视角；(2) 论文真实数据里 PPL 的差距是 955× / 350×，说明这不是玩具级的数值抖动；(3) 4 个 sink 在 1024 缓存里只占 0.39%，却换回了完整的注意力分布。
+    </p>
+
+    <h2>局限与实践建议</h2>
+    <ul>
+      <li><strong>它不记账忆，只稳注意力</strong>：被驱逐的中间 token 的 KV 真的没了。论文明确说不扩展注意力窗口、不增强长文本记忆能力；要回答 20 行之前的信息可以，要总结整本书不行。<a href="daily-2026-10-22-harness-cache-engineering.html">Cache Engineering</a> 解决的是另一类问题。</li>
+      <li><strong>窗口大小不是越大越好</strong>：Table 6 的 MPT / Falcon 都出现反向变化，调参时要用实际任务的 PPL / 准确率曲线，不要默认拉满。</li>
+      <li><strong>位置编码要做到位</strong>：rebase 是必要条件；实现里漏掉 key 的位置变换，会在驱逐边界出现 score 突跳。<a href="daily-2026-10-13-algo-rope.html">RoPE</a> 与 <a href="daily-2026-10-19-algo-mqa-gqa-mla.html">MQA / GQA / MLA</a> 的缓存形态不同，接入 MLA 这类压缩 KV 时 sink 语义要重新验证。</li>
+      <li><strong>专用 sink token 要重训</strong>：默认方案免微调，但想用 placeholder sink 获得更干净的流式行为，就要在预训练阶段改数据构造。</li>
+      <li>落地顺序建议：先固定缓存预算与 sink 数量（4），再验证位置 rebase 的实现，最后才考虑专用 sink 预训练。今日 <a href="daily-2026-11-30-harness-vsft.html">vSFT</a> 用 FIFO 管语言反馈、<a href="daily-2026-11-30-frontline-maco-rl.html">Maco-RL</a> 用三缓冲管轨迹——三篇的共同结论是<strong>先设计淘汰策略，再谈容量</strong>。</li>
+    </ul>
+
+    <h2>思考题</h2>
+    <details>
+      <summary>1. 为什么窗口注意力只删掉开头一个 token 就崩？</summary>
+      <p>Softmax 的分母要对所有可见位置归一化。开头的 token 被多数后续位置学成 attention sink，承接了「无处安放」的注意力质量；把它驱逐后，这部分质量被重新分配给窗口内的其他位置，注意力分布整体偏移，PPL 可以从个位数跳到几千。Table 1 的 5158.07 vs 5.40 就是这件事的量化结果。</p>
+    </details>
+    <details>
+      <summary>2. 为什么替换成四个换行符也能恢复？</summary>
+      <p>Table 1 的 <code>4"\n"+1020</code> 得到 5.60，与原始四个 token 的 5.40 接近。说明 sink 的作用不来自这些 token 的词义，而来自它们占据的起始位置——模型学到的是「把注意力倒给前几个绝对位置」的结构性偏置。</p>
+    </details>
+    <details>
+      <summary>3. StreamingLLM 与 sliding window with recomputation 的本质差别？</summary>
+      <p>后者每生成一个 token 都用最近 L 个 token 重跑一次前向以重建 KV，复杂度 O(TL²)，质量高但慢；StreamingLLM 保留 4 个 sink 的旧 KV，让注意力分布保持接近正常，之后只需要增量解码，每步 O(L)。Figure 10 的 22.2× 就来自省掉这段重复计算。</p>
+    </details>
+    <details>
+      <summary>4. 为什么不直接把 RoPE 的位置按原文绝对下标算？</summary>
+      <p>因为被驱逐后缓存里的 token 不再连续。Figure 4 附近的例子：原文位置是 [0,1,2,3,6,7,8,9]，缓存内却是 [0..7]。若仍按原文位置算相对距离，RoPE 会在驱逐边界看到远大于窗口的距离，注意力分数出现跳变；StreamingLLM 用缓存内位置并对 key 做位置变换来消除这个 bias。</p>
+    </details>
+    <details>
+      <summary>5. 这和 KV cache 压缩 / 分层是同一个方向吗？</summary>
+      <p>相关但目标不同。<a href="daily-2026-10-19-kv-tier-pcp.html">KV 分层</a>与 <a href="daily-2026-10-19-algo-mqa-gqa-mla.html">MQA/GQA/MLA</a> 优化的是「每 token 的 KV 有多贵、放哪一层」；StreamingLLM 优化的是「哪些 token 的 KV 值得留下」，且明确承认被丢掉的中间信息不会回来。两者可以叠加，但叠加后 sink 的语义要在新缓存结构上重新测。</p>
+    </details>
+
+    <h2>参考链接</h2>
+    <ul>
+      <li><a href="https://arxiv.org/abs/2309.17453" target="_blank" rel="noopener">arXiv:2309.17453 · Efficient Streaming Language Models with Attention Sinks（Xiao / Tian / Chen / Han / Lewis，ICLR 2024）</a> · <a href="https://github.com/mit-han-lab/streaming-llm" target="_blank" rel="noopener">mit-han-lab/streaming-llm</a></li>
+      <li>位置编码背景：<a href="https://arxiv.org/abs/2104.09864" target="_blank" rel="noopener">RoPE（arXiv:2104.09864）</a> · <a href="https://arxiv.org/abs/2108.12409" target="_blank" rel="noopener">ALiBi（arXiv:2108.12409）</a></li>
+      <li>站内：今日 <a href="daily-2026-11-30-frontline-maco-rl.html">一线：Maco-RL</a> · <a href="daily-2026-11-30-harness-vsft.html">Harness：vSFT</a> · <a href="daily-2026-10-13-algo-rope.html">RoPE</a> · <a href="daily-2026-10-19-algo-mqa-gqa-mla.html">MQA / GQA / MLA</a> · <a href="daily-2026-10-19-kv-tier-pcp.html">KV cache 分层</a> · <a href="daily-2026-10-22-harness-cache-engineering.html">Cache Engineering</a></li>
+    </ul>
+  </article>
+
+  <footer>
+    <p>© 2026 Xuanbo Guo · Built with ♥ and hosted on GitHub Pages</p>
+  </footer>
+
+  <script src="../assets/main.js"></script>
+</body>
+</html>

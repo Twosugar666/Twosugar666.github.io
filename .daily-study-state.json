@@ -1090,6 +1090,27 @@
     "source": "algo",
     "topic": "Swin Transformer 经典注意力变体深度讲解（Ze Liu/Yutong Lin 共同一作 + Yue Cao/Han Hu/Yixuan Wei/Zheng Zhang/Stephen Lin/Baining Guo，MSRA，arXiv:2103.14030 v1 2021-03-25/v2 2021-08-17，ICCV 2021）：ViT 全局注意力对 patch 数 hw 二次且只有单一分辨率特征图，Swin 用固定窗口局部注意力 + 层级下采样解决。式(1) Ω(MSA)=4hwC²+2(hw)²C，式(2) Ω(W-MSA)=4hwC+2M²hwC（M=7 默认，d=32/head，MLP α=4，忽略 SoftMax）；patch 4×4，Stage1 H/4×W/4，patch merging 2×2 拼接 4C→线性投影 2C，token 每阶段÷4，输出 H/4、H/8、H/16、H/32。式(3) W-MSA 与 SW-MSA 交替，窗口起点平移 (⌊M/2⌋,⌊M/2⌋) 建立跨窗口连接；朴素移位窗口数 (⌈h/M⌉+1)²（2×2→3×3 为2.25×），cyclic shift 朝左上循环平移 + attention mask 屏蔽不相邻子窗口，把 batched window 压回 ⌈h/M⌉×⌈w/M⌉，算完 reverse。式(4) SoftMax(QKᵀ/√d+B)V，相对位置偏置 B∈R^{M²×M²} 用小表 B̂∈R^{(2M−1)×(2M−1)} 参数化（M=7 时169 vs 2401），可双三次插值迁移窗口大小；再加绝对位置 embedding top-1 +0.4% 但 COCO −0.2 box/mask AP、ADE20K −0.6 mIoU。变体 Swin-T/S/B/L：C=96/96/128/192、层数 {2,2,6,2}/{2,2,18,2}/…。Table1：Swin-T 29M/4.5G/755.2img/s/81.3 vs DeiT-S 22M/4.6G/940.4/79.8（+1.5pp）；Swin-B 88M/15.4G/278.1/83.3 vs DeiT-B 86M/17.5G/292.3/81.8；22K 预训练 Swin-L 384² 197M/103.9G/42.1/87.3。COCO test-dev HTC++ 多尺度 58.7 box AP/51.1 mask AP（+2.7/+2.6 vs 前 SOTA），无多尺度 57.7/50.2；ADE20K val Swin-L+UperNet 53.5 mIoU（vs SETR 50.3，模型 234M vs 308M）；Cascade Mask R-CNN 换 backbone Swin-T 比 ResNet-50 +3.4~4.2 box AP、比 DeiT-S +2.5 box/+2.3 mask AP 且 15.3 vs 10.4 FPS；Swin-S ADE20K 49.3 vs DeiT-S 44.0。Table4 消融：w/o shifting 80.2/47.7/41.5/43.3 vs shifted 81.3/50.5/43.7/46.1；no pos 80.1/49.2/42.6/43.8、abs pos 80.5/49.0/42.4/43.2、rel pos 81.3/50.5/43.7/46.1。Table5 V100：cyclic S1–S4 MSA 3.0/1.9/1.3/1.0ms，架构 755/437/278 FPS；naive sliding 122.5ms/183/109/77 FPS，kernel sliding 7.6ms/488/283/187，padding 670/371/236，不移位 770/444/280；cyclic 相对 padding +13%/18%/18%，相对 naive 架构 4.1×/4.0×/3.6×，模块级 40.8×/2.5×（S1）到7.6×/1.8×（S4）；移位本身只损约2%吞吐。局限：局部性假设、M 是主旋钮、实现决定真实速度、不直接适用 1D LLM 上下文。box 纯 Python（h=w=56,C=96,M=7）：Ω(MSA)=2.004G vs Ω(W-MSA)=0.031G（65.25×），规则窗口64、朴素移位81(1.2656×)、cyclic 64，偏置表169 vs 2401(14.21×)",
     "file": "posts/daily-2026-11-27-algo-swin-transformer.html"
+  },
+    {
+    "date": "2026-11-30",
+    "domain": "rl agent infra",
+    "source": "frontline",
+    "topic": "Maco-RL / Mixed-Task RL（Jiacheng Zhang、Qixing Zhou 共同一作 + Haiyang Wang et al.，中科院自动化所 + 华为，arXiv:2611.34703 v1 11-25）：一个策略同时训代码修复 / 终端 / 办公自动化 / 特性开发四类任务，S2 边训边扩池加新任务。配额异步 rollout：每批 4 类各 8 实例共 32 实例×8 rollouts=256 轨迹，混批对冲 policy lag（轮转时相邻 Claw 更新间夹 3 次其他任务更新，V_{n−1} 轨迹 + 熵 step16 冲高 → Claw reward step25=0、step28 结束）；慢任务多分并发 slot。Tri-Buffer：初始 8 次全失败进 Frontier、至少一次成功进 Reinforcement、旧阶段进 History，配额 20/60/20%，R 权重 w=exp(−(p̂−0.25)²/(2·0.25²)) 峰值在「低但非零」成功率，History 空时 Frontier 有效占 25%。S1+S2 数据 11086+10452=21538 条。Table1 Overall：Qwen3.5-27B 43.6→54.2(S1)→60.1(S2)、Qwen3.8-27B 61.4→67.0(+5.7)，Claw-Anything 64.6 全表最高但前沿模型两列取自第三方榜单。FeatureBench 82.66% 合格实例初始 0/8；step25 TBS 42.87% vs Vanilla 39.78%（+3.09pp，95%CI [−2.21,8.51]）；Claw 数据效率峰值 80.3 vs 76.5。box 纯 Python 复算高斯权重与配额（seed 20261130）。",
+    "file": "posts/daily-2026-11-30-frontline-maco-rl.html"
+  },
+    {
+    "date": "2026-11-30",
+    "domain": "harness agent",
+    "source": "harness",
+    "topic": "vSFT / verbally Supervised Fine-Tuning（Qishuai Wen、Rui Chen 项目 lead et al.，AMAP Alibaba Group + 深圳 Loop Area Institute + 同济 + 上交 + Independent Researcher，arXiv:2611.34440 v1 11-25，github.com/AMAP-ML/vSFT）：测试时 agent / supervisor / hypernetwork 三角色闭环；条件 c=(p,F,M)，θ⊕h_phi(c) 生成 rank-8 LoRA 挂在 MLP down-proj（W'=W+αBA），成功即返回，失败让 supervisor 产 skill + reflection 并 FIFO_B 更新 M；T=10。离线 meta-training 从成功 vRL 轨迹造 (c,(x,o≤s,a<s),a_s) 三元组，条件只给超网络、agent 上下文不含反馈；421M 可训练参数、lr 4e-6。Table2/3 Qwen3-4B：ALFWorld Avg. Reflexion 78.8 / GRPO 84.0 / vSFT 92.7（+13.9 / +8.7）、WebShop SR 30.80 / 44.20 / 49.00（+18.2 / +4.8）；one-trial 只有 64.7 / 24.45。成本：rollouts 10712/284160=3.8%、86533/926720=9.3%；训练 623→54h（−91%）；推理 592→608s（+3%），LoRA 生成 61s / 加载 4s。Table4 换 supervisor 后 WebShop SR 49.00~56.00；Fig7 TIES-Merging 单 adapter 的 held-out 优于 one-trial，10-trial 上界 96.4/97.0/59.8/55.0。局限：hypernetwork 仍是外挂、adapter 任务级、正文未给 B。box：FIFO B=3 演示、r=8 在 4096×4096 上 65536 参数（0.391%）。",
+    "file": "posts/daily-2026-11-30-harness-vsft.html"
+  },
+    {
+    "date": "2026-11-30",
+    "domain": "algo infra",
+    "source": "algo",
+    "topic": "StreamingLLM / attention sink 经典机制深度讲解（Guangxuan Xiao、Yuandong Tian、Beidi Chen、Song Han、Mike Lewis，MIT / Meta AI / CMU / NVIDIA，arXiv:2309.17453 v1 2023-09-29 / v4 2024-04-07，ICLR 2024）：自回归 LLM 把多余注意力倒给开头 token（softmax 分母 + 初始位置对所有后续可见），窗口注意力驱逐它们就崩。方案：KV cache 固定为 4 个 sink + 最近 L−4，滚动驱逐；位置编码用缓存内下标而非原文下标（原文 [0,1,2,3,6,7,8,9] → 缓存 [0..7]），消除 RoPE jumping bias；可选预训练 placeholder sink token（Pythia-160M、batch 256）。Table1 Llama-2-13B 0+1024 PPL 5158.07→4+1020 5.40、4 个换行替换 5.60；Table2 sink 1/2/4/8 的 Llama-2-7B PPL 11.88/10.51/9.59/9.54，4 个够用、占 1024 缓存 0.39%。Llama-2/Falcon/Pythia/MPT 7B~70B 稳定建模 4M+ token；StreamEval 120K 仍可用；单卡 A6000 相对滑窗重算最高 22.2× 加速；Table6 cache 加大 PPL 非单调（MPT-7B 14.12→14.99）。局限：只稳注意力不保长期记忆、专用 sink 要重训。box：toy softmax logits [10,0,0,0,0] 的 p0=0.999818，驱逐后 0.25/0.25/0.25/0.25。",
+    "file": "posts/daily-2026-11-30-algo-streaming-llm.html"
   }
   ]
 }

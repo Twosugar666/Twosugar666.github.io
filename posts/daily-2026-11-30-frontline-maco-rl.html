@@ -1,0 +1,189 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>一线追踪｜Maco-RL：四类任务一起训、边训边加新任务——配额异步 rollout + Tri-Buffer 三缓冲，Qwen3.5-27B Overall 43.6→60.1、Qwen3.8-27B 61.4→67.0 · Xuanbo Guo</title>
+  <link rel="stylesheet" href="../assets/style.css" />
+</head>
+<body>
+  <nav class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="../index.html">Xuanbo&nbsp;Guo</a>
+      <div class="nav-links">
+        <a href="../index.html#blog">Blog</a>
+        <button id="theme-toggle" aria-label="切换主题">◐</button>
+      </div>
+    </div>
+  </nav>
+
+  <article class="post-body">
+    <a class="back-link" href="../index.html#blog">← 返回博客列表</a>
+    <h1>一线追踪｜Maco-RL：四类任务一起训、边训边加新任务——配额异步 rollout + Tri-Buffer 三缓冲，Qwen3.5-27B Overall 43.6→60.1、Qwen3.8-27B 61.4→67.0</h1>
+    <p class="post-meta">2026-11-30 · 收藏夹：RL / Agent / Infra · 一线追踪<br />
+      主来源：Jiacheng Zhang、Qixing Zhou（共同一作）、Haiyang Wang、Qipeng Gu、Shuzhe Wu、Feiyang Pan、Lue Fan、Dandan Tu、Zhaoxiang Zhang（中国科学院自动化研究所 / 华为技术有限公司）· <em>Maco-RL: Scaling Agent Capabilities with Mixed-Task Reinforcement Learning</em>（<a href="https://arxiv.org/abs/2611.34703" target="_blank" rel="noopener">arXiv:2611.34703</a>，v1 2026-11-25）。
+      所有论文数字按原文 Figures 1–8、Tables 1–3 抄录；「box 小实验」为本文在 box 上写的最小复算，明确不是论文数据。
+      交叉：
+      <a href="daily-2026-09-16-algo-grpo.html">GRPO</a>、
+      <a href="daily-2026-09-04-algo-dapo.html">DAPO</a>、
+      <a href="daily-2026-11-20-frontline-reverse-curriculum.html">Depth Before Breadth</a>、
+      <a href="daily-2026-11-27-frontline-splice-options.html">SPLICE</a>、
+      <a href="daily-2026-11-25-frontline-arc-rollout-control.html">ARC</a>、
+      <a href="daily-2026-11-23-frontline-crossenv.html">CrossEnv</a>。</p>
+
+    <h2>背景与动机</h2>
+    <p>
+      前面几篇一线追踪都在救「单任务 RL 没信号」：<a href="daily-2026-11-27-frontline-splice-options.html">SPLICE</a> 在全失败组插短选项，<a href="daily-2026-11-20-frontline-reverse-curriculum.html">Depth Before Breadth</a> 把长程拆成能力区内外的课程，<a href="daily-2026-11-25-frontline-arc-rollout-control.html">ARC</a> 在 rollout 调度层早停续跑。Maco-RL 换了一个轴：<strong>不再为每个领域训一个专家，而是一个策略同时吃四类任务，并且训练期间还能往里加新任务</strong>。
+    </p>
+    <ul>
+      <li>四类任务：代码修复（SWE-bench 风格）、终端操作（Terminal-Bench 风格）、办公自动化（Claw 风格）、<strong>特性开发</strong>（从产品需求文档跨多文件实现完整 feature，CodeWorld / FeatureBench 1.1 风格）。</li>
+      <li>作者把真实训练节奏写进设定：agentic RL 往往持续数周到数月，中途会拿到新数据和新任务类型。所以采用两阶段增量训练——S1 训前三类，S2 从 S1 checkpoint 继续，扩充旧任务池并加入特性开发。</li>
+      <li>难点不是「能不能混着训」，而是三件事同时稳住：<strong>异构 rollout 长度下的异步训练稳定性</strong>、<strong>rollout 算力怎么分</strong>、<strong>加新任务时旧能力别丢</strong>。</li>
+    </ul>
+
+    <h2>机制拆解</h2>
+    <h3>① 异步 rollout + 每任务配额：混合批次进，按版本丢弃过期轨迹</h3>
+    <pre><code># Maco-RL 训练框架（§3.2）
+rollout workers: 各自从本任务池采样 → 轨迹写入 shared rollout buffer
+learner:         用 fixed per-task instance quota 组装 mixed batch
+                 ⇒ 每个 update 都含全部任务类型（不是任务轮转）
+
+staleness:   周期性同步 rollout policy ← learner
+             丢弃 policy-version lag 超过阈值的轨迹
+throughput:  给 rollout 更慢的任务分配更多并发 slot，让「供给」对齐「配额」</code></pre>
+    <p>
+      一个反直觉的点是<strong>为什么坚持混批而不是任务轮转</strong>。作者说异步执行下，控制 policy drift 比缓解任务目标冲突更关键：任务轮转时，同一个任务相邻两次更新之间会被其他三个任务的更新插进来（Figure 6a），再叠加 rollout 模型落后一个版本（V<sub>n−1</sub> 的轨迹），一次版本差就足以让工具调用与交互模式明显漂移。混批（每批 4 类各 8 个实例，共 32 实例 × 8 rollouts = 256 轨迹）让每个任务的信号互相抵消这种漂移。
+    </p>
+
+    <h3>② Tri-Buffer Sampling：把采样预算显式切成前沿 / 强化 / 历史</h3>
+    <p>
+      新实例先做 K=8 次初始 rollout：全失败进 <strong>Frontier Buffer</strong>，至少一次成功进 <strong>Reinforcement Buffer</strong>；旧阶段的实例留在 <strong>History Buffer</strong>。三个固定配额 α<sub>F</sub> + α<sub>R</sub> + α<sub>H</sub> = 1，实验里取 <strong>20% / 60% / 20%</strong>。
+    </p>
+    <pre><code># 强化缓冲的采样权重（式 1），μ = θ = 0.25，偏向「低但非零」成功率
+w(x) = exp( − (p̂(x) − μ)² / (2 θ²) )
+P_R(x) = w(x) / Σ_{y∈R} w(y)
+
+Frontier:  连续多组全失败 → 暂停采样；冷却期后恢复；首次成功后永久移到 R
+History:   均匀采样，用当前策略重新 rollout，保旧能力</code></pre>
+    <p>
+      设计意图很明确：稀疏奖励下反复采全失败组只会烧掉没有 GRPO 优势的算力，但如果完全不采又会丢掉探索。固定配额把「探索 / 巩固 / 回放」变成可控旋钮，而不是让采样比例随数据分布自己漂移。当 History 为空时，Frontier 的有效占比变成 0.2/(0.2+0.6) = <strong>25%</strong>（原文 §4.3 直接写了这个数）。
+    </p>
+
+    <h3>③ S2 的数据账：新增 10,452 条，旧池 11,086 条全留</h3>
+    <table>
+      <thead><tr><th>环境</th><th>S1 实例数</th><th>S1 rollout 占比</th><th>S2 新增实例</th><th>S2 rollout 占比</th></tr></thead>
+      <tbody>
+        <tr><td>Claw-Anything</td><td>3,800</td><td>17.5%</td><td>1,546</td><td>5.0%</td></tr>
+        <tr><td>SWE</td><td>4,772</td><td>50.0%</td><td>3,013</td><td>32.5%</td></tr>
+        <tr><td>TMax（终端）</td><td>2,514</td><td>32.5%</td><td>2,789</td><td>27.5%</td></tr>
+        <tr><td>CodeWorld（特性开发）</td><td>—</td><td>—</td><td>3,104</td><td>35.0%</td></tr>
+        <tr><td><strong>合计</strong></td><td><strong>11,086</strong></td><td>100%</td><td><strong>10,452</strong></td><td>100%</td></tr>
+      </tbody>
+    </table>
+    <p>
+      S2 的实际池子是 10,452 新增 + 11,086 保留 = <strong>21,538 条</strong>（保留的进 History Buffer）。注意 rollout 占比与实例占比刻意不同：S1 的 SWE 占 43% 实例却拿 50% 算力，S2 新任务 CodeWorld 只有 30% 实例却拿 35% 算力——这就是「给慢任务更多并发 slot」的落地形态。
+    </p>
+
+    <h2>实验：五个基准、两个基座</h2>
+    <p>
+      RL 训练基于 verl（<a href="https://arxiv.org/abs/2409.19256" target="_blank" rel="noopener">HybridFlow / verl</a>），优势估计用 <a href="https://aclanthology.org/2024.acl-long.662/" target="_blank" rel="noopener">RLOO</a>（不是 <a href="daily-2026-09-16-algo-grpo.html">GRPO</a>），每实例 8 条 rollout、每次策略更新 256 条轨迹；环境跑在 Kubernetes 管理的 Docker 容器里。Overall 是五项指标的未加权平均：Claw-Eval Pass3、FeatureBench Tests Passed，以及另外三项的 Pass@1。
+    </p>
+    <table>
+      <thead><tr><th>模型（Table 1，%）</th><th>Claw-Eval Pass3</th><th>Claw-Anything Pass@1</th><th>Terminal-Bench 2.1 Pass@1</th><th>SWE-bench V. Pass@1</th><th>FeatureBench Resolved</th><th>FeatureBench Tests Passed</th><th>Overall</th></tr></thead>
+      <tbody>
+        <tr><td>Qwen3.5-27B</td><td>60.2</td><td>12.0</td><td>40.5</td><td>67.4</td><td>3.0</td><td>37.9</td><td>43.6</td></tr>
+        <tr><td>Maco-RL-3.5（S1）</td><td>71.4</td><td>51.3</td><td>52.4</td><td>67.0</td><td>6.0</td><td>28.6</td><td>54.2</td></tr>
+        <tr><td><strong>Maco-RL-3.5（S2）</strong></td><td>73.3</td><td><strong>64.6</strong></td><td>54.3</td><td>68.6</td><td>6.0</td><td>39.9</td><td><strong>60.1</strong></td></tr>
+        <tr><td>Qwen3.6-27B</td><td>68.3</td><td>14.2</td><td>56.2</td><td>71.2</td><td>4.0</td><td>39.0</td><td>49.8</td></tr>
+        <tr><td>Qwen3.8-27B</td><td>71.4</td><td>46.0</td><td>68.9</td><td>70.2</td><td>9.0</td><td>50.3</td><td>61.4</td></tr>
+        <tr><td><strong>Maco-RL-3.8</strong></td><td><strong>74.5</strong></td><td>55.2</td><td><strong>72.3</strong></td><td><strong>79.0</strong></td><td><strong>12.0</strong></td><td><strong>54.2</strong></td><td><strong>67.0</strong></td></tr>
+        <tr><td>Claude-Opus-5 (high)</td><td>73.9</td><td>34.7</td><td>87.6<sup>†</sup></td><td>97.0<sup>‡</sup></td><td>40.0</td><td>67.2</td><td>72.1</td></tr>
+      </tbody>
+    </table>
+    <p>
+      † Terminal-Bench 2.1 取自 Artificial Analysis；‡ SWE-bench Verified 取自 Vals AI；其余为作者自评。Overall 是 Claw-Eval Pass3、FeatureBench Tests Passed 与另外三项 Pass@1 的<strong>未加权平均</strong>，不含 Resolved 那一列。
+    </p>
+    <ul>
+      <li>纯 RL 后训练：Qwen3.5-27B Overall <strong>43.6 → 54.2（S1）→ 60.1（S2）</strong>，两段各 +10.6 / +5.9；S2 的 60.1 已超过 Qwen3.6-27B 的 49.8。</li>
+      <li>换更强基座 Qwen3.8-27B：61.4 → <strong>67.0</strong>，五项全部上涨，+5.7 pp；Figure 1(a) 的总体 pass rate 让 27B 模型站到了若干更大模型的水平。</li>
+      <li>Maco-RL-3.5（S2）的 Claw-Anything 64.6% 是 Table 1 全部模型里最高的，超过 Claude-Opus-5 的 34.7%——但要注意这是作者自评，SWE-bench / Terminal-Bench 两列的前沿模型分数直接取自 Vals AI / Artificial Analysis 榜单，<strong>并非同一评测设置</strong>，横向比较要打折。</li>
+    </ul>
+
+    <h3>消融 1：混批 vs 单任务专家，轮转更新会 reward collapse</h3>
+    <ul>
+      <li>Figure 1(b)：相同总策略更新预算下，联合训练的平均 Pass@1 高于三个独立单任务专家的总和；以 Claw 为目标域做数据效率对照，相同累计 Claw 实例下峰值 Claw-Eval Pass@1 是 <strong>80.3%（混合）vs 76.5%（单任务）</strong>，+3.8 pp，起点 68.9%。</li>
+      <li>Figure 7：S2 里把混批换成任务轮转，Claw 训练 reward 在 <strong>step 25 掉到 0.00</strong>，token entropy 在 step 16 冲高后骤降，运行在 step 28 直接结束；混批则在熵下降的同时保持 reward 稳定。这是「异步 + 版本滞后 + 任务轮转」三者叠加的实证代价。</li>
+    </ul>
+
+    <h3>消融 2：TBS 不等于「多探索」，反而省算力</h3>
+    <p>
+      特性开发任务里有 <strong>82.66%</strong> 的合格实例在初始筛选中八次 rollout 全失败。Vanilla 均匀采样会把大量预算花在这些零奖励组上；TBS 把 History 为空时的探索配额压到 25%，把更多容量给「偶尔成功、还没稳定」的实例。
+    </p>
+    <ul>
+      <li>Figure 8(a)：step 25 的 FeatureBench Tests Passed 是 <strong>42.87%（TBS）vs 39.78%（Vanilla）</strong>，+3.09 pp，但任务配对的 95% 置信区间是 <strong>[−2.21, 8.51]</strong>——作者自己标了不显著，读的时候别当成确定性结论。</li>
+      <li>Figure 8(b)：Vanilla 从筛选到 step 25 新解出 33 个原本未解出的实例，TBS 只解出 15 个，但性能反而更高；TBS 的探索没停，后面几个区间（1–9 / 10–17 / 18–25）新解出 2 / 6 / 7 个，<strong>后期反而更多</strong>，说明巩固部分掌握的实例会反过来帮它攻下原先解不出的题。</li>
+    </ul>
+
+    <h2>box 小实验：三缓冲权重与配额的最小复算</h2>
+    <pre><code># 纯 Python（无 numpy），seed 20261130；数字不是论文数据
+mu = theta = 0.25 ; w(p) = exp(-(p-mu)^2 / (2*theta^2))
+  p_hat=0.000  w=0.60653   (0 成功 → Frontier，不进 R 的分布)
+  p_hat=0.125  w=0.88250   P_R=0.33485
+  p_hat=0.250  w=1.00000   P_R=0.37944   ← 峰值在「低但非零」
+  p_hat=0.500  w=0.60653   P_R=0.23014
+  p_hat=0.750  w=0.13534   P_R=0.05135
+  p_hat=1.000  w=0.01111   P_R=0.00422   ← 已学会的几乎不再采样
+frontier effective quota when history empty = 0.2/(0.2+0.6) = 0.2500
+S1+S2 unique instance pool = 11086+10452 = 21538
+overall 43.6 → 54.2 → 60.1 = +10.6 then +5.9 (total +16.5)
+Qwen3.8 61.4 → 67.0 = +5.6 (按原表未四舍五入值为 +5.7)</code></pre>
+    <p>
+      读法：(1) 高斯权重在 p̂=μ=0.25 处取峰值，p̂=1.0 的权重只有 0.011、归一化后 0.42%——「已经会了」的实例几乎不再被强化缓冲抽到；(2) p̂=0 的实例按设计根本不进 R，它留在 Frontier 吃 20% 固定配额；(3) 置信区间那一栏提醒我们，TBS 的收益在这些小样本实验中是方向性的，不是统计显著的。
+    </p>
+
+    <h2>局限与实践建议</h2>
+    <ul>
+      <li><strong>评测混用来源</strong>：Table 1 里前沿模型的两项分数来自第三方榜单，其余为作者自评；跨行比较 Overall 只能当参考，同基座前后对比才是可信信号。</li>
+      <li><strong>成本口径不清</strong>：没有给出与单任务专家同算力下的完整 wall-clock 账，Figure 1(b) 只按 cumulative policy updates 对齐；异步流水线里「更新次数」和「真实时间」并不等价——<a href="daily-2026-11-25-frontline-arc-rollout-control.html">ARC</a> 那篇就专门处理了 rollout 时长差异。</li>
+      <li><strong>Claw 没用 TBS</strong>：因为它的部分奖励在成功阈值以下也能产生组内差异，所以仍用均匀采样；TBS 的收益证据主要来自特性开发这一种任务，跨任务 generality 尚未验证。</li>
+      <li>落地顺序建议：先把 rollout 时长按任务分开统计、确认配额能凑齐 → 再上混批和版本滞后丢弃 → 最后才调 α<sub>F</sub>/α<sub>R</sub>/α<sub>H</sub>；直接跳到三缓冲调参，遇到的是 <a href="daily-2026-09-04-algo-dapo.html">DAPO</a> 式零方差组与 <a href="daily-2026-11-23-frontline-crossenv.html">CrossEnv</a> 式跨环境对齐都解释不了的失败。</li>
+    </ul>
+
+    <h2>思考题</h2>
+    <details>
+      <summary>1. 为什么混批能降低异步下的 policy drift，而任务轮转不能？</summary>
+      <p>异步系统里 rollout 模型落后训练模型一个版本 V<sub>n−1</sub>→V<sub>n</sub>。任务轮转时，某个任务的相邻两次更新之间夹了三次其他任务的更新（Figure 6a），共享模型的工具调用方式已经被别的数据改写，再用 V<sub>n−1</sub> 的轨迹更新就会放大偏差；实验里表现为 entropy 在 step 16 冲高、Claw reward 在 step 25 归零。混批让每个 batch 都含四类任务的信号，Claw 的梯度能对冲其他任务带来的交互模式变化，把「一个版本的滞后」压回可控范围。</p>
+    </details>
+    <details>
+      <summary>2. TBS 给全失败实例留 20% 配额，为什么不是浪费？</summary>
+      <p>因为「当前全失败」不等于「永远不可解」。Figure 8(b) 显示 TBS 在后期区间（18–25 步）新解出 7 个实例，比早期 1–9 步的 2 个还多；巩固部分掌握的实例会改变策略分布，反过来带来新的探索成功。但这条证据不强：FeatureBench 的 95% CI 跨零，而且 Vanilla 新解出的绝对数量（33）反而更多，只是没能转化成等价的基准分数。</p>
+    </details>
+    <details>
+      <summary>3. 强化缓冲为什么用高斯权重而不是「成功率越高越学」？</summary>
+      <p>目标是「把偶尔成功变成稳定能力」，不是重复练已经会的题。式 (1) 的权重在 p̂=μ=0.25 处取峰值，p̂=1.0 时衰减到 0.011（box 复算归一化后仅 0.42%）。这与 <a href="daily-2026-11-20-frontline-reverse-curriculum.html">Depth Before Breadth</a> 的「近边界集」是同一类思路：把算力压在能力边界上；区别是这里用最近一组 rollout 的成功率估计边界，那篇用前缀能力区的概率。</p>
+    </details>
+    <details>
+      <summary>4. Maco-RL 与单任务专家 + 蒸馏的路线差异在哪？</summary>
+      <p>论文明确把 MixRL 定义为「不训独立专家、也不要额外蒸馏阶段」：一个共享策略直接跨域联合优化，新任务来了就扩池继续训。传统路线是各域训专家再蒸馏回一个模型（可参考 <a href="daily-2026-10-20-algo-knowledge-distillation.html">知识蒸馏</a>），多一次对齐成本；Maco-RL 的代价是必须用配额和混批把跨域干扰摁住，否则就是 Figure 7 的 reward collapse。它和 <a href="daily-2026-11-23-frontline-crossenv.html">CrossEnv</a> 的差别也在粒度：CrossEnv 合成跨服务的单条长程任务，Maco-RL 是多个独立任务域共用一份权重。</p>
+    </details>
+    <details>
+      <summary>5. 这篇与今日另外两篇有什么共同的方法论？</summary>
+      <p>Maco-RL 把算力显式配额化（哪些历史留、哪些前沿探索），今日 <a href="daily-2026-11-30-harness-vsft.html">vSFT</a> 把上下文显式配额化（FIFO 只留最近 B 条反馈并编译进权重），<a href="daily-2026-11-30-algo-streaming-llm.html">StreamingLLM</a> 把 KV cache 显式配额化（4 个 sink + 最近窗口）。三者都在回答同一个工程问题：<strong>预算有限时，哪些状态该常驻、哪些该淘汰、淘汰依据是什么</strong>——只是作用对象分别是轨迹、语言反馈和 token KV。</p>
+    </details>
+
+    <h2>参考链接</h2>
+    <ul>
+      <li><a href="https://arxiv.org/abs/2611.34703" target="_blank" rel="noopener">arXiv:2611.34703 · Maco-RL: Scaling Agent Capabilities with Mixed-Task Reinforcement Learning（Zhang / Zhou 共同一作 et al.，中科院自动化所 + 华为，v1 2026-11-25）</a></li>
+      <li>训练框架：<a href="https://arxiv.org/abs/2409.19256" target="_blank" rel="noopener">HybridFlow / verl（arXiv:2409.19256）</a> · <a href="https://aclanthology.org/2024.acl-long.662/" target="_blank" rel="noopener">RLOO（Back to Basics, ACL 2024）</a></li>
+      <li>方法背景：<a href="https://arxiv.org/abs/2402.03300" target="_blank" rel="noopener">GRPO / DeepSeekMath（arXiv:2402.03300）</a> · <a href="https://arxiv.org/abs/2503.14476" target="_blank" rel="noopener">DAPO（arXiv:2503.14476）</a> · <a href="https://arxiv.org/abs/2310.06770" target="_blank" rel="noopener">SWE-bench（arXiv:2310.06770）</a></li>
+      <li>站内：今日 <a href="daily-2026-11-30-harness-vsft.html">Harness：vSFT</a> · <a href="daily-2026-11-30-algo-streaming-llm.html">算法：StreamingLLM</a> · <a href="daily-2026-11-27-frontline-splice-options.html">SPLICE</a> · <a href="daily-2026-11-25-frontline-arc-rollout-control.html">ARC</a></li>
+    </ul>
+  </article>
+
+  <footer>
+    <p>© 2026 Xuanbo Guo · Built with ♥ and hosted on GitHub Pages</p>
+  </footer>
+
+  <script src="../assets/main.js"></script>
+</body>
+</html>

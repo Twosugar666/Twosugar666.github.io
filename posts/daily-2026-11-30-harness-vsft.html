@@ -1,0 +1,200 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>学习笔记｜vSFT：把 supervisor 的自然语言反馈编译成 LoRA 权重——测试时闭环内化 skill / reflection，Qwen3-4B 在 ALFWorld 92.7%（比 GRPO +8.7）、WebShop 49.0%（比 Reflexion +18.2），rollout 预算只用 3.8% / 9.3% · Xuanbo Guo</title>
+  <link rel="stylesheet" href="../assets/style.css" />
+</head>
+<body>
+  <nav class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="../index.html">Xuanbo&nbsp;Guo</a>
+      <div class="nav-links">
+        <a href="../index.html#blog">Blog</a>
+        <button id="theme-toggle" aria-label="切换主题">◐</button>
+      </div>
+    </div>
+  </nav>
+
+  <article class="post-body">
+    <a class="back-link" href="../index.html#blog">← 返回博客列表</a>
+    <h1>学习笔记｜vSFT：把 supervisor 的自然语言反馈编译成 LoRA 权重——测试时闭环内化 skill / reflection，Qwen3-4B 在 ALFWorld 92.7%（比 GRPO +8.7）、WebShop 49.0%（比 Reflexion +18.2），rollout 预算只用 3.8% / 9.3%</h1>
+    <p class="post-meta">2026-11-30 · 收藏夹：Harness / Agent · 学习笔记<br />
+      主来源：Qishuai Wen、Rui Chen（项目 lead）、Haiwen Li、Zhiyuan Huang、Qiwen Gu、Bingjie Gao、Geng Li、Jing Tang、Xiangxiang Chu、Chun-Guang Li（AMAP, Alibaba Group / Shenzhen Loop Area Institute / 同济大学 / 上海交通大学 / Independent Researcher）· <em>vSFT: Learning to Verbally Tune Agents at Test Time</em>（<a href="https://arxiv.org/abs/2611.34440" target="_blank" rel="noopener">arXiv:2611.34440</a>，v1 2026-11-25，PDF 页眉 11-26）。代码：<a href="https://github.com/AMAP-ML/vSFT" target="_blank" rel="noopener">github.com/AMAP-ML/vSFT</a>。
+      数字按原文 Tables 1–8、Figures 4–8 与附录 B 抄录；「box 小实验」是本文在 box 上的最小复算，明确不是论文数据。
+      交叉：
+      <a href="daily-2026-11-30-frontline-maco-rl.html">今日一线：Maco-RL</a>、
+      <a href="daily-2026-10-21-algo-lora.html">LoRA</a>、
+      <a href="daily-2026-10-20-algo-knowledge-distillation.html">知识蒸馏</a>、
+      <a href="daily-2026-09-07-harness-compaction.html">Context Compaction</a>、
+      <a href="daily-2026-11-27-frontline-splice-options.html">SPLICE</a>、
+      <a href="daily-2026-11-20-frontline-reverse-curriculum.html">Depth Before Breadth</a>。</p>
+
+    <h2>背景与动机</h2>
+    <p>
+      前面几篇一线追踪都在想办法从<strong>失败轨迹</strong>里榨出信号：<a href="daily-2026-11-27-frontline-splice-options.html">SPLICE</a> 在全失败组插短选项，<a href="daily-2026-11-20-frontline-reverse-curriculum.html">Depth Before Breadth</a> 把任务拆进能力区。vSFT 问的是另一个问题：既然 supervisor（可以是更强的闭源模型）能用自然语言说清「你错在哪、下次怎么做」，为什么不把这段话<strong>直接写进权重</strong>，而要塞回上下文里重复读？
+    </p>
+    <p>
+      论文把现有 agent 适配方法按四个性质排成一张表（Table 1）：on-policy（测试时从自己的 rollout 学）、in-parameter（进参数而不是进上下文）、dense feedback（自然语言稠密反馈）、w/o backprop（测试时不需要反向传播）。SFT 缺 on-policy，RL 缺 dense feedback，<a href="daily-2026-10-20-algo-knowledge-distillation.html">OPD</a> 缺 w/o backprop，Reflexion 式 vRL 缺 in-parameter；vSFT 是唯一四项全占的。
+    </p>
+    <table>
+      <thead><tr><th>方法</th><th>On-policy</th><th>In-parameter</th><th>Dense feedback</th><th>W/o backprop</th></tr></thead>
+      <tbody>
+        <tr><td>SFT</td><td>✗</td><td>✓</td><td>✓</td><td>✗</td></tr>
+        <tr><td>RL</td><td>✓</td><td>✓</td><td>✗</td><td>✗</td></tr>
+        <tr><td>OPD</td><td>✓</td><td>✓</td><td>✓</td><td>✗</td></tr>
+        <tr><td>vRL / Reflexion</td><td>✓</td><td>✗</td><td>✓</td><td>✓</td></tr>
+        <tr><td><strong>vSFT</strong></td><td><strong>✓</strong></td><td><strong>✓</strong></td><td><strong>✓</strong></td><td><strong>✓</strong></td></tr>
+      </tbody>
+    </table>
+    <p>
+      工程上的动机同样直白：RL 的 GRPO 类方法要在测试时为每题采多条轨迹，rollout 很贵；把反馈留在上下文里则会让 prompt 越滚越长，而 <a href="daily-2026-09-07-harness-compaction.html">压缩</a>又可能丢掉关键约束。vSFT 把「反馈 → 权重」这一步做成一个离线训好的、测试时只做前向的 hypernetwork，相当于给 agent 装了一条<strong> fast weights 写入通道</strong>。
+    </p>
+
+    <h2>机制拆解</h2>
+    <h3>① 闭环：agent、supervisor、hypernetwork 三个角色</h3>
+    <pre><code># Algorithm 1（§3.1，简化为纯文本）
+M(0) = ∅ ; p = system prompt ; F = few-shot examples
+for t in 0 .. T-1:
+    c(t) = (p, F, M(t))                 # 要「内化」的文本条件
+    θ(t) = θ ⊕ h_phi(c(t))              # 超网络生成 LoRA，挂到冻结的 agent 上
+    τ(t) = rollout(π_θ(t), x)            # 只跑一条，不像 GRPO 一次采一组
+    if success: return τ(t)
+    z(t) = S(p, x, τ(t), x~, τ~, M(t))   # supervisor 诊断失败，产出 skill + reflection
+    M(t+1) = FIFO_B(M(t), z(t))         # 只保留最近 B 条反馈
+
+# 权重更新（式 6–7）
+{A_k, B_k} = h_phi(c)                   # k in Ω，Ω 为目标权重矩阵集合
+W_k' = W_k + α B_k A_k                  # A_k in R^(r×d_in), B_k in R^(d_out×r)</code></pre>
+    <p>
+      两个细节决定它和「把反馈贴进 prompt」的区别：第一，条件 <code>c(t)</code> 只喂给 hypernetwork，<strong>agent 的上下文里始终没有这段反馈</strong>，因此不会随 trial 累积膨胀；第二，agent 的预训练参数 θ 全程冻结，变化只发生在每次生成的临时 adapter 上——失败就换一个 adapter 再试，成功即返回。
+    </p>
+
+    <h3>② 反馈本体：skill 是可复用程序知识，reflection 是当前错题诊断</h3>
+    <p>
+      supervisor 的每条输出 <code>z</code> 由两部分组成：<strong>skill</strong> 编码可跨任务迁移的操作流程，<strong>reflection</strong> 解释这次轨迹具体错在哪。两者一起进 FIFO 队列 <code>M</code>；队列容量 B 是超参数，正文 Algorithm 1 列出但未给出具体取值，所以本文不猜。试验设置里每任务最多 <strong>T=10</strong> 次 trial。
+    </p>
+
+    <h3>③ 离线 meta-training：学的不是「 adapted model」，而是「how to adapt」</h3>
+    <pre><code># §3.2：从成功的 vRL 轨迹里造三元组
+D = { (c_i, q_i^s, a_i^s) | τ_i in T_succ, s = 1..s_i }
+    q_i^s = (x_i, o_i&lt;=s, a_i&lt;s)      # 任务指令 + 交互历史（前缀）
+    c_i  = (p, F, M_i)                # 条件，仅给 hypernetwork
+
+L(phi) = - (1/|T_succ|) Σ_i (1/s_i) Σ_s log π_(θ⊕h_phi(c_i))(a_i^s | q_i^s)
+# 只有 phi 可训练；hypernetwork 用 Doc-to-LoRA 架构与预训练权重初始化</code></pre>
+    <p>
+      训练数据来自 Reflexion 框架下收集的成功轨迹：把条件从 agent 上下文里拿掉、只给 hypernetwork，让它生成的 adapter 能复现「原本靠 in-context 特权信息才能做出的动作」。这一步用的是标准交叉熵，不需要在线 reward、advantage 或 policy-ratio clipping；直接拿预训练 hypernetwork 不用 meta-training 的成功率接近 0（论文脚注 6）。实现上它是 <strong>421M 可训练参数</strong>，生成 <strong>rank-8</strong> LoRA 作用在 MLP down-projection，微调学习率 <strong>4×10<sup>−6</sup></strong>。
+    </p>
+
+    <h2>实验：两个 agent 基准，一个 4B 基座</h2>
+    <p>
+      基座统一为 Qwen3-4B-Instruct-2507（简写 Qwen3-4B），supervisor 默认也是它自己；带 † 的变体把 supervisor 换成 Qwen-Plus-2507，带 ‡ 的连数据收集时的 agent 也换成 Qwen-Plus。ALFWorld 报 seen / unseen 两个验证 split 的六类任务与总体成功率，WebShop 报平均 task score 与 success rate（SR）。
+    </p>
+    <table>
+      <thead><tr><th>ALFWorld（Table 2，Qwen3-4B，%）</th><th>Seen Overall</th><th>Unseen Overall</th><th>Avg.</th></tr></thead>
+      <tbody>
+        <tr><td>ReAct</td><td>63.6</td><td>50.7</td><td>57.2</td></tr>
+        <tr><td>Reflexion</td><td>82.1</td><td>75.4</td><td>78.8</td></tr>
+        <tr><td>GRPO</td><td>81.4</td><td>86.6</td><td>84.0</td></tr>
+        <tr><td>GiGPO</td><td>80.0</td><td>71.6</td><td>75.8</td></tr>
+        <tr><td><strong>vSFT</strong></td><td><strong>92.9</strong></td><td><strong>92.5</strong></td><td><strong>92.7</strong></td></tr>
+        <tr><td>vSFT†（Qwen-Plus supervisor）</td><td>96.4</td><td>97.0</td><td>96.7</td></tr>
+        <tr><td>vSFT‡（Qwen-Plus 收数据 + 当 supervisor）</td><td>99.3</td><td>100.0</td><td>99.7</td></tr>
+      </tbody>
+    </table>
+    <table>
+      <thead><tr><th>WebShop（Table 3，Qwen3-4B）</th><th>Score</th><th>SR (%)</th></tr></thead>
+      <tbody>
+        <tr><td>ReAct</td><td>40.74</td><td>18.80</td></tr>
+        <tr><td>Reflexion</td><td>59.65</td><td>30.80</td></tr>
+        <tr><td>GRPO</td><td>65.83</td><td>44.20</td></tr>
+        <tr><td>GiGPO</td><td>67.13</td><td>50.00</td></tr>
+        <tr><td><strong>vSFT</strong></td><td><strong>73.55</strong></td><td><strong>49.00</strong></td></tr>
+        <tr><td>vSFT†</td><td>82.19</td><td>59.80</td></tr>
+      </tbody>
+    </table>
+    <ul>
+      <li>默认 vSFT 比 Reflexion 高 <strong>13.9 pp（ALFWorld Avg.）/ 18.2 pp（WebShop SR）</strong>；比 GRPO 高 <strong>8.7 / 4.8 pp</strong>。注意 WebShop 上 GiGPO 的 SR 是 50.00，高于 vSFT 的 49.00——论文强调的是 vs GRPO / Reflexion，横向比较要按行读全表。</li>
+      <li>只跑一次 trial 的 vSFT 反而更差（ALFWorld Avg. 64.7、WebShop SR 24.45），说明收益来自<strong>「失败 → 诊断 → 换 adapter」的迭代</strong>，而不是初始 system prompt 内化那一步。</li>
+      <li> supervisor 换成 Qwen3.8-Max 时 WebShop SR 从 49.00 升到 53.00，GPT-5.6-Terra 到 55.40，GLM-5.1 到 56.00（Table 4）——反馈质量是这套 harness 的天花板。</li>
+    </ul>
+
+    <h3>成本账：rollout 3.8% / 9.3%，训练时间 −91%</h3>
+    <table>
+      <thead><tr><th>口径</th><th>GRPO / Reflexion</th><th>vSFT</th><th>结论</th></tr></thead>
+      <tbody>
+        <tr><td>数据收集 rollouts（ALFWorld）</td><td>284,160</td><td>10,712</td><td>3.8%</td></tr>
+        <tr><td>数据收集 rollouts（WebShop）</td><td>926,720</td><td>86,533</td><td>9.3%</td></tr>
+        <tr><td>训练时间（ALFWorld，单卡 RTX 6000D 84 GB）</td><td>623 h</td><td>54 h</td><td>−91%</td></tr>
+        <tr><td>推理时间（ALFWorld seen，单卡 RTX 4090 48 GB）</td><td>Reflexion 592 s</td><td>608 s</td><td>+3%；LoRA 生成 61 s、加载 4 s</td></tr>
+      </tbody>
+    </table>
+    <p>
+      省的是<strong>训练期 rollout 与在线反向</strong>，不是推理期延迟：vSFT 每次 trial 要生成并加载一个 adapter，单卡上比 Reflexion 慢 3%。论文也明确说它优化的是行为引导而非推理效率。训练时间那一行按原文口径为 623→54 h；附录逐项列出的是 GRPO 62 h/epoch×10、vSFT 9 h/epoch×5 + 8 h 数据收集，取整后略有出入。
+    </p>
+
+    <h2>box 小实验：FIFO 窗口与 rank-8 参数账的最小复算</h2>
+    <pre><code># 纯 Python，seed 20261130；不是论文数据（B=3 与 d=4096 为演示取值）
+=== BOX B: vSFT FIFO memory + LoRA rank budget ===
+  trial 0: feedback=skill1  memory=['skill1']
+  trial 1: feedback=refl1   memory=['skill1', 'refl1']
+  trial 2: feedback=skill2  memory=['skill1', 'refl1', 'skill2']
+  trial 3: feedback=refl2   memory=['refl1', 'skill2', 'refl2']
+  trial 4: feedback=skill3  memory=['skill2', 'refl2', 'skill3']
+  LoRA r=8 on 4096x4096: A=32768 B=32768 params=65536 (0.391% of full)
+  hypernetwork 421M params >> per-task adapter 65536 params, generated no backprop at test time
+  rollout budget: ALF 10712/284160 = 3.77% ; WebShop 86533/926720 = 9.34%
+  train time 623 -> 54 h = 91.3% reduction</code></pre>
+    <p>
+      读法：(1) FIFO 让条件文本长度有上界——第 3 次 trial 时最早的 <code>skill1</code> 被挤出去，这是它相对「把反思不断 append 到 prompt」的核心工程差异；(2) rank-8 在 4096×4096 的演示矩阵上只有 65,536 个参数（0.391%），与 421M 的 hypernetwork 形成鲜明分工——重参数在离线，轻适配在在线；(3) 3.77% / 9.34% 这两个比例与正文所说的 4% / 10% 一致，是论文自报 rollout 数直接相除的结果。
+    </p>
+
+    <h2>局限与实践建议</h2>
+    <ul>
+      <li><strong>hypernetwork 仍是外挂</strong>：论文结论直言目前 generator 与 agent 是两个独立组件，探索「自己生成 fast weights 的原生自改进模型」是未来工作；部署时要额外维护一个 421M 模型。</li>
+      <li><strong>adapter 是任务级、临时的</strong>：默认每个失败任务生成自己的 LoRA。Figure 7 试了用加权 TIES-Merging 把多个 adapter 合成一个，held-out split 上仍明显好于 one-trial 基线，但离 10-trial 上界（ALFWorld seen 96.4 / unseen 97.0、WebShop test 59.8 / eval 55.0）有距离。</li>
+      <li><strong>supervisor 依赖强</strong>：Table 4 里同一个 WebShop 任务，换 supervisor 的 SR 从 49.00 到 56.00；如果 supervisor 给不出高质量 skill/reflection，闭环大概率只是在反复生成噪声 adapter。</li>
+      <li><strong>正文没写死 B</strong>：Algorithm 1 把 FIFO 容量列为超参数但没给数值，复现时要看代码或附录；别把本文 box 里的 B=3 当成论文设置。</li>
+      <li>落地顺序建议：先固定 supervisor 与条件模板、确认它能稳定产出可执行 skill → 再调 trial 上限 T 与 FIFO 容量 → 最后考虑 LoRA merging。<a href="daily-2026-11-30-frontline-maco-rl.html">Maco-RL</a> 的教训同样适用：<strong>预算配额比"多试几次"更值得先设计</strong>。</li>
+    </ul>
+
+    <h2>思考题</h2>
+    <details>
+      <summary>1. 为什么 vSFT 的测试时适配不需要反向传播？</summary>
+      <p>因为反向传播被挪到了离线 meta-training：那时用成功轨迹的监督动作训练 hypernetwork 的参数 φ，让它学会「看到一段自然语言条件就输出一个能把 agent 往那些动作上推的 LoRA」。测试时只剩一次前向 h_phi(c)，产出 A、B 两个低秩因子并用 W+αBA 挂到冻结权重上，不需要 next-token 分布，也不需要梯度，因此 supervisor 可以是闭源 API 模型。</p>
+    </details>
+    <details>
+      <summary>2. 反馈进权重相比进上下文，到底省了什么？</summary>
+      <p>省的是上下文长度和注意力负担。Reflexion 把 skill/reflection 追加到 prompt，trial 越多前缀越长，而且每条新轨迹都要重新 attend 这些文本；<a href="daily-2026-09-07-harness-compaction.html">Context Compaction</a> 试图压掉历史，但可能把未完成约束一起压掉。vSFT 里条件只给 hypernetwork，agent 看到的上下文始终是任务指令 + 当前交互历史，内化结果以 65,536 级参数的 adapter 形式存在。</p>
+    </details>
+    <details>
+      <summary>3. 为什么 one-trial vSFT 比完整 vSFT 差这么多？</summary>
+      <p>Table 2 里 one-trial Avg. 只有 64.7，完整版 92.7。初始 LoRA 只内化了 system prompt 和 few-shot 示例，相当于「把提示词写进权重」；真正的增益来自失败后 supervisor 诊断、FIFO 更新条件、重新生成 adapter 的循环。WebShop 同理：24.45 → 49.00。</p>
+    </details>
+    <details>
+      <summary>4. 这与 <a href="daily-2026-10-21-algo-lora.html">LoRA</a> / <a href="daily-2026-10-20-algo-knowledge-distillation.html">知识蒸馏</a> 的关系是什么？</summary>
+      <p>LoRA 提供低秩更新的参数形式，知识蒸馏提供「把外部信号内化进学生」的视角；vSFT 的特殊之处在于信号是自然语言、由 hypernetwork 翻译成 adapter，且发生在测试时。它像 OPD 的扩展，但不需要 next-token 分布，也不需要反向传播。</p>
+    </details>
+    <details>
+      <summary>5. 与今日另两篇的共同线索是什么？</summary>
+      <p>今日 <a href="daily-2026-11-30-frontline-maco-rl.html">Maco-RL</a> 给轨迹分三缓冲配额，<a href="daily-2026-11-30-algo-streaming-llm.html">StreamingLLM</a> 给 KV cache 只留 4 个 sink + 最近窗口，vSFT 给反馈只留最近 B 条并写进权重：三者都在回答「状态有限时，什么该常驻、什么该淘汰、淘汰依据是什么」，只是作用对象分别是轨迹、token KV 和语言反馈。</p>
+    </details>
+
+    <h2>参考链接</h2>
+    <ul>
+      <li><a href="https://arxiv.org/abs/2611.34440" target="_blank" rel="noopener">arXiv:2611.34440 · vSFT: Learning to Verbally Tune Agents at Test Time（Wen / Chen et al.，AMAP Alibaba Group 等，v1 2026-11-25）</a> · <a href="https://github.com/AMAP-ML/vSFT" target="_blank" rel="noopener">GitHub: AMAP-ML/vSFT</a></li>
+      <li>方法背景：<a href="https://arxiv.org/abs/2303.11366" target="_blank" rel="noopener">Reflexion（arXiv:2303.11366）</a> · <a href="https://arxiv.org/abs/2402.03300" target="_blank" rel="noopener">GRPO / DeepSeekMath（arXiv:2402.03300）</a> · <a href="https://arxiv.org/abs/2106.09685" target="_blank" rel="noopener">LoRA（arXiv:2106.09685）</a> · <a href="https://arxiv.org/abs/2306.01708" target="_blank" rel="noopener">TIES-Merging（arXiv:2306.01708）</a></li>
+      <li>基准：<a href="https://arxiv.org/abs/2010.03768" target="_blank" rel="noopener">ALFWorld（arXiv:2010.03768）</a> · <a href="https://arxiv.org/abs/2207.01206" target="_blank" rel="noopener">WebShop（arXiv:2207.01206）</a></li>
+      <li>站内：今日 <a href="daily-2026-11-30-frontline-maco-rl.html">一线：Maco-RL</a> · <a href="daily-2026-11-30-algo-streaming-llm.html">算法：StreamingLLM</a> · <a href="daily-2026-10-21-algo-lora.html">LoRA</a> · <a href="daily-2026-09-07-harness-compaction.html">Context Compaction</a> · <a href="daily-2026-11-27-frontline-splice-options.html">SPLICE</a></li>
+    </ul>
+  </article>
+
+  <footer>
+    <p>© 2026 Xuanbo Guo · Built with ♥ and hosted on GitHub Pages</p>
+  </footer>
+
+  <script src="../assets/main.js"></script>
+</body>
+</html>
