@@ -1,0 +1,206 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>学习笔记｜直接寻址注意力：把「上下文里搜索」换成「符号位查表」——2^d_k 个 cell、O(d_k+d_v) 读取，1,694 FLOPs/token 对 softmax 2,137,344，512 对联想回忆两者都是 1.000 · Xuanbo Guo</title>
+  <link rel="stylesheet" href="../assets/style.css" />
+</head>
+<body>
+  <nav class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="../index.html">Xuanbo&nbsp;Guo</a>
+      <div class="nav-links">
+        <a href="../index.html#blog">Blog</a>
+        <button id="theme-toggle" aria-label="切换主题">◐</button>
+      </div>
+    </div>
+  </nav>
+
+  <article class="post-body">
+    <a class="back-link" href="../index.html#blog">← 返回博客列表</a>
+    <h1>学习笔记｜直接寻址注意力：把「上下文里搜索」换成「符号位查表」——2^d_k 个 cell、O(d_k+d_v) 读取，1,694 FLOPs/token 对 softmax 2,137,344，512 对联想回忆两者都是 1.000</h1>
+    <p class="post-meta">2026-12-01 · 收藏夹：算法 / Infra · 学习笔记<br />
+      来源：Simon Dennis、Rivaan Patil、Hao Guo、Kevin Shabahang（论文机构栏仅标注 i14，联系邮箱 @i14.ai；未给更细的机构说明）· <em>Direct access attention: associative recall at a fraction of the compute of softmax, linear attention and state-space models</em>（<a href="https://arxiv.org/abs/2611.38402" target="_blank" rel="noopener">arXiv:2611.38402</a>，cs.LG，v1 2026-11-28，21 页，Preprint）。<br />
+      表中 FLOPs、准确率与位分配数字均来自论文 Table 1 / 2 / 3 与正文；「box 小验证」为本文用纯 Python 对因式分解、代价公式与容量阈值做的实算，不是论文的实验结果。<br />
+      交叉：
+      <a href="daily-2026-09-09-algo-attention.html">注意力机制基础</a>、
+      <a href="daily-2026-10-08-algo-flashattention.html">FlashAttention</a>、
+      <a href="daily-2026-10-19-algo-mqa-gqa-mla.html">MQA / GQA / MLA</a>、
+      <a href="daily-2026-11-26-algo-mamba-selective-ssm.html">Mamba / 选择性 SSM</a>、
+      <a href="daily-2026-11-30-algo-streaming-llm.html">StreamingLLM</a>、
+      <a href="daily-2026-12-01-frontline-js2-agentic-serving.html">今日一线：JS²</a>、
+      <a href="daily-2026-12-01-harness-model-driven-context.html">今日 Harness：模型自管上下文</a>。</p>
+
+    <h2>背景与动机</h2>
+    <p>
+      注意力机制一直在两个极端之间摆动。Softmax attention 把每个 key–value 对单独留着，读取时拿 query 和所有 key 比一遍：容量强，但每生成一个 token 要看完整上下文，代价 O(T(d<sub>k</sub>+d<sub>v</sub>))。线性注意力把所有对叠加进一个固定宽度的矩阵，读取时只做一次收缩：O(d<sub>k</sub>d<sub>v</sub>)、与 T 无关，但能分开保存的关联只有 O(d<sub>k</sub>) 量级。选择性状态空间模型（<a href="daily-2026-11-26-algo-mamba-selective-ssm.html">Mamba</a>）同样常数代价，但容量受状态宽度所限。
+    </p>
+    <p>
+      这篇论文提出第三条路：<strong>direct access attention（直接寻址注意力）</strong>——不做上下文搜索，而是用<strong>一个可学习的整数查表</strong>。每个 token 先投影成 d<sub>k</sub> 维 code，取其符号模式，直接选中 2<sup>d<sub>k</sub></sup> 个记忆单元中的一个，把 value 写进去；query 用相同符号模式一次取出。读取成本变成 O(d<sub>k</sub>+d<sub>v</sub>)，与上下文长度无关；可区分的位置数从线性变成指数。代价是要为 2<sup>d<sub>k</sub></sup> × d<sub>v</sub> 个数留空间：d<sub>k</sub>=12、d<sub>v</sub>=32 时每头 131,072 个数，d<sub>k</sub>=24 会涨到 5.37 亿。
+    </p>
+
+    <h2>机制拆解</h2>
+    <h3>① 写入与读取：符号位就是地址</h3>
+    <table>
+      <thead><tr><th>阶段</th><th>操作</th><th>复杂度 / 说明</th></tr></thead>
+      <tbody>
+        <tr><td>编码</td><td>z = W<sub>K</sub>x，取 sign(z) ∈ {±1}<sup>d<sub>k</sub></sup></td><td>d<sub>k</sub> 维投影 + d<sub>k</sub> 次符号测试</td></tr>
+        <tr><td>写入</td><td>把 value 加到该 cell；cell 记占用计数</td><td>同一 cell 多值相加，读取时除以计数</td></tr>
+        <tr><td>读取</td><td>query 的符号位拼成整数索引，一次 gather</td><td>O(d<sub>k</sub>+d<sub>v</sub>)，与 T 无关</td></tr>
+        <tr><td>表大小</td><td>每头 2<sup>d<sub>k</sub></sup> × d<sub>v</sub> 个数</td><td>用空间换搜索：d<sub>k</sub>=12、d<sub>v</sub>=32 → 131,072 / 头</td></tr>
+      </tbody>
+    </table>
+    <p>
+      论文的 Figure 1 给了 d<sub>k</sub>=3 的具体例子：cue「quartz」的 code z=(+0.9, −0.4, +0.7)，符号模式 101，对应第 5 号 cell；value「lantern」写在这里，同符号的 query 直接按 5 号索引取回。关键在于<strong>地址是学出来的，不是随机哈希</strong>：Reformer 式固定哈希不随任务调整，而这里的 W<sub>K</sub> 会被梯度推动，让「该记住谁」和「查哪个格子」对齐。
+    </p>
+
+    <h3>② 可微训练：2<sup>d<sub>k</sub></sup> 项的 softmax 拆成 d<sub>k</sub> 个独立比特</h3>
+    <p>
+      直接取符号在训练时不可导。论文的技巧是：完整 codebook 包含所有 ±1 模式，于是「对所有 cell 做 softmax」可以因式分解。令第 j 位的概率 p<sub>j</sub> = σ(2z<sub>j</sub>)，则某个 cell 的概率是各比特概率的乘积；读取值 = 各比特因子的乘积之和，如下图。这样<strong>不需要构造 2<sup>d<sub>k</sub></sup> × d<sub>v</sub> 的表也能算出梯度</strong>：d<sub>k</sub>=12 时，原本 4,096 项的和变成 12 项乘积。
+    </p>
+    <pre><code># 可微读（训练）：p_j = sigmoid(2 z_j)
+read_soft(q) = Σ_{cell ∈ {±1}^{d_k}} [ Π_j p_j^{bit_j} (1-p_j)^{1-bit_j} ] · V[cell]
+
+# 编译读（推理）：地址收敛到单一 cell 后
+addr  = Σ_j (1 if z_j &gt; 0 else 0) &lt;&lt; (d_k - 1 - j)
+read_compiled(q) = V[addr] / count[addr]
+
+两者在地址熵 → 0 时是同一个函数；交叉熵本身不保证这一点，
+故在可微读准确率超过 0.9 后追加地址熵惩罚（β=1），此后一直开启。</code></pre>
+    <p>
+      这里区分了两个失败模式：论文附录称 <strong>coincidence</strong>（query 是否选中 key 写过的 cell，决定答案对不对，可由可微读看到）与 <strong>commitment</strong>（地址是否把概率质量集中到一个 cell，决定「编译成整数读」会不会改变答案，只能从两条读路径的差看到）。交叉熵会让任务误差先降下来，但地址仍可能摊在多个 cell 上；熵惩罚是让「训练时的软读」与「推理时的硬读」对齐的关键一步。
+    </p>
+
+    <h3>③ 代价与容量：把乘积换成和</h3>
+    <table>
+      <thead><tr><th>机制</th><th>可区分容量</th><th>解码 FLOPs/token（注意力路径）</th><th>状态</th><th>T=112</th><th>T=65,536</th></tr></thead>
+      <tbody>
+        <tr><td>Softmax</td><td>O(min(T, 2^(c·H·2^d<sub>k</sub>)))</td><td>O(T·H(d<sub>k</sub>+d<sub>v</sub>))</td><td>O(T·H(d<sub>k</sub>+d<sub>v</sub>))</td><td>216,832</td><td>126,877,696</td></tr>
+        <tr><td>滑窗（w=8）</td><td>O(w)</td><td>O(w·H(d<sub>k</sub>+d<sub>v</sub>))</td><td>同左</td><td>15,488</td><td>15,488</td></tr>
+        <tr><td>线性注意力</td><td>O(Hd<sub>k</sub>)</td><td>O(Hd<sub>k</sub>d<sub>v</sub>)</td><td>同左</td><td>16,896</td><td>16,896</td></tr>
+        <tr><td>选择性 SSM</td><td>无标准闭式界</td><td>O(d<sub>in</sub>d<sub>st</sub>)</td><td>同左</td><td>54,912</td><td>54,912</td></tr>
+        <tr><td><strong>直接寻址</strong></td><td><strong>O(H·2<sup>d<sub>k</sub></sup>)</strong></td><td><strong>O(H(d<sub>k</sub>+d<sub>v</sub>))</strong></td><td><strong>O(H·2<sup>d<sub>k</sub></sup>d<sub>v</sub>)</strong></td><td><strong>1,694</strong></td><td><strong>1,694</strong></td></tr>
+      </tbody>
+    </table>
+    <p>
+      这是论文 Table 1，条件为 H=22 头、d<sub>k</sub>=12、d<sub>v</sub>=32、窗口 w=8，SSM 用 d<sub>in</sub>=528、d<sub>st</sub>=16；四种注意力式机制的参数量相同。最直观的一行对比：线性注意力每头要做 d<sub>k</sub>d<sub>v</sub>=768 次乘加，直接寻址只要 d<sub>k</sub>+2d<sub>v</sub>+1=77 次操作——<strong>把两个宽度的乘积，换成了两个宽度的和</strong>。在 512 对、1,104 上下文 token 时，softmax 要 2,137,344 FLOPs/token，直接寻址恒为 1,694，相差约 1,262×。
+    </p>
+
+    <h3>④ 实验：一层模型、匹配参数、联想回忆</h3>
+    <p>
+      任务是 in-context associative recall：每个 episode 写入 N 个 cue→entity 绑定，问一句「这个 cue 对应哪个 entity」，答案从 512 个 entity 里选，随机绑定所以无法靠记忆蒙对。所有注意力式臂用同样参数量（N=256 时 511,104 个注意力参数、全模型 1,735,932），22 头、d<sub>k</sub>=12、d<sub>v</sub>=32，训练 30,000 步、batch 64、AdamW、seed 0，每 4,096 个答案 token 算一次准确率，随机基线 1/512=0.002。
+    </p>
+    <table>
+      <thead><tr><th>机制</th><th>N=8</th><th>16</th><th>32</th><th>64</th><th>128</th><th>256</th><th>512</th></tr></thead>
+      <tbody>
+        <tr><td>Softmax</td><td>1.000</td><td>1.000</td><td>1.000</td><td>1.000</td><td>1.000</td><td>1.000</td><td>1.000</td></tr>
+        <tr><td>滑窗 softmax</td><td>0.003</td><td>0.002</td><td>0.002</td><td>0.002</td><td>0.002</td><td>0.002</td><td>0.002</td></tr>
+        <tr><td>线性注意力</td><td>1.000</td><td>1.000</td><td>1.000</td><td>1.000</td><td>0.993</td><td>0.652</td><td>0.340</td></tr>
+        <tr><td>选择性 SSM（Mamba）</td><td>1.000</td><td>0.991</td><td>0.991</td><td>0.002</td><td>0.002</td><td>0.002</td><td>0.001</td></tr>
+        <tr><td><strong>直接寻址（编译读）</strong></td><td>1.000</td><td>1.000</td><td>1.000</td><td>1.000</td><td>1.000</td><td>1.000</td><td>1.000</td></tr>
+      </tbody>
+    </table>
+    <p>
+      直接寻址在所有任务规模上都是 1.000，且与可微读到小数点后三位一致；softmax 同样满分但要付出随 T 增长的代价。线性注意力的跌落点恰好落在容量界附近：H·d<sub>k</sub>=264，而任务里每个 token 都会写一次外积，T=2N+80，N=64 时 T=208 仍在界内、N=128 时 T=336 越界，准确率随即从 0.993 掉到 0.652。 Selective SSM 在 64 对以后就到随机水平；把状态宽度加大到参数量对齐后，N=64 也只有 0.613。
+    </p>
+
+    <h3>⑤ 位预算怎么分：不是均分最优</h3>
+    <p>
+      固定 24 个地址比特、8 个头，不同分配方式在<strong>参数量和解码代价完全相同</strong>的情况下给出截然不同的结果（Table 2）：
+    </p>
+    <table>
+      <thead><tr><th>分配</th><th>cell 总数</th><th>N=32（软读 / 编译读）</th><th>N=64（软读 / 编译读）</th></tr></thead>
+      <tbody>
+        <tr><td>8 × 3</td><td>64</td><td>0.983 / 0.901</td><td>0.912 / <strong>0.485</strong></td></tr>
+        <tr><td>4×4 + 4×2</td><td>80</td><td>0.995 / 0.994</td><td>0.948 / 0.899</td></tr>
+        <tr><td>4×5 + 4×1</td><td>136</td><td>1.000 / 1.000</td><td>0.991 / 0.987</td></tr>
+        <tr><td><strong>2×9 + 6×1</strong></td><td><strong>1,036</strong></td><td>1.000 / 1.000</td><td><strong>1.000 / 1.000</strong></td></tr>
+        <tr><td>1 × 24</td><td>16.8M</td><td>0.024 / 0.003</td><td>0.002 / 0.002</td></tr>
+      </tbody>
+    </table>
+    <p>
+      均分（8×3）和最集中（1×24）都不是最优，两个 9 比特头 + 六个 1 比特头反而满分。原因不在参数或 FLOPs，而在<strong>地址分辨率</strong>：3 比特每头只有 8 个 cell，多个绑定撞到同一个 cell（coincidence 失败）；单个 24 比特头虽然表极大，却难以把 24 位地址同时学到位。论文也指出宽度不是唯一瓶颈——22 头、d<sub>k</sub>=12 训练后，N=128 时每头 4,096 个 cell 里实际只写到 59 个，说明优化仍有空间。
+    </p>
+
+    <h3>⑥ 与经典联想记忆的对应，以及它现在还不是 LLM 层</h3>
+    <p>
+      论文把三种基线映射到经典人类联想记忆模型：softmax 对应 MINERVA 2（每条痕迹独立保存、probe 与每条比对、按相似度加权求和），线性注意力对应矩阵模型（叠加成一个矩阵），直接寻址则像<strong>按地址索引的查找表</strong>。这个对照解释了为什么 softmax 与直接寻址都能满分，而叠加类方法会随存储对数增加而互相干扰。
+    </p>
+    <p>
+      但边界必须说清楚：这是<strong>一层的、只做联想回忆的玩具规模验证</strong>；表大小随 2<sup>d<sub>k</sub></sup> 指数增长，d<sub>k</sub>=24 时单头就要 5.37 亿个数；检索出的 value 只有 d<sub>v</sub> 维来表示目标，这是与地址容量不同的另一条上限；论文也没有把它插进真实大模型里替换注意力层。把它理解为「注意力变体的一次机制验证」，而不是「softmax 的替代品已经就绪」。
+    </p>
+
+    <h3>⑦ box 小验证（纯 Python 实算，非论文实验）</h3>
+    <pre><code>因式分解校验：z = [0.9,-0.4,0.7,1.2,-0.2,0.3,-1.1,0.5,0.8,-0.7,0.2,-1.4]
+  Σ_{2^12 = 4096 cells} Π_j p_j^{b_j}(1-p_j)^{1-b_j} = 1.000000000000
+  argmax cell = 2906 (p=0.04173)；符号位拼出的 cell = 2906  ← 两者一致
+
+Table 1 公式复算（H=22, dk=12, dv=32, w=8，乘加按 2 FLOPs）：
+  T=112    direct    1,694  linear 16,896  sliding 15,488  softmax   216,832 (128x)
+  T=1104   direct    1,694  linear 16,896  sliding 15,488  softmax 2,137,344 (1262x)
+  T=65536  direct    1,694  linear 16,896  sliding 15,488  softmax 126,877,696 (74898x)
+
+容量：linear H*dk = 264；direct 2^dk = 4,096 cell/head
+  线性注意力 onset：T=2N+80 &gt; 264  ⇒  N &gt; 92
+  位分配：8x3 → 64 cells；2x9 + 6x1 → 1,036 cells（16.2x，参数与 FLOPs 不变）</code></pre>
+    <p>
+      box 里的三件事都是公式级复现：因式分解的归一化恒为 1、符号位索引落在 argmax cell 上、以及论文 Table 1 的 FLOPs 数值能在「乘加按 2 FLOPs」的约定下完全对上（1,694 与 2,137,344 这两个数因此可核查）。它没有训练任何模型，不能用来验证 1.000 的准确率。
+    </p>
+
+    <h2>实践建议</h2>
+    <ul>
+      <li><strong>看到「O(1) 注意力」先问容量</strong>：线性注意力和 SSM 的常数代价是用固定状态宽度换来的；这篇论文给出的可区分容量界（O(Hd<sub>k</sub>) vs O(H·2<sup>d<sub>k</sub></sup>)）是判断某个任务会不会崩的起点。</li>
+      <li><strong>地址容量 ≠ 端到端容量</strong>：value 只用 d<sub>v</sub> 维表示一个目标，地址再大也救不了表示瓶颈；论文明确把实验结论限定为「关于地址的声明」。</li>
+      <li><strong>训练要看两条读路径的差</strong>：只看任务损失会得到「软读很准、硬读崩掉」的模型；把地址熵作为辅助项，并监控软读/编译读一致率，是把指数查找真正落地的前提。</li>
+      <li><strong>位分配是超参，而且不是均分</strong>：在同等参数与 FLOPs 下，2×9+6×1 与 8×3 的 N=64 编译读差 0.515；若真要实现，应当把地址位分配和头数一起搜索。</li>
+      <li><strong>硬件上要换一套算子</strong>：这里没有 QK<sup>T</sup> 矩阵乘，取而代之的是符号测试 + gather + 除以计数；<a href="daily-2026-10-08-algo-flashattention.html">FlashAttention</a> 那套为 softmax 设计的 IO 感知优化不能照搬，<a href="daily-2026-10-19-algo-mqa-gqa-mla.html">GQA/MLA</a> 省的是 KV cache 带宽，与这里的指数表是完全不同的内存权衡。</li>
+      <li><strong>与长上下文方案的关系</strong>：<a href="daily-2026-11-30-algo-streaming-llm.html">StreamingLLM</a> 保留 attention sink + 滑窗，直接寻址则把「保留哪些对」变成「写到哪个格子」——两者解决的是同一类长程问题的不同侧面。</li>
+    </ul>
+
+    <h2>思考题</h2>
+    <details>
+      <summary>1. 为什么说直接寻址把「乘积」变成了「和」？在什么维度上会付出代价？</summary>
+      <p>线性注意力要把 d<sub>k</sub> × d<sub>v</sub> 的叠加矩阵与 query 完整收缩，每头 d<sub>k</sub>d<sub>v</sub> 次乘加；直接寻址只需要 d<sub>k</sub> 次符号测试形成整数索引、gather d<sub>v</sub> 个 float、再做 d<sub>v</sub> 次除以占用计数，即 d<sub>k</sub>+2d<sub>v</sub>+1 次操作。代价是存储从 O(d<sub>k</sub>d<sub>v</sub>) 涨到 O(2<sup>d<sub>k</sub></sup>d<sub>v</sub>)：d<sub>k</sub>=12 时 131,072 个数/头，d<sub>k</sub>=24 时 5.37 亿个数/头，所以 d<sub>k</sub> 必须压得很小。</p>
+    </details>
+    <details>
+      <summary>2. 交叉熵为什么不足以让「软读」变成「整数读」？熵惩罚解决的是哪一步？</summary>
+      <p>任务只要求答案 token 对，地址把概率摊在多个 cell 上、但加权求和仍可能给出正确 value，交叉熵因此可以在地址未收敛时就降到很低。整数读取 argmax/符号位对应的单一 cell，摊开的地址在编译后会选错或取到混合值。论文在可微读准确率超过 0.9 后加入地址熵惩罚（β=1），推动每个地址把质量集中到一个 cell；这是发生在优化目标上的修正，不是推理时的近似。</p>
+    </details>
+    <details>
+      <summary>3. 线性注意力在 N=128 开始掉点，为什么用 T=2N+80 而不是 N 来对照容量界？</summary>
+      <p>因为线性注意力在每个 token 位置都写入一个外积，不只在真正存放事实的 N 个位置。任务里上下文 T=2N+80，所以写进同一个 d<sub>k</sub>×d<sub>v</sub> 状态的是 T 个叠加项而不是 N 个。H·d<sub>k</sub>=264，N=64 时 T=208 低于界、准确率 1.000；N=128 时 T=336 高于界、准确率掉到 0.993 并继续下滑。用 N 对照会误判跌落点。</p>
+    </details>
+    <details>
+      <summary>4. 8×3 与 2×9+6×1 参数量、FLOPs 都相同，为什么 N=64 编译读相差 0.515？</summary>
+      <p>两者参数量由 Σh·d<sub>k</sub>=24 决定、解码 FLOPs 由头数与 d<sub>v</sub> 决定，但表大小是 Σh·2<sup>d<sub>k</sub></sup>：8×3 只有 64 个 cell，2×9+6×1 有 1,036 个。前者多个绑定容易撞到同一 cell，产生 coincidence 失败；后者分辨率足够。说明在地址式记忆里，「多少参数」不是唯一资源，「多少可寻址位置」同样是一维独立资源。</p>
+    </details>
+    <details>
+      <summary>5. （开放题）要把这种机制塞进真实 LLM，最缺的实验是什么？</summary>
+      <p>至少需要三层验证：一是把联想回忆扩到多跳、长上下文、真实语言分布，确认索引命中率不会随语义相似的点积结构退化；二是端到端语言建模困惑度与下游任务对比，看 d<sub>v</sub> 的表示瓶颈是否成为主要限制；三是系统实测——1,694 FLOPs 是解析计数，实际 gather 的随机访存、表驻留显存、以及动态 codebook 的同步开销可能吞掉理论优势。还需要和稀疏注意力、<a href="daily-2026-09-09-algo-attention.html">标准注意力变体</a>、以及带 learned routing 的 hash 方法在同等参数预算下做对照。</p>
+    </details>
+
+    <h2>参考链接</h2>
+    <ul>
+      <li><a href="https://arxiv.org/abs/2611.38402" target="_blank" rel="noopener">arXiv:2611.38402 · Direct access attention: associative recall at a fraction of the compute of softmax, linear attention and state-space models（Dennis, Patil, Guo, Shabahang；i14）</a></li>
+      <li>相关：<a href="https://arxiv.org/abs/2312.00752" target="_blank" rel="noopener">Mamba（arXiv:2312.00752）</a> · <a href="https://arxiv.org/abs/2006.16236" target="_blank" rel="noopener">Transformers are RNNs / 线性注意力（arXiv:2006.16236）</a> · <a href="https://arxiv.org/abs/2001.04451" target="_blank" rel="noopener">Reformer（arXiv:2001.04451）</a></li>
+      <li>站内：
+        <a href="daily-2026-09-09-algo-attention.html">注意力机制基础</a> ·
+        <a href="daily-2026-10-08-algo-flashattention.html">FlashAttention</a> ·
+        <a href="daily-2026-10-19-algo-mqa-gqa-mla.html">MQA / GQA / MLA</a> ·
+        <a href="daily-2026-11-26-algo-mamba-selective-ssm.html">Mamba / 选择性 SSM</a> ·
+        <a href="daily-2026-11-30-algo-streaming-llm.html">StreamingLLM</a> ·
+        <a href="daily-2026-09-07-speculative-decoding.html">推测解码</a> ·
+        <a href="daily-2026-12-01-frontline-js2-agentic-serving.html">今日一线：JS²</a> ·
+        <a href="daily-2026-12-01-harness-model-driven-context.html">今日 Harness：模型自管上下文</a></li>
+    </ul>
+  </article>
+
+  <footer>
+    <p>© 2026 Xuanbo Guo · Built with ♥ and hosted on GitHub Pages</p>
+  </footer>
+
+  <script src="../assets/main.js"></script>
+  <script src="../assets/glossary.js"></script>
+</body>
+</html>

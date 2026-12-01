@@ -1,0 +1,195 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>学习笔记｜把压缩权交给模型：NVIDIA NOOA 的 context API——85% 触发 vs harness 80% 一刀切，GPT-6.1 Sol 在 32K 的 OfficeQA Pro v2 上 21%→56%，Kimi K3 累计输入 −41%，后缀 KV 复用再省 4%–15% prefill · Xuanbo Guo</title>
+  <link rel="stylesheet" href="../assets/style.css" />
+</head>
+<body>
+  <nav class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="../index.html">Xuanbo&nbsp;Guo</a>
+      <div class="nav-links">
+        <a href="../index.html#blog">Blog</a>
+        <button id="theme-toggle" aria-label="切换主题">◐</button>
+      </div>
+    </div>
+  </nav>
+
+  <article class="post-body">
+    <a class="back-link" href="../index.html#blog">← 返回博客列表</a>
+    <h1>学习笔记｜把压缩权交给模型：NVIDIA NOOA 的 context API——85% 触发 vs harness 80% 一刀切，GPT-6.1 Sol 在 32K 的 OfficeQA Pro v2 上 21%→56%，Kimi K3 累计输入 −41%，后缀 KV 复用再省 4%–15% prefill</h1>
+    <p class="post-meta">2026-12-01 · 收藏夹：Harness / Agent · 学习笔记<br />
+      来源：Alessio Devoto、Avinash Vem、Tara Safavi、Sanjay Kariyappa、Yu-Hsuan Tseng、Paul Furgale、Ricardo Silveira Cabral（NVIDIA）· <em>Letting Models Manage Their Own Context: Where We Stand</em>（<a href="https://arxiv.org/abs/2611.34147" target="_blank" rel="noopener">arXiv:2611.34147</a>，cs.AI，v1 2026-11-25，NVIDIA Technical Report，© 2026 NVIDIA）。<br />
+      所有分数、token 数与误差棒均取自论文 Figure 3–13 及正文；NOOA 本体见 <a href="https://arxiv.org/abs/2607.20709" target="_blank" rel="noopener">arXiv:2607.20709</a>。文中的「box 小验证」为本文自写 Python 玩具账本，输出不是论文数据。<br />
+      交叉：
+      <a href="daily-2026-09-07-harness-compaction.html">Context Compaction</a>、
+      <a href="daily-2026-10-27-harness-compact-bench.html">Compact-Bench</a>、
+      <a href="daily-2026-10-22-harness-cache-engineering.html">Cache Engineering</a>、
+      <a href="daily-2026-10-21-harness-reobserve.html">上下文再观测</a>、
+      <a href="daily-2026-10-30-harness-spine.html">Spine</a>、
+      <a href="daily-2026-11-25-harness-agent-kernel-sgr.html">Agent-Kernel / SGR</a>、
+      <a href="daily-2026-12-01-frontline-js2-agentic-serving.html">今日一线：JS²</a>、
+      <a href="daily-2026-12-01-algo-direct-access-attention.html">今日算法：直接寻址注意力</a>。</p>
+
+    <h2>背景与动机</h2>
+    <p>
+      几乎所有 Agent harness 都用同一套办法处理上下文膨胀：<strong>窗口用到某个比例（常见 80%），harness 就请模型把早期历史总结掉</strong>，保留系统指令和最近若干条事件。这个「harness-driven」策略的启发式规则决定<strong>何时压、压哪一段</strong>，模型只负责生成摘要。好处是简单，坏处是有损：本站 <a href="daily-2026-10-27-harness-compact-bench.html">Compact-Bench</a> 已经测到压缩后重复探索、<a href="daily-2026-09-07-harness-compaction.html">Context Compaction</a> 也讨论过信息存活率的问题。
+    </p>
+    <p>
+      这篇技术报告研究另一条路：<strong>model-driven context management</strong>——由模型自己决定何时压、压什么。NVIDIA 的开源 harness NOOA 把上下文管理做成一组 API 交给模型：可以检查自己的事件历史，把一段事件替换成摘要（<code>collapse</code>），而原始事件只是<strong>归档</strong>，之后可按原 tag 取回。报告在文档检索与机器学习工程两类任务上、8K–512K 的上下文预算范围内，对比两种策略，并进一步问：推理引擎能不能让模型驱动的编辑更便宜？
+    </p>
+
+    <h2>机制拆解</h2>
+    <h3>① Context API：collapse 与按原 tag 取回</h3>
+    <pre><code># 把事件 3..17 换成摘要，返回摘要 tag "3..17"
+summary_tag = self.events.collapse(
+    "3", "17", summary_text="Explored the repo layout; tests live in tests/unit."
+)
+
+# 原件没有删除：按原 tag 取回任意事件
+original = self.events["9"]</code></pre>
+    <p>
+      这个接口的设计要点是<strong>可逆</strong>：压缩不是丢弃，摘要与原件共存于归档；模型若发现摘要不够，可以像 <a href="daily-2026-10-21-harness-reobserve.html">上下文再观测</a> 那样把原始事件拉回来。与 <a href="daily-2026-10-30-harness-spine.html">Spine</a> 的 Close 语义相似（细节留在树里、只从上下文退出），但触发权从 harness 移到了模型。
+    </p>
+
+    <h3>② 实验设置</h3>
+    <table>
+      <thead><tr><th>维度</th><th>harness-driven</th><th>model-driven</th></tr></thead>
+      <tbody>
+        <tr><td>触发时机</td><td>用量到 80% 时，harness 总结早期历史，保留初始指令和最近 10 个事件</td><td>模型拿到 context API、实时用量指示、「建议到 85% 再考虑压缩」的指令；接近上限时追加压力警告</td></tr>
+        <tr><td>Benchmark</td><td colspan="2">OfficeQA Pro v2（90 道美国财政收支问题，检索大型预解析文档）；MLE-bench Lite（22 个 Kaggle 竞赛）</td></tr>
+        <tr><td>预算</td><td colspan="2">8K / 16K / 32K / 64K / 128K / 256K / 512K，硬限制；超限时删最早事件重试，连续 3 次失败算错</td></tr>
+        <tr><td>模型</td><td colspan="2">GPT-6.1 Sol、Kimi K3、DeepSeek V4 Pro、Claude Opus 5.5</td></tr>
+      </tbody>
+    </table>
+    <p>缩小预算被用作「压力放大器」：任务长度不变而窗口变小，等于模拟更长的任务。这是本文的重要方法学前提，结论要放在这个代理设定里读。</p>
+
+    <h3>③ 准确率：赢在紧预算，且不靠额外训练</h3>
+    <p>
+      最醒目的结果在 Figure 3：<strong>OfficeQA Pro v2、32K 预算，GPT-6.1 Sol 从 21% 升到 56%（近 3 倍）</strong>。GPT 与 Kimi 在小预算下领先 harness 基线，差距随预算增大而收敛；DeepSeek V4 Pro 提升较小，Opus 5.5 在大预算前反而落后。MLE-bench Lite 上的效果弱得多，且只在最紧的预算出现——报告解释为这些任务本身需要的上下文少。
+    </p>
+    <p>
+      换句话说：<strong>「上下文相对任务长度有多紧」决定收益大小</strong>。这与把窗口当免费资源的直觉相反——当窗口足够大，谁管上下文都差不多；当窗口勒紧，「谁来管」才成为变量。
+    </p>
+
+    <h3>④ 模型之间的差异：给了同一把工具，用法完全不同</h3>
+    <table>
+      <thead><tr><th>模型</th><th>至少调用过一次 API 的任务占比</th><th>单次压缩后请求长度中位缩小</th><th>压缩后又取回归档内容的比例</th></tr></thead>
+      <tbody>
+        <tr><td>GPT-6.1 Sol</td><td>42%–53% 区间内</td><td><strong>3.7×</strong></td><td><strong>19%</strong></td></tr>
+        <tr><td>Kimi K3</td><td>42%–53% 区间内</td><td>2.1×</td><td>7%</td></tr>
+        <tr><td>DeepSeek V4 Pro</td><td>42%–53% 区间内</td><td>1.8×</td><td>3%</td></tr>
+        <tr><td>Claude Opus 5.5</td><td><strong>4%</strong></td><td>1.5×</td><td>14%（样本少、噪声大）</td></tr>
+      </tbody>
+    </table>
+    <p>
+      GPT 的行为最完整：<strong>会用、压得狠、需要时还会取回</strong>。64K 预算下从第一次上下文压力警告跟踪到回合结束，Opus 多数直接收尾出答案；其余模型多数选择压缩，但前动作不同——GPT 有 69% 的回合先读 API 文档再压，DeepSeek 有 46% 先检查事件历史，Kimi 有 49% 直接压。这提示「给工具」远不等于「会用工具」，<strong>何时压、压多少、压完是否召回，都是可以被训练的能力</strong>。
+    </p>
+
+    <h3>⑤ 压缩时机受 prompt 影响，且过度压缩会反噬</h3>
+    <p>
+      报告定义「第一次压缩时已用预算比例」为时机指标。带着「建议到 85% 再压」的指令时，多数模型会等到接近该点；去掉指令后行为大变：Kimi 在 128K 的中位首次压缩从约 84% 掉到 29%，DeepSeek 在 256K 从 83% 掉到 40%，Opus 几乎不压的模型反而在 128K 提前到 16% 并开始频繁压缩。原因之一是训练偏好——Kimi K3 用「rollout 过长」的 RL 惩罚，可能学会了过早省钱。
+    </p>
+    <table>
+      <thead><tr><th>Kimi K3，32K 预算，OfficeQA Pro v2</th><th>累计输入 token</th><th>分数</th></tr></thead>
+      <tbody>
+        <tr><td>harness-driven</td><td>62M</td><td>41%</td></tr>
+        <tr><td>model-driven</td><td><strong>36M（−41%）</strong></td><td><strong>43%</strong></td></tr>
+      </tbody>
+    </table>
+    <p>
+      <strong>同样的窗口上限不代表同样的窗口用法</strong>。但过度压缩有代价：去掉时机指令后，128K 及以上预算里 Kimi 与 DeepSeek 的分数比 harness 基线低约 8 个点。省 token 和保证据之间是有折中曲线的，压得更早不等于压得更好。
+    </p>
+
+    <h3>⑥ 推理引擎侧：后缀 KV 复用</h3>
+    <p>
+      今天的引擎（如标准 prefix caching）只复用「从开头到第一处改动」的 KV；一旦在历史中间 <code>collapse</code>，摘要及其后面的全部文本都要重新 prefill——即便后缀一个字没变。报告的原型<strong>同时复用未改动后缀的 KV cache</strong>，在 Qwen3.6-27B、32K 上下文下测得：
+    </p>
+    <table>
+      <thead><tr><th>Benchmark</th><th>model-driven（NOOA API）每请求 prefill token 降幅</th><th>harness-driven（摘要 + 留最近 10 事件）降幅</th><th>奖励变化（模型驱动）</th></tr></thead>
+      <tbody>
+        <tr><td>OfficeQA Pro</td><td><strong>15.1% ± 0.8</strong></td><td>12.6% ± 0.7</td><td>0.000 ± 0.02</td></tr>
+        <tr><td>MLE-bench Lite</td><td>5.6% ± 1.1</td><td>5.3% ± 1.2</td><td>−0.011 ± 0.03</td></tr>
+        <tr><td>DeepSWE</td><td>4.3% ± 0.3</td><td>1.0% ± 0.2</td><td>+0.013 ± 0.02</td></tr>
+      </tbody>
+    </table>
+    <p>
+      即 4%–15% 的 prefill 下降，奖励变化都在误差范围内。OfficeQA 收益最大，因为工具检索出的长文档在编辑后仍留在上下文里，<strong>平均约 10K token、约占 prompt 的 60%</strong> 属于「未改动后缀」。这和 <a href="daily-2026-10-22-harness-cache-engineering.html">Cache Engineering</a> 里 append/drop/repos 三操作的结论一脉相承：只要编辑发生在历史中间，前缀缓存就会在编辑点断掉。
+    </p>
+
+    <h3>⑦ box 小验证（纯 Python 玩具账本，非论文数据）</h3>
+    <pre><code>论文数字复算：
+GPT 32K：21% -> 56% = 2.67x
+Kimi 32K：62M -> 36M 累计输入，减少 41.9%（论文写 41%）
+Fig13 OfficeQA：model-driven -15.1% +/- 0.8；奖励变化 0.000 +/- 0.02
+
+玩具账本：12 轮，第 6 轮 collapse 中间段
+prefix=1200, summary=400, suffix=2400 token；普通轮增量 300 token
+prefix-cache      累计 prefill = 6100 token
+prefix + suffix   累计 prefill = 3700 token  (-39.3%)
+事件 3..17 折叠后：存活事件 6 个，归档保留 15 个原件，tag 9 可取回
+
+注意：玩具只有一次折叠且后缀占比 60%，所以降幅远大于论文跨全部请求平均的 15%</code></pre>
+    <p>
+      读法：论文的 15.1% 是<strong>所有请求平摊</strong>后的降幅，玩具只算了一次折叠轮的极端情况，两者不可比；它想说明的是账本结构——标准前缀缓存省掉的是 prefix，后缀 KV 复用省掉的是 edit 之后没动过的那一段，而两段的大小由任务性质决定。
+    </p>
+
+    <h2>实践建议</h2>
+    <ul>
+      <li><strong>先把「归档 + 按 tag 取回」做出来</strong>：这是 model-driven 相对粗暴 summary 的关键安全网。没有召回路径时，让模型自己压缩只会把 <a href="daily-2026-10-27-harness-compact-bench.html">Compact-Bench</a> 测到的损伤放大。</li>
+      <li><strong>把用量指示和时机指令一起给</strong>：报告显示去掉「85% 再考虑压缩」会让 Kimi / DeepSeek 提前到 29% / 40% 的用量就压，并在大预算下掉约 8 个点。时机本身就是策略的一部分。</li>
+      <li><strong>别默认所有模型都会用</strong>：Opus 只有 4% 的任务调用了 API。上线前先做「工具使用行为」探针（调用率、压缩倍率、归档召回率），再决定是换 prompt、加示例，还是干脆保留 harness 兜底。</li>
+      <li><strong>压得狠要有召回配套</strong>：GPT 中位压缩 3.7×，同时有 19% 的压缩后来又取回归档；如果召回成本太高或接口不支持，激进压缩会变成信息丢失。</li>
+      <li><strong>推理引擎要支持「中间编辑」</strong>：只做 prefix caching 会让每次上下文编辑都重算后缀；模型自管上下文与后缀 KV 复用是天生一对，报告称其为 model–harness–engine 的 co-design 前沿。</li>
+      <li><strong>结论有边界</strong>：OfficeQA Pro v2 只有 90 题、MLE-bench Lite 22 题，上下文压力是缩预算模拟出来的，后缀 KV 原型只测了一个开源模型；别把 21%→56% 当作通用提升幅度。</li>
+    </ul>
+
+    <h2>思考题</h2>
+    <details>
+      <summary>1. 为什么说 model-driven 与 harness-driven 的差别不只是「阈值从 80% 改成 85%」？</summary>
+      <p>harness-driven 里触发条件、压缩范围都是启发式固定规则，模型只是摘要生成器；model-driven 里模型同时决定「何时压」「压哪段」「压完是否召回」，并且每段决策可以和当前任务证据挂钩。报告里去掉时机指令后 Kimi 首次压缩从 84% 掉到 29%，说明触发时机是一个会随模型与 prompt 大幅变化的行为量，而不是一个可以写死的常数。</p>
+    </details>
+    <details>
+      <summary>2. Kimi K3 在 32K 下累计输入少 41%、分数还高 2 个点，为什么大预算下去掉时机指令反而掉 8 个点？</summary>
+      <p>紧预算时，主动释放上下文能避免超限回退（删最早事件、三次失败算错），也能让证据按当前需要被保留和召回，所以既省 token 又涨分。大预算时任务本来放得下，提前压缩是净损失：被压掉的工具输出或中间证据虽在归档，但模型未必意识到该取回，且每次召回又是一次输入。报告把这点归因于训练出的「省 token」倾向与任务需求不匹配。</p>
+    </details>
+    <details>
+      <summary>3. 标准 prefix caching 为什么在 collapse 后失效？后缀 KV 复用为什么能补上？</summary>
+      <p>prefix caching 按「相同前缀」复用 KV，前缀在第一个不同 token 处结束；collapse 把历史中间一段换成摘要，摘要之后的所有 token 虽然逐字未变，但在 prompt 里的位置前移了，标准实现无法把它们当成同一个前缀，于是整段重算。后缀 KV 复用单独记录「未改动后缀」的 KV，并在拼接新 prompt 时按内容匹配挂回去，只重算新摘要本身。报告的收益上限由未改动后缀占比决定，OfficeQA 约 10K token / 60% prompt，因此降幅最大。</p>
+    </details>
+    <details>
+      <summary>4. GPT 压缩 3.7×、召回率 19%，DeepSeek 压缩 1.8×、召回率 3%——能否说「压得越狠越需要召回」？</summary>
+      <p>报告给出的是相关性而非因果：GPT 既压得最狠也最常取回，可能是因为它更熟悉接口、也更敢于把细节移出上下文后按需取回。但 Opus 压缩 1.5×、召回 14% 就打反例，而且它的召回估计噪声大。更可靠的读法是「压缩倍率与召回率共同刻画模型对上下文 API 的熟练度」，而不是把压缩倍率当作召回需求的预测器。</p>
+    </details>
+    <details>
+      <summary>5. （开放题）如果要把这套 API 用在 agentic RL 训练里，奖励该怎么设计？</summary>
+      <p>只给最终任务奖励会让模型学会「永远不压」（反正窗口够）或「尽早压省 token」（如果 token 进成本），两种都不一定是任务最优。可以加过程信号：压缩后若干步内是否重新取回了刚压掉的归档（惩罚无效压缩）、是否在超限回退中丢了证据（惩罚过度省 token）、以及每次压缩带来的净收益（省下的 prefill 与召回开销之差）。同时要把 context API 调用作为动作写进轨迹，与 <a href="daily-2026-08-31-harness-tito.html">TITO</a> 式的 token-in-token-out 记录保持一致，否则训练时的输入和推理时的输入会不一致。</p>
+    </details>
+
+    <h2>参考链接</h2>
+    <ul>
+      <li><a href="https://arxiv.org/abs/2611.34147" target="_blank" rel="noopener">arXiv:2611.34147 · Letting Models Manage Their Own Context: Where We Stand（Devoto, Vem, Safavi, Kariyappa, Tseng, Furgale, Silveira Cabral；NVIDIA）</a> · <a href="https://arxiv.org/abs/2607.20709" target="_blank" rel="noopener">NOOA / NVIDIA-labs OO agents（arXiv:2607.20709）</a></li>
+      <li>相关：<a href="https://arxiv.org/abs/2410.07095" target="_blank" rel="noopener">MLE-bench（arXiv:2410.07095）</a> · <a href="https://arxiv.org/abs/2610.28577" target="_blank" rel="noopener">Cache Engineering for Agents（arXiv:2610.28577）</a> · <a href="https://github.com/mainplane-ai/mainplane" target="_blank" rel="noopener">Mainplane</a> · <a href="https://github.com/openai/codex" target="_blank" rel="noopener">OpenAI Codex</a></li>
+      <li>站内：
+        <a href="daily-2026-09-07-harness-compaction.html">Context Compaction</a> ·
+        <a href="daily-2026-10-27-harness-compact-bench.html">Compact-Bench</a> ·
+        <a href="daily-2026-10-22-harness-cache-engineering.html">Cache Engineering</a> ·
+        <a href="daily-2026-10-21-harness-reobserve.html">上下文再观测</a> ·
+        <a href="daily-2026-10-30-harness-spine.html">Spine</a> ·
+        <a href="daily-2026-11-25-harness-agent-kernel-sgr.html">Agent-Kernel / SGR</a> ·
+        <a href="daily-2026-08-31-harness-tito.html">TITO</a> ·
+        <a href="daily-2026-12-01-frontline-js2-agentic-serving.html">今日一线：JS²</a> ·
+        <a href="daily-2026-12-01-algo-direct-access-attention.html">今日算法：直接寻址注意力</a></li>
+    </ul>
+  </article>
+
+  <footer>
+    <p>© 2026 Xuanbo Guo · Built with ♥ and hosted on GitHub Pages</p>
+  </footer>
+
+  <script src="../assets/main.js"></script>
+  <script src="../assets/glossary.js"></script>
+</body>
+</html>

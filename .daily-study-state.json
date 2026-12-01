@@ -1111,6 +1111,27 @@
     "source": "algo",
     "topic": "StreamingLLM / attention sink 经典机制深度讲解（Guangxuan Xiao、Yuandong Tian、Beidi Chen、Song Han、Mike Lewis，MIT / Meta AI / CMU / NVIDIA，arXiv:2309.17453 v1 2023-09-29 / v4 2024-04-07，ICLR 2024）：自回归 LLM 把多余注意力倒给开头 token（softmax 分母 + 初始位置对所有后续可见），窗口注意力驱逐它们就崩。方案：KV cache 固定为 4 个 sink + 最近 L−4，滚动驱逐；位置编码用缓存内下标而非原文下标（原文 [0,1,2,3,6,7,8,9] → 缓存 [0..7]），消除 RoPE jumping bias；可选预训练 placeholder sink token（Pythia-160M、batch 256）。Table1 Llama-2-13B 0+1024 PPL 5158.07→4+1020 5.40、4 个换行替换 5.60；Table2 sink 1/2/4/8 的 Llama-2-7B PPL 11.88/10.51/9.59/9.54，4 个够用、占 1024 缓存 0.39%。Llama-2/Falcon/Pythia/MPT 7B~70B 稳定建模 4M+ token；StreamEval 120K 仍可用；单卡 A6000 相对滑窗重算最高 22.2× 加速；Table6 cache 加大 PPL 非单调（MPT-7B 14.12→14.99）。局限：只稳注意力不保长期记忆、专用 sink 要重训。box：toy softmax logits [10,0,0,0,0] 的 p0=0.999818，驱逐后 0.25/0.25/0.25/0.25。",
     "file": "posts/daily-2026-11-30-algo-streaming-llm.html"
+  },
+    {
+    "date": "2026-12-01",
+    "domain": "infra agent",
+    "source": "frontline",
+    "topic": "JS² / Joint Scheduling and Speculative Decoding for Efficient Agentic LLM Inference（Zijian Wen、Liangkun Chen、Jiamin Cao、Ennan Zhai、Songjun Huang、Xu Chen、Xiaoxi Zhang，中山大学 + 阿里巴巴集团，arXiv:2611.38629 v1 11-28，github.com/Wenz0101/JS2）：Agent 端到端 JCT 随并发换瓶颈——低并发解码、高并发排队。引擎侧用外部控制接口 + 迭代级状态转换 + SD/非 SD 双 CUDA Graph 实现原生切换，Table1 开销 vLLM-DSD 13.7%–34.9% / SGLang-ASD 4.9%–13.2% / JS² 仅 0.6%–3.7%；预测器抽 (w,f,k,s_{k−1},s_k,P)，只解析新增交互里的 error/retry/completion/termination 四维二值状态，有 plan 直接用 P−k，否则分层匹配历史算平均 (N_i−k)，Mixed 7282 条 Pair Accuracy 0.841 / Top-10% Recall 0.822（Plan-and-Solve 1.000/1.000，AgentFlow 0.748/0.630，ReAct 0.756/0.673）；离线 profile 得盈亏 batch B*，用 B̂=B_running+B_resume 选路径，队列按最小 Φ_j 调度（任务级 SRTF）。实验：RTX4090/A100 两台 4GPU，Qwen3-14B/32B、Llama-3.3-70B，ReAct/Plan-and-Solve/AgentFlow × MBPP/2WikiMultihopQA/NL2Bash/Spider，Qwen-Bailian 与 Azure 两条真实轨迹；Azure 1.18–1.64×，Qwen-Bailian 高负载 1.88×/2.10×，资源受限 1.31–2.10×、资源充裕 1.18–1.27×，P95 相当或更低、吞吐约 2.8 job/s。消融 82.5→72.0(自适应SD −12.7%)→64.6(仅JS²切换 −21.6%)→55.1(仅调度 −33.2%)→44.5(全量 −46.0%)，oracle 43.0 仅差 3.5%；Fig6 可 SD 区间 1.0–1.5s→4.5s、JCT 11.88s。局限：只接 vLLM/SGLang 现有 SD、需历史冷启动、仅串行任务。box 纯 Python 6 任务玩具调度：fifo JCT 14.33 / SD 槽 54.5%，srsf 12.50 / 59.1%。",
+    "file": "posts/daily-2026-12-01-frontline-js2-agentic-serving.html"
+  },
+    {
+    "date": "2026-12-01",
+    "domain": "harness agent",
+    "source": "harness",
+    "topic": "Letting Models Manage Their Own Context: Where We Stand（Alessio Devoto、Avinash Vem、Tara Safavi、Sanjay Kariyappa、Yu-Hsuan Tseng、Paul Furgale、Ricardo Silveira Cabral，NVIDIA Technical Report，arXiv:2611.34147 v1 11-25；NOOA 本体 arXiv:2607.20709）：把 compaction 的触发权从 harness 交给模型，NOOA context API 提供 collapse(start,end,summary) 与按原 tag 取回归档事件（原件不删）。对照 harness-driven（80% 用量自动摘要、留初始指令 + 最近 10 事件）与 model-driven（模型拿 API + 实时用量 + 建议 85% 再压 + 压力警告）；OfficeQA Pro v2 90 题与 MLE-bench Lite 22 题，预算 8K–512K 硬限制、超限删最早事件重试 3 次失败算错；四模型 GPT-6.1 Sol / Kimi K3 / DeepSeek V4 Pro / Claude Opus 5.5。GPT 32K OfficeQA 21%→56%（近 3×），收益随预算增大收敛，MLE-bench 只在最紧预算有小额收益；API 调用率 GPT/Kimi/DeepSeek 42%–53%、Opus 仅 4%。中位单次压缩倍率 GPT 3.7× / Kimi 2.1× / DeepSeek 1.8× / Opus 1.5×；压缩后取回归档 GPT 19% / Kimi 7% / DeepSeek 3% / Opus 14%（噪声大）。64K 首次警告后 GPT 69% 先读 API 文档、DeepSeek 46% 先查事件历史、Kimi 49% 直接压、Opus 多数直接收尾。时机受 prompt 影响：加「85% 再压」时 Kimi 128K 中位首次压缩 84% vs 去掉后 29%，DeepSeek 256K 83% vs 40%，Opus 128K 去掉后提前到 16%；Kimi 32K 累计输入 62M→36M（−41%）、分数 41%→43%，但 ≥128K 去掉时机指令掉约 8 点。引擎侧后缀 KV 复用（Qwen3.6-27B/32K）：OfficeQA prefill −15.1%±0.8 / harness 版 −12.6%±0.7，MLE-bench −5.6%±1.1 / −5.3%±1.2，DeepSWE −4.3%±0.3 / −1.0%±0.2，奖励变化均在误差内；OfficeQA 未改后缀约 10K token、占 prompt 约 60%。局限：小 benchmark、缩预算模拟长任务、KV 原型只测一个开源模型。box：复算 2.67× / 41.9%，12 轮玩具 collapse 账本 prefix-cache 6100→3700 token（−39.3%，不可与论文均值比）。",
+    "file": "posts/daily-2026-12-01-harness-model-driven-context.html"
+  },
+    {
+    "date": "2026-12-01",
+    "domain": "algo infra",
+    "source": "algo",
+    "topic": "Direct access attention 经典注意力变体深度讲解（Simon Dennis、Rivaan Patil、Hao Guo、Kevin Shabahang，机构栏仅标 i14 / @i14.ai，arXiv:2611.38402 v1 11-28，21 页 Preprint）：把上下文搜索换成学出来的整数查表——cue 投影 d_k 维 code，符号模式选 2^{d_k} 个 cell 之一写入 value（带占用计数），query 同符号直接 gather，读取 O(d_k+d_v)、与 T 无关；表大小 2^{d_k}·d_v（d_k=12,d_v=32 → 131,072 数/头，d_k=24 → 5.37 亿）。可微训练用完整 ±1 codebook 的因式分解：p_j=σ(2z_j)，2^{d_k} 项 softmax 拆成 d_k 个独立比特（4096→12 项），不需构造表；交叉熵不保证地址收敛，可微读 >0.9 后追加地址熵惩罚 β=1 并持续开启；区分 coincidence（选没选中写过的 cell）与 commitment（地址是否集中到一个 cell，看软读/编译读之差）。Table1（H=22,dk=12,dv=32,w=8，乘加按 2 FLOPs）：每 token 解码 direct 1694 恒定；softmax T=112 216832 / T=1104 2137344 / T=65536 126877696；linear 16896、sliding(w8) 15488、selective SSM(din=528,dst=16) 54912；direct 每头 dk+2dv+1=77 操作 vs linear dk·dv=768。Table3 联想回忆（|V|=512，一层 30k 步、511104 注意力参数、T=2N+80）：direct 与 softmax 在 N=8..512 全 1.000；linear 到 N=64 1.000 后 0.993/0.652/0.340；Mamba N=64 起 0.002，放大状态到 464640 参数 N=64 也只 0.613；滑窗全程随机 0.002。容量：linear O(Hdk)=264，任务 T=2N+80>264 → N>92 与跌落吻合；direct O(H·2^{dk})=4096 cell/头。Table2 24 地址比特分配：8×3(64 cell) N=64 编译读 0.485，2×9+6×1(1036 cell) 1.000，1×24(16.8M cell) 0.002，参数与 FLOPs 相同说明地址分辨率是独立资源；训练后 N=128 时每头 4096 cell 只写 59 个。与 MINERVA 2 / 矩阵模型 / 查表的经典联想记忆对应；局限为一层玩具规模、表指数增长、dv 表示瓶颈、未做真实 LLM 层验证。box 纯 Python：因式分解 Σ4096 cell=1.000000000000、符号索引 cell=argmax=2906、Table1 FLOPs 公式逐项复算、容量阈值与位分配 cell 数复算。",
+    "file": "posts/daily-2026-12-01-algo-direct-access-attention.html"
   }
   ]
 }
