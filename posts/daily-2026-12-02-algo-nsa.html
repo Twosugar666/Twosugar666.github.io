@@ -1,0 +1,192 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>学习笔记｜NSA 原生稀疏注意力：压缩 32/16 + 选块 64×16 + 滑窗 512，64K decode 访存 65536→5632 token 当量（11.6×），前向 9× / 反向 6×，9 项通用指标赢 7 项 · Xuanbo Guo</title>
+  <link rel="stylesheet" href="../assets/style.css" />
+</head>
+<body>
+  <nav class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="../index.html">Xuanbo&nbsp;Guo</a>
+      <div class="nav-links">
+        <a href="../index.html#blog">Blog</a>
+        <button id="theme-toggle" aria-label="切换主题">◐</button>
+      </div>
+    </div>
+  </nav>
+
+  <article class="post-body">
+    <a class="back-link" href="../index.html#blog">← 返回博客列表</a>
+    <h1>学习笔记｜NSA 原生稀疏注意力：压缩 32/16 + 选块 64×16 + 滑窗 512，64K decode 访存 65536→5632 token 当量（11.6×），前向 9× / 反向 6×，9 项通用指标赢 7 项</h1>
+    <p class="post-meta">2026-12-02 · 收藏夹：算法 / Infra · 学习笔记<br />
+      来源：Jingyang Yuan、Huazuo Gao、Damai Dai、Junyu Luo、Liang Zhao、Zhengyan Zhang、Zhenda Xie、Y. X. Wei、Lean Wang、Zhiping Xiao、Yuqing Wang、Chong Ruan、Ming Zhang、Wenfeng Liang、Wangding Zeng · <em>Native Sparse Attention: Hardware-Aligned and Natively Trainable Sparse Attention</em>（<a href="https://arxiv.org/abs/2502.11089" target="_blank" rel="noopener">arXiv:2502.11089</a>，v1 2025-02-16 / v2 2025-02-27；DeepSeek-AI、北京大学多媒体信息处理重点实验室 / PKU-Anker LLM Lab、University of Washington）。<br />
+      数字均为论文自报（Figure 1/4/5/6、Table 1–4）；「box 小验证」为本文用纯 Python 复算 token 预算，非论文新实验。
+      交叉：
+      <a href="daily-2026-10-08-algo-flashattention.html">FlashAttention</a>、
+      <a href="daily-2026-11-30-algo-streaming-llm.html">StreamingLLM</a>、
+      <a href="daily-2026-10-19-algo-mqa-gqa-mla.html">MQA / GQA / MLA</a>、
+      <a href="daily-2026-11-24-frontline-diss.html">DisSparse</a>、
+      <a href="daily-2026-12-01-algo-direct-access-attention.html">直接寻址注意力</a>。</p>
+
+    <h2>背景与动机</h2>
+    <p>
+      长上下文注意力的稀疏化有一条诱人的捷径：推理时按 attention score 挑 top-k 个 token。但这类 post-hoc 稀疏在训练时没参与过，模型并没有学会「在稀疏视图下工作」；而且随机索引访问对 GPU 极不友好，理论上省的计算常常在访存上吐回去。论文把落地难点拆成两条：<strong>硬件对齐</strong>（连续块访问、Tensor Core 利用率、KV 传输去重）与<strong>原生可训练</strong>（从预训练开始就用稀疏模式，而不是推理时替换）。
+    </p>
+    <p>
+      本站已经从几个侧面碰过这个问题：<a href="daily-2026-11-30-algo-streaming-llm.html">StreamingLLM</a> 用 4 个 attention sink + 滑动窗口保住「无限长不崩」；<a href="daily-2026-11-24-frontline-diss.html">DisSparse</a> 把 top-p 稀疏注意力塞进 vLLM；<a href="daily-2026-12-01-algo-direct-access-attention.html">直接寻址注意力</a> 干脆把「在上下文里搜索」换成查表。NSA 的位置是<strong>训练时就原生稀疏、且三分支互补</strong>：全局粗看、局部精选、近处精读。
+    </p>
+
+    <h2>机制拆解</h2>
+    <h3>① 三分支：压缩看全局，选块保精度，滑窗防 shortcut</h3>
+    <p>
+      NSA 对每个 query 动态构造更紧凑的 K/V 集合，再把三个分支的注意力用可学习 gate 加权求和：
+    </p>
+    <pre><code>K&#771;_t = f_K(q_t, k_&#8804;t, v_&#8804;t),   V&#771;_t = f_V(q_t, k_&#8804;t, v_&#8804;t)
+o*_t = Attn(q_t, K&#771;_t, V&#771;_t)
+
+# 三分支 C = {cmp, slc, win}，每个分支都有独立的 K/V（防 shortcut）
+o*_t = &#931;(c &#8712; C) g_t^c &#183; Attn(q_t, K&#771;_t^c, V&#771;_t^c)
+g_t^c &#8712; [0,1]：由输入特征经 MLP + sigmoid 得到
+N_t = &#931;(c &#8712; C) size[K&#771;_t^c] &#8810; t   # 保持高稀疏率</code></pre>
+    <table>
+      <thead><tr><th>分支</th><th>做法</th><th>实验参数</th><th>负责什么</th></tr></thead>
+      <tbody>
+        <tr><td>compression (cmp)</td><td>连续块经带块内位置编码的 MLP 压成 block-level key</td><td>块长 <code>l=32</code>，步长 <code>d=16</code></td><td>全局粗粒度扫描，不漏远处线索</td></tr>
+        <tr><td>selection (slc)</td><td>复用 cmp 的 attention score 诱导块重要度，按块 top-n 选</td><td>选块 <code>l'=64</code>，<code>n=16</code>（含 1 个首块 + 2 个局部块）</td><td>细粒度精确检索</td></tr>
+        <tr><td>sliding window (win)</td><td>显式保留最近 <code>w</code> 个 token</td><td><code>w=512</code></td><td>隔离局部模式，避免它吃掉另两个分支的梯度</td></tr>
+      </tbody>
+    </table>
+
+    <h3>② 压缩与选块：用重叠块换覆盖，用 score 复用换免费重要度</h3>
+    <p>
+      压缩分支把 <code>k_{id+1:id+l}</code> 经 <code>φ</code> 映成一个 key，步长 <code>d &lt; l</code>（实验 16 &lt; 32）让相邻块重叠，论文称是为了缓解<strong>信息碎片化</strong>。由此产生的压缩 attention 分数 <code>p_t^cmp = Softmax(q_tᵀK̃_t^cmp)</code> 被直接当作选块重要度的信号：当压缩块与选块同粒度（<code>l'=l=d</code>）时两者完全相同；一般情形按 <code>l/d</code> 与 <code>l'/d</code> 做求和聚合。这样选择分支不需要再算一遍全量 attention score。
+    </p>
+    <p>
+      为什么按<strong>块</strong>而不是按 token 选？现代 GPU 对连续块读取的吞吐远高于随机索引读取，块计算也能吃满 Tensor Core；论文还指出 attention score 具有空间连续性——相邻 key 的重要度相近。GQA/MQA 下同一 group 的 query heads 选择要一致：把组内各 head 的 <code>p_t^slc</code> 求和得到共享选择，于是同一个 KV 块只加载一次。这与本站 <a href="daily-2026-10-19-algo-mqa-gqa-mla.html">MQA → GQA → MLA</a> 的访存逻辑是同一条线。
+    </p>
+
+    <h3>③ 滑窗为什么要有独立的 K/V</h3>
+    <p>
+      局部模式学得最快，很容易主导训练，让压缩和选择分支沦为摆设。NSA 的做法是把局部上下文单独切给 sliding window 分支，并且<strong>三个分支各配独立的 K/V</strong>：这样局部信息不会通过共享 K/V 被另外两个分支抄近路（shortcut learning），gate 才有机会真正学会「什么时候该看远处」。这是本文容易被忽略但很关键的设计——稀疏模式如果靠推理时硬贴，就不会有这种训练期的分工约束。
+    </p>
+
+    <h3>④ kernel：group-centric loading，把 query 放进 grid、把 KV 放进 SRAM</h3>
+    <p>
+      压缩分支和滑窗分支可以直接复用 FlashAttention-2 kernel；难的是稀疏选择：不同 query 需要不同的 KV 块，按 query block 连续加载会造成碎片化访存。NSA 的 Triton kernel 做三件事：
+    </p>
+    <ul>
+      <li><strong>Group-centric data loading</strong>：同一个 GQA group 内所有 query head 共享同一组稀疏 KV 块，内循环一次性把该位置整组的 query 载入 SRAM；</li>
+      <li><strong>Shared KV fetching</strong>：按 <code>I_t</code> 顺序加载连续 KV 块（<code>B_k | l'</code>），消除组内重复传输；</li>
+      <li><strong>Outer loop on grid</strong>：每个 query block 的内循环长度近似相同（正比于 n=16），把 query/output 循环放进 Triton 的 grid scheduler，均衡 SM 负载。</li>
+    </ul>
+    <p>
+      对比对象也是 Triton 版 FlashAttention-2，硬件是 8 × A100，尽量排除后端差异。这个「算术强度平衡」的思路和 <a href="daily-2026-10-08-algo-flashattention.html">FlashAttention</a> 一脉相承：不是少算多少 FLOPs，而是少搬多少 HBM 数据。
+    </p>
+
+    <h3>⑤ 效率：64K 上 decode 11.6×、前向 9.0×、反向 6.0×</h3>
+    <p>Table 4 按「等效 token 数」统计单次 attention 的访存量：</p>
+    <table>
+      <thead><tr><th>上下文长度</th><th>Full Attention 访存</th><th>NSA 访存</th><th>预期加速</th></tr></thead>
+      <tbody>
+        <tr><td>8,192</td><td>8,192</td><td>2,048</td><td>4.0×</td></tr>
+        <tr><td>16,384</td><td>16,384</td><td>2,560</td><td>6.4×</td></tr>
+        <tr><td>32,768</td><td>32,768</td><td>3,584</td><td>9.1×</td></tr>
+        <tr><td><strong>65,536</strong></td><td><strong>65,536</strong></td><td><strong>5,632</strong></td><td><strong>11.6×</strong></td></tr>
+      </tbody>
+    </table>
+    <p>
+      Figure 6 的实测（同样 8×A100、Triton 后端）：随上下文变长，NSA 的加速逐步拉大，64K 时<strong>前向最高 9.0×、反向最高 6.0×</strong>。decode 阶段的加速来自访存减少（Table 4 的 11.6× 是「预期」，正文称实测 latency 随解码长度增长显著下降、最高 11.6×）；prefill/backward 是计算密集，加速幅度低于访存比，因为压缩 MLP、gate、kernel 启动本身也要算。注意这些数字来自 NSA 自己的 kernel 与 FA2 对比，不等于端到端模型推理加速。
+    </p>
+
+    <h3>⑥ 效果：通用 9 项赢 7 项，LongBench +3.2 pp，64K 大海捞针全位置满分</h3>
+    <table>
+      <thead><tr><th>基准</th><th>Full Attention</th><th>NSA</th><th>差值</th></tr></thead>
+      <tbody>
+        <tr><td>MMLU 5-shot</td><td>0.567</td><td>0.565</td><td>−0.002</td></tr>
+        <tr><td>MMLU-PRO 5-shot</td><td>0.279</td><td>0.286</td><td>+0.007</td></tr>
+        <tr><td>CMMLU 5-shot</td><td>0.576</td><td>0.587</td><td>+0.011</td></tr>
+        <tr><td>BBH 3-shot</td><td>0.497</td><td>0.521</td><td>+0.024</td></tr>
+        <tr><td>GSM8K 8-shot</td><td>0.486</td><td>0.520</td><td>+0.034</td></tr>
+        <tr><td>MATH 4-shot</td><td>0.263</td><td>0.264</td><td>+0.001</td></tr>
+        <tr><td>DROP 1-shot F1</td><td>0.503</td><td>0.545</td><td>+0.042</td></tr>
+        <tr><td>MBPP 3-shot</td><td>0.482</td><td>0.466</td><td>−0.016</td></tr>
+        <tr><td>HumanEval 0-shot</td><td>0.335</td><td>0.348</td><td>+0.013</td></tr>
+        <tr><td><strong>平均</strong></td><td><strong>0.443</strong></td><td><strong>0.456</strong></td><td><strong>+0.013</strong></td></tr>
+      </tbody>
+    </table>
+    <p>
+      LongBench 上 NSA 平均 0.469 vs Full 0.437（+0.032），HPQ +0.087、2Wiki +0.051、LCC +0.069、PassR-en +0.075；64K 大海捞针在所有位置达到 perfect retrieval accuracy。AIME 24 上（R1 蒸馏、10B tokens 的 32k 长度数学 trace SFT，温度 0.7 / top-p 0.95、每题 16 回答取均值）NSA-R 在 8k / 16k 生成上限分别是 0.121 / 0.146，Full Attention-R 是 0.046 / 0.092（+0.075 / +0.054）。论文没有给出预训练 FLOPs 减少的具体百分比，只说预训练 loss 曲线更平稳且更低；引用时别说成「训练省了 X%」。
+    </p>
+
+    <h3>⑦ box 小验证：三分支 token 预算逐项对上 Table 4</h3>
+    <pre><code># 纯 Python：l=32, d=16, l'=64, n=16, w=512
+# N_t = t/d（压缩块数，t 可被 d 整除） + n*l'（选块内 token） + w（滑窗）
+t=  8192  cmp= 512  sel=1024  win=512  total=2048  speedup=4.0x
+t= 16384  cmp=1024  sel=1024  win=512  total=2560  speedup=6.4x
+t= 32768  cmp=2048  sel=1024  win=512  total=3584  speedup=9.1x
+t= 65536  cmp=4096  sel=1024  win=512  total=5632  speedup=11.6x
+
+Table 1 均分复核：0.456 − 0.443 = 0.013
+LongBench 均分复核：0.469 − 0.437 = 0.032</code></pre>
+    <p>
+      四项与论文 Table 4 逐项一致。读法很有意思：<strong>选块与滑窗的 token 数是常数</strong>（1024 + 512 = 1536），随长度增长的只有压缩块数 <code>t/16</code>；因此稀疏率随长度单调变好，这正是 Figure 6 里「越长越划算」的来源。代价是压缩分支用的是有损 MLP 聚合——如果关键信息被 32-token 块压没了，后面 16 个 64-token 选块也救不回来；64K 大海捞针满分说明至少在单针检索上没丢，但多针、强推理场景仍需另测。
+    </p>
+
+    <h2>实践建议</h2>
+    <ul>
+      <li><strong>稀疏要「原生」</strong>：如果训练时没用过稀疏模式，推理时换 NSA 之类分支结构不会有论文里的效果；训练成本预算有限时，至少做一段稀疏继续预训练 + SFT 对齐。</li>
+      <li><strong>三分支不要合并 K/V</strong>：独立的滑窗 K/V 是防止局部 shortcut 的关键；偷懒共享会让 gate 学不到「看远处」的策略。</li>
+      <li><strong>按块选、组内共享选择</strong>：GQA/MQA 模型里把同 group heads 的重要度求和后共享 <code>I_t</code>，既是 NSA 的 kernel 前提，也是降低 KV 传输的实际抓手。</li>
+      <li><strong>把「等效 token 数」当容量规划指标</strong>：本例 <code>t/16 + 1536</code> 可直接估计 decode 访存，比只报 FLOPs 更接近真实延迟；但也别把 11.6× 的访存比当成端到端加速上限。</li>
+      <li><strong>与现有 KV 压缩叠加要小心</strong>：<a href="daily-2026-11-30-algo-streaming-llm.html">StreamingLLM</a> / <a href="https://arxiv.org/abs/2404.14469" target="_blank" rel="noopener">SnapKV</a> 改的是 KV cache 留存，NSA 改的是注意力计算图；两者都动滑窗时会互相覆盖，先做单一变量的消融。</li>
+      <li><strong>注意适用边界</strong>：论文用 27B 级模型与 8×A100，比较对象是 Triton FA2；解码加速为访存模型推导 + 作者实测，预训练计算节省没有具体数字，MMLU / MBPP 上还有小幅回退。</li>
+    </ul>
+
+    <h2>思考题</h2>
+    <details>
+      <summary>1. 为什么「推理时按 score 选 top-k token」往往跑不出理论加速？NSA 三处设计分别解决了什么？</summary>
+      <p>随机 token 索引导致非连续访存，Tensor Core 利用率低；top-k 的 key 数随 query 不同而变，kernel 负载均衡差；此外模型训练时从未在稀疏视图下工作，精度会掉。NSA 的对应解法是：(1) 按 64-token 连续块选择，块内访存连续；(2) 用压缩分支的 attention score 免费诱导块重要度，不做额外全量打分；(3) 从预训练起原生使用三分支 + 独立 K/V + gate，让模型学会在这种视图下推理。</p>
+    </details>
+    <details>
+      <summary>2. 压缩步长 d=16 小于块长 l=32 带来什么代价与收益？如果改成 d=l 会怎样？</summary>
+      <p>重叠让每个原始 token 出现在两个压缩块里，重要信息更不容易恰好落在块边界被 MLP 抹平，论文称是为了缓解信息碎片化；代价是压缩块数从 <code>t/32</code> 变成 <code>t/16</code>，decode 访存从 2816（64K，另加 1536）升到 5632——反过来，若 d=l，Table 4 的 64K 总量会降到 2048+1536=3584，理论访存加速约 18.3×。论文没报这个消融，所以不能断言精度是否可接受；这是 token 预算与边界鲁棒性的权衡。</p>
+    </details>
+    <details>
+      <summary>3. 三个分支为什么要独立 K/V 且用可学习 gate 求和，而不是共享一套 K/V 直接拼接？</summary>
+      <p>共享 K/V 时，局部窗口的高频信号会通过同一组 key/value 影响压缩和选择分支的注意力分布，局部模式学得更快，容易让另两个分支的参数学不到东西（shortcut learning）。独立 K/V 把三条信息通路隔开，gate 再根据输入决定各分支权重，训练出的模型才真正具备「远看 + 精选 + 近读」的分工。直接拼接也省不了算力，反而丢掉gate 的动态性。</p>
+    </details>
+    <details>
+      <summary>4. Table 4 的 11.6× 与 Figure 6 的 9.0× / 6.0× 为什么不同？能把 11.6× 当作端到端加速吗？</summary>
+      <p>11.6× 是 decode 阶段按「等效 token 访存量」算出的预期比值（65536 / 5632），decode 是访存瓶颈；prefill 与 backward 还包含 MLP、gate、选块索引等计算，而且 kernel 有启动与同步开销，所以实测前向 9.0×、反向 6.0%。端到端更要看模型其它层、通信、调度和 KV cache 管理，注意力只占一部分时间。引用时应写成「注意力阶段加速」，不要套到整模型 latency。</p>
+    </details>
+    <details>
+      <summary>5. （开放题）NSA 与 <a href="daily-2026-11-24-frontline-diss.html">DisSparse</a> 的 top-p 稀疏都按块/按重要性筛 KV，工程落地时最大的差别在哪？</summary>
+      <p>目标不同：NSA 要在预训练阶段就原生稀疏，因此三分支、gate、独立 K/V 都是模型结构的一部分，改的是训练配方；DisSparse 是在 vLLM 里对已训练好的模型做 top-p nucleus 稀疏，关键是把变长选择结果落成 INT4 key 副本 + 异步 NCCL 传输 + histogram kernel，让 prefill 与 decode 流水线不互相拖累。前者要重训，后者要改 serving；前者精度来自「模型学过」，后者精度来自「nucleus 按质量分布自适应」。两边共同的工程要点是连续块访存与选择开销不能吃掉省下的算力。</p>
+    </details>
+
+    <h2>参考链接</h2>
+    <ul>
+      <li><a href="https://arxiv.org/abs/2502.11089" target="_blank" rel="noopener">arXiv:2502.11089 · Native Sparse Attention: Hardware-Aligned and Natively Trainable Sparse Attention（Yuan et al.，DeepSeek-AI / PKU / UW）</a></li>
+      <li>相关方法：<a href="https://arxiv.org/abs/2205.14135" target="_blank" rel="noopener">FlashAttention（arXiv:2205.14135）</a> · <a href="https://arxiv.org/abs/2309.17453" target="_blank" rel="noopener">StreamingLLM（arXiv:2309.17453）</a> · <a href="https://arxiv.org/abs/2404.14469" target="_blank" rel="noopener">SnapKV（arXiv:2404.14469）</a> · <a href="https://arxiv.org/abs/2305.13245" target="_blank" rel="noopener">GQA（arXiv:2305.13245）</a> · <a href="https://arxiv.org/abs/2412.19437" target="_blank" rel="noopener">DeepSeek-V3（arXiv:2412.19437）</a></li>
+      <li>站内：
+        <a href="daily-2026-10-08-algo-flashattention.html">FlashAttention</a> ·
+        <a href="daily-2026-11-30-algo-streaming-llm.html">StreamingLLM / attention sink</a> ·
+        <a href="daily-2026-10-19-algo-mqa-gqa-mla.html">MQA / GQA / MLA</a> ·
+        <a href="daily-2026-11-24-frontline-diss.html">DisSparse</a> ·
+        <a href="daily-2026-12-01-algo-direct-access-attention.html">直接寻址注意力</a> ·
+        <a href="daily-2026-09-01-kv-cache.html">KV cache 基础</a> ·
+        <a href="daily-2026-10-13-algo-rope.html">RoPE</a> ·
+        <a href="daily-2026-12-02-frontline-envopt.html">今日一线：EnvOpt</a> ·
+        <a href="daily-2026-12-02-harness-model-or-scaffold.html">今日 Harness：Model or Scaffold?</a></li>
+    </ul>
+  </article>
+
+  <footer>
+    <p>© 2026 Xuanbo Guo · Built with ♥ and hosted on GitHub Pages</p>
+  </footer>
+
+  <script src="../assets/main.js"></script>
+</body>
+</html>

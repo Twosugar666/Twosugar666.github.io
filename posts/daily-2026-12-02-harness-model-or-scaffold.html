@@ -1,0 +1,174 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>学习笔记｜模型还是脚手架？交叉分类 IRT 拆开 coding agent 分数——模型占 81%–91% 方差、脚手架 5%–14%，未见组合误差 4–7 pp，25 题自适应测试 r=.98 · Xuanbo Guo</title>
+  <link rel="stylesheet" href="../assets/style.css" />
+</head>
+<body>
+  <nav class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="../index.html">Xuanbo&nbsp;Guo</a>
+      <div class="nav-links">
+        <a href="../index.html#blog">Blog</a>
+        <button id="theme-toggle" aria-label="切换主题">◐</button>
+      </div>
+    </div>
+  </nav>
+
+  <article class="post-body">
+    <a class="back-link" href="../index.html#blog">← 返回博客列表</a>
+    <h1>学习笔记｜模型还是脚手架？交叉分类 IRT 拆开 coding agent 分数——模型占 81%–91% 方差、脚手架 5%–14%，未见组合误差 4–7 pp，25 题自适应测试 r=.98</h1>
+    <p class="post-meta">2026-12-02 · 收藏夹：Harness / Agent · 学习笔记<br />
+      来源：Okan Bulut（Centre for Research in Applied Measurement and Evaluation, University of Alberta）· <em>Model or Scaffold? Decomposing the Ability of AI Coding Agents with Explanatory Item Response Theory</em>（<a href="https://arxiv.org/abs/2611.41619" target="_blank" rel="noopener">arXiv:2611.41619</a>，cs.AI，v1 2026-11-30；17 KB 的单作者理论/实证短文）。<br />
+      数字均为论文自报（Table 1–4 与正文）；「box 小验证」为本文用纯 Python 的算术复核，非论文数据。
+      交叉：
+      <a href="daily-2026-10-23-harness-scaling.html">Harness Scaling</a>、
+      <a href="daily-2026-09-21-harness-design-study.html">harness 设计研究</a>、
+      <a href="daily-2026-12-01-harness-model-driven-context.html">模型自管上下文</a>、
+      <a href="daily-2026-10-30-batch-invariance-kernel-agent.html">验收闸门</a>。</p>
+
+    <h2>背景与动机</h2>
+    <p>
+      Harness 圈子里最常见的争论是：某个 agent 榜单涨了 5 个点，到底是模型进步，还是脚手架（tools / prompts / retries / budget）调得好？<strong>榜单只给每个 agent 一个 resolve rate，无法归因</strong>；更麻烦的是模型与脚手架高度混杂——大多数模型只在某一个 scaffold 里出现过，换个人复现往往连「同一个模型」都没对上。
+    </p>
+    <p>
+      这篇论文把心理测量学的<strong>解释性项目反应理论（explanatory IRT）</strong>搬过来：任务是被试作答的「题」，run 是「人」，模型与脚手架是交叉随机效应。它给的不是「A 比 B 强多少」，而是<strong>能力方差有多少归模型、多少归脚手架、多少归二者的组合</strong>，并且能在只见过模型和脚手架（但没见过这个配对）时预测新 run 的分数。本站 <a href="daily-2026-10-23-harness-scaling.html">Harness Scaling</a> 用正交表做组件归因，本文则给出统计上更完整的归因框架和不确定性区间。
+    </p>
+
+    <h2>机制拆解</h2>
+    <h3>① 交叉分类 IRT：把 run 的能力写成三层随机效应</h3>
+    <p>对每个 run <code>a</code> 在任务 <code>j</code> 上的成败 <code>y_aj ∈ {0,1}</code>：</p>
+    <pre><code>logit P(y_aj = 1) = &#946;_0 + [ &#956;_m(a) + &#947;_s(a) + &#948;_a ] - x_j&#8226;&#946; - &#949;_j
+
+&#956;_m ~ N(0, &#963;&#178;_&#956;)   模型能力
+&#947;_s ~ N(0, &#963;&#178;_&#947;)   脚手架能力
+&#948;_a ~ N(0, &#963;&#178;_&#948;)   模型×脚手架配对 + 版本/prompt/预算等未记录差异 + run 噪声
+&#949;_j ~ N(0, &#963;&#178;_&#949;)   任务难度残差；b_j = -&#946;&#8320; + x_j&#8226;&#946; + &#949;_j</code></pre>
+    <p>
+      纯加性模型令 <code>σ²_δ = 0</code>；论文用似然比检验拒绝这个约束，但也发现偏离不大。估计用 Laplace 近似最大似然（<code>lme4::glmer</code> 经 <code>eirm::eirm</code> 调用，optimizer nloptwrap），单次拟合几分钟；标准误与区间用参数 bootstrap（100 次）。<code>δ_a</code> 的解释很关键：它不是纯粹的「交互作用」，还吸收了 leaderboard metadata 没记录的 scaffold 版本、attempt 预算、prompt 差异和 run 间噪声。
+    </p>
+
+    <h3>② 数据：166 次 SWE-bench Verified + 143 次 Terminal-Bench 2.0</h3>
+    <table>
+      <thead><tr><th>项目</th><th>SWE-bench Verified</th><th>Terminal-Bench 2.0</th></tr></thead>
+      <tbody>
+        <tr><td>原始 / 清洗后 runs</td><td>168 → <strong>166</strong>（删 2 个 task-level 文件损坏）</td><td><strong>143</strong></td></tr>
+        <tr><td>观测量</td><td>83,000 个 task 结果，500 题/run</td><td>62,682 次 attempt，89 题/run × 5 次</td></tr>
+        <tr><td>设计规模</td><td>111 模型 × 65 scaffold；93/111 模型只在一个 scaffold 出现</td><td>55 模型 × 45 scaffold；29/55 模型跨多个 scaffold</td></tr>
+        <tr><td>Connected core</td><td><strong>35 runs</strong> / 10 模型 / 10 scaffold</td><td><strong>98 runs</strong> / 26 模型 / 18 scaffold</td></tr>
+        <tr><td>整体表现</td><td>平均 resolve .531，范围 .004–.792；27 题所有 run 都解不出</td><td>成功率 47.2%</td></tr>
+      </tbody>
+    </table>
+    <p>
+      「connected core」的定义是反复删掉「模型只出现在一个 scaffold」或「scaffold 只与一个模型搭配」的 run 直到不动点——只有这样模型和脚手架才真正交叉，方差分解才有意义。作者也标出两个脏数据：Gemini 3 Pro in mini-swe-agent 的 metadata 报 69.6% 但 task 文件全 unresolved；Claude 3.7 Sonnet 报 52.8% 却标 89.8% unresolved。删掉它们使 pair 方差从 <strong>1.67 降到 0.29 logits²</strong>（五倍以上），这个细节本身就是对 harness 评测的一记提醒。
+    </p>
+
+    <h3>③ 方差分解：全榜混杂时的 38% 脚手架份额不可信</h3>
+    <table>
+      <thead><tr><th>数据切分</th><th>模型</th><th>脚手架</th><th>配对</th><th>关键方差成分（logits²）</th></tr></thead>
+      <tbody>
+        <tr><td>SWE-bench 全部 166 runs</td><td>53%</td><td><strong>38%</strong></td><td>9%</td><td>&#956; 1.66 / &#947; 1.19 / &#948; 0.29</td></tr>
+        <tr><td><strong>SWE-bench connected core</strong>（35 runs）</td><td><strong>81%</strong></td><td><strong>14%</strong></td><td><strong>5%</strong></td><td>&#956; 5.11 / &#947; 0.85 / &#948; 0.31</td></tr>
+        <tr><td>SWE-bench 单模型 runs（109）</td><td>68%</td><td>24%</td><td>7%</td><td>59 模型 / 39 scaffold</td></tr>
+        <tr><td><strong>Terminal-Bench 全部 143 runs</strong></td><td><strong>88%</strong></td><td><strong>8%</strong></td><td><strong>4%</strong></td><td>&#956; 2.40 / &#947; 0.22 / &#948; 0.10</td></tr>
+        <tr><td><strong>Terminal-Bench connected core</strong>（98 runs）</td><td><strong>91%</strong></td><td><strong>5%</strong></td><td><strong>4%</strong></td><td>pair SD 0.31 logits</td></tr>
+      </tbody>
+    </table>
+    <p>
+      论文讨论区把结论收敛成一句：<strong>模型 81%–91%，脚手架 5%–14%，配对 4%–5%</strong>。全 SWE-bench 上那个 38% 脚手架份额是被设计稀疏骗出来的——93 个模型只出现在一个 scaffold 里，「模型效应」和「脚手架效应」根本无法分离。删掉 pair 项去拟合加性模型会把脚手架份额抬到 19%，即把一部分配对噪声错误地记到脚手架账上。bootstrap 区间也说明不确定性不小：SWE core 的模型份额 .54–.93、脚手架 .02–.39；Terminal-Bench 全量则是模型 .82–.93、脚手架 .04–.14。
+    </p>
+
+    <h3>④ 加性被拒绝，但预测仍然可用：未见组合误差 4–7 pp</h3>
+    <p>
+      SWE core 的似然比检验：删模型 χ²(1)=24.7 (p&lt;.001)，删配对 χ²(1)=184.9 (p&lt;.001)，删脚手架 χ²(1)=2.6 (p=.11，且在边界上检验保守)。Terminal-Bench core 三项都显著（15.3 / 145.4 / 181.2）。五折交叉验证的 held-out run 结果（Table 4）：
+    </p>
+    <table>
+      <thead><tr><th>held-out 可见性</th><th>n</th><th>全样本均值 MAE</th><th>同模型其他 run 均值 MAE</th><th>加性规则 MAE</th><th>IRT MAE</th><th>95% 覆盖</th></tr></thead>
+      <tbody>
+        <tr><td>同配对已在训练集</td><td>24</td><td>14.4</td><td>4.5</td><td>10.3</td><td><strong>4.6</strong></td><td>.58</td></tr>
+        <tr><td>模型与脚手架都见过、但未同组</td><td>36</td><td>19.3</td><td>7.2</td><td>13.7</td><td><strong>7.4</strong></td><td>.94</td></tr>
+        <tr><td>只见过其一</td><td>83</td><td>16.1</td><td>15.7</td><td>9.6</td><td>11.2</td><td>.96</td></tr>
+        <tr><td>两者都没见过</td><td>23</td><td>11.8</td><td>11.8</td><td>11.8</td><td>11.7</td><td>1.00</td></tr>
+      </tbody>
+    </table>
+    <p>
+      Terminal-Bench leave-one-run-out 里，102 个「两者都见过」的 run 的 MAE 是 <strong>4.1 pp</strong>（同模型均值 4.9、加性 12.1、全样本均值 18.4，覆盖 93%）。这就是摘要里「4–7 pp」的来源。注意第一行覆盖率只有 .58：同配对重复 run 的 IRT 区间偏窄，pair 内的 run-to-run 噪声没被完全建模。
+    </p>
+
+    <h3>⑤ 25 题自适应测试：r=.98，误差 3.2 pp</h3>
+    <p>
+      既然有了题目难度参数，就可以顺序挑「难度最接近当前能力估计」的未用题（Rasch 模型下 Fisher 信息最大）。对 held-out run：10 题自适应 r=.94 vs 随机 .88；<strong>25 题 .98 vs .95</strong>；50 题 .99 vs .97。25 题自适应的 resolve rate 误差 3.2 pp（模型化随机 4.8、裸比例 7.0）。对 harness 工程的意义很直接：<strong>评估一个新脚手架不必每次跑满 500 题</strong>，前提是已有一批被标定过的题目难度和同一个 Rasch 尺度。Terminal-Bench 上用其他 scaffold 学到的模型效应，与 Terminus 2 固定 scaffold 下的能力相关 .95（Spearman .93）。
+    </p>
+
+    <h3>⑥ box 小验证：方差份额与误差下降的算术复核</h3>
+    <pre><code># 纯 Python：用论文给出的方差成分复算份额（非论文新实验）
+SWE-bench all 166 runs   model 52.9%  scaffold 37.9%  pair 9.2%
+SWE-bench connected core model 81.5%  scaffold 13.6%  pair 4.9%
+Terminal-Bench all 143   model 88.2%  scaffold  8.1%  pair 3.7%
+
+未见配对 MAE（pp）         IRT    同模型  加性规则  全样本均值
+SWE-bench (36 runs)        7.4     7.2     13.7      19.3
+Terminal-Bench (102 runs)  4.1     4.9     12.1      18.4
+相对加性的误差下降：SWE 46.0%，Terminal-Bench 66.1%
+
+自适应 25 题：r=.98 vs 随机 .95；MAE 3.2 vs 4.8 vs 裸比例 7.0</code></pre>
+    <p>
+      第一组数字说明为什么必须看 connected core：同样的方差成分公式，在稀疏设计上给出「脚手架 37.9%」，在交叉设计上只剩 13.6%。第二组说明 IRT 的价值不在拟合已知 run，而在<strong>预测未见配对</strong>——比加性规则少犯 46%–66% 的绝对误差。第三组则把「评估成本」和「统计效率」接上了。
+    </p>
+
+    <h2>实践建议</h2>
+    <ul>
+      <li><strong>做 harness 对照实验时强制交叉</strong>：至少让每个候选 scaffold 跑 2 个以上模型、每个模型进 2 个以上 scaffold；否则「脚手架提升」和「模型差异」在统计上不可分，榜单的 38% 脚手架份额就是反例。</li>
+      <li><strong>把 attempt 预算、超时、scaffold 版本写进 metadata</strong>：这些差异被论文归进 <code>δ_a</code>，会伪装成交互效应；缺失它们会让任何归因都带系统性偏差。</li>
+      <li><strong>新组合上线前先做预测</strong>：用已有 model/scaffold 效应预测新组合的 resolve rate（论文 MAE 4–7 pp），若实测显著偏离，优先查配置漂移而不是急着更新排行榜。</li>
+      <li><strong>用自适应短测做回归</strong>：25 题 r=.98 的前提是题库难度已标定；维护一组固定「锚题」比每次随机抽题更稳，也更容易比较不同版本的 harness。</li>
+      <li><strong>对「脚手架贡献 X%」这类说法保持警惕</strong>：先看是不是 connected design、有没有 pair 项、bootstrap 区间多宽。SWE core 的脚手架区间 .02–.39，几乎横跨整个量级。</li>
+      <li><strong>与工程侧闸门配合</strong>：统计归因回答「谁更强」，<a href="daily-2026-10-30-batch-invariance-kernel-agent.html">BIEvolve</a> 那种验收闸门回答「结果可不可信」；两者都进 CI，榜单才有决策价值。</li>
+    </ul>
+
+    <h2>思考题</h2>
+    <details>
+      <summary>1. 为什么全 SWE-bench 的方差分解给出「脚手架 38%」，而 connected core 只有 14%？哪一个更可信？</summary>
+      <p>因为 111 个模型里有 93 个只出现在一个 scaffold 中，模型与脚手架完全混杂：一个模型在某个 scaffold 上表现好，模型效应和脚手架效应无法分离，随机效应模型会把大量方差记到脚手架头上。Connected core 反复删除只出现一次的模型和 scaffold，留下 35 runs / 10 模型 / 10 scaffold 的交叉设计，方差才可识别。因此 14% 更可信，但区间 .02–.39 很宽，只能说「脚手架份额远小于模型、且不确定」，不能精确断言是 14%。</p>
+    </details>
+    <details>
+      <summary>2. pair 项 &#948;_a 里混了交互作用、版本差异和噪声。既然如此，为什么还要保留它？</summary>
+      <p>删掉它会让加性模型把这部分方差吸收到模型或脚手架效应里——论文里就是脚手架份额从 14% 抬到 19%。保留 <code>δ_a</code> 至少让「不可解释的部分」单独可见，并且给预测未见配对时提供正确的不确定性（conditional variances + <code>σ²_δ</code>）。代价是同配对重复 run 的预测区间仍偏窄（覆盖 .58），说明 run-to-run 噪声没有被完全刻画。</p>
+    </details>
+    <details>
+      <summary>3. 25 题自适应测试 r=.98 能否直接用于「任意新任务、任意新 harness」？需要哪些前提？</summary>
+      <p>不能。它依赖已标定的题目难度参数、同一 Rasch 尺度上的能力估计，以及任务特征（如 repository）相对稳定。新任务若难度未标定，或新 harness 改变了预算/工具集导致 <code>δ_a</code> 变大，自适应短测的误差会显著上升。论文模拟里 pair SD 从 0.3 升到 1.0 时，未见配对预测相关从 .91 掉到 .58、误差从约 5 点升到 14–15 点。上线前需要用锚题重新校准。</p>
+    </details>
+    <details>
+      <summary>4. 两个损坏的 run 把 pair 方差从 0.29 抬到 1.67 logits²。这对「榜单数字可信度」意味着什么？</summary>
+      <p>意味着 task-level 文件与 metadata 不一致这类工程错误，会产生比「模型与脚手架交互」大得多的伪方差，进而污染归因与预测。任何基于 leaderboard 的统计分析都必须先做一致性校验：metadata resolve rate 与逐题结果逐一对账，异常样本单独剔除或标记。否则模型/脚手架份额的结论可能被两条坏数据带偏。</p>
+    </details>
+    <details>
+      <summary>5. （开放题）如果把这套 IRT 迁移到 RL rollout 质量归因——把 prompt 当「题」、sampling 配置当「脚手架」，会遇到什么新困难？</summary>
+      <p>最大困难是题目本身在变：RL 训练中 prompt 分布随策略演化，难度参数 <code>b_j</code> 不再是固定的；rollout 之间不独立（同一组内共享 prompt 与模型状态），违反 IRT 的局部独立性假设；奖励不只是 0/1，可能需要 graded response 模型。可行做法是把分析限制在固定 checkpoint 的固定评估集上，用类似 <a href="daily-2026-10-20-harness-hda.html">Harness-Delta Attribution</a> 的 paired bootstrap 控制混杂，再逐步放宽假设。</p>
+    </details>
+
+    <h2>参考链接</h2>
+    <ul>
+      <li><a href="https://arxiv.org/abs/2611.41619" target="_blank" rel="noopener">arXiv:2611.41619 · Model or Scaffold? Decomposing the Ability of AI Coding Agents with Explanatory Item Response Theory（Okan Bulut，University of Alberta）</a></li>
+      <li>数据与相关评测：<a href="https://arxiv.org/abs/2310.06770" target="_blank" rel="noopener">SWE-bench（arXiv:2310.06770）</a> · <a href="https://arxiv.org/abs/2601.11868" target="_blank" rel="noopener">Terminal-Bench 2.0（arXiv:2601.11868）</a> · <a href="https://github.com/SWE-bench/experiments" target="_blank" rel="noopener">SWE-bench experiments 仓库</a> · <a href="https://github.com/dariakryvosheieva/agent-psychometrics" target="_blank" rel="noopener">agent-psychometrics 数据</a></li>
+      <li>站内：
+        <a href="daily-2026-10-23-harness-scaling.html">Harness Scaling</a> ·
+        <a href="daily-2026-09-21-harness-design-study.html">harness 设计研究</a> ·
+        <a href="daily-2026-12-01-harness-model-driven-context.html">模型自管上下文</a> ·
+        <a href="daily-2026-10-30-batch-invariance-kernel-agent.html">BIEvolve 验收闸门</a> ·
+        <a href="daily-2026-10-20-harness-hda.html">Harness-Delta Attribution</a> ·
+        <a href="daily-2026-12-02-frontline-envopt.html">今日一线：EnvOpt</a> ·
+        <a href="daily-2026-12-02-algo-nsa.html">今日算法：NSA</a></li>
+    </ul>
+  </article>
+
+  <footer>
+    <p>© 2026 Xuanbo Guo · Built with ♥ and hosted on GitHub Pages</p>
+  </footer>
+
+  <script src="../assets/main.js"></script>
+</body>
+</html>

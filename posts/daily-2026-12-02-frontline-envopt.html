@@ -1,0 +1,177 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>一线追踪｜EnvOpt：让数据 agent 不再「瞎造环境」——可追溯行为图 + 独立审阅的环境构建 + 目标条件反馈，Qwen3-4B 三基准平均 +16.22 pp，可学习任务率 21.4%→58.5% · Xuanbo Guo</title>
+  <link rel="stylesheet" href="../assets/style.css" />
+</head>
+<body>
+  <nav class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="../index.html">Xuanbo&nbsp;Guo</a>
+      <div class="nav-links">
+        <a href="../index.html#blog">Blog</a>
+        <button id="theme-toggle" aria-label="切换主题">◐</button>
+      </div>
+    </div>
+  </nav>
+
+  <article class="post-body">
+    <a class="back-link" href="../index.html#blog">← 返回博客列表</a>
+    <h1>一线追踪｜EnvOpt：让数据 agent 不再「瞎造环境」——可追溯行为图 + 独立审阅的环境构建 + 目标条件反馈，Qwen3-4B 三基准平均 +16.22 pp，可学习任务率 21.4%→58.5%</h1>
+    <p class="post-meta">2026-12-02 · 收藏夹：RL / Agent · 一线追踪<br />
+      来源：Zisu Huang、Zicong Zhang、Jingwen Xu、Rui Wang、Yifan Yang、Muzhao Tian、Xuemei Gao、Qi Dai、Bei Liu、Kai Qiu、Dongdong Chen、Xiaoqing Zheng、Chong Luo · <em>EnvOpt: Closed-Loop Environment Optimization for Agent Post-Training</em>（<a href="https://arxiv.org/abs/2611.41901" target="_blank" rel="noopener">arXiv:2611.41901</a>，cs.AI，v1 2026-11-30）。机构：arXiv 页未列 affiliation；一作个人主页标注复旦大学 NLP 组、微软亚洲研究院实习（合作者含 Xiaoqing Zheng、Chong Luo、Dongdong Chen 等），此处仅按可核查的主页信息标注，不推算其余作者机构。<br />
+      数字均为论文自报，见其 Table 1 / Figure 3–5；「box 小验证」为本文用纯 Python 实跑，非论文数据。
+      交叉：
+      <a href="daily-2026-11-30-frontline-maco-rl.html">Maco-RL 混合任务</a>、
+      <a href="daily-2026-11-23-frontline-crossenv.html">CrossEnv 环境合成</a>、
+      <a href="daily-2026-11-27-frontline-splice-options.html">SPLICE 全失败组</a>、
+      <a href="daily-2026-11-30-harness-vsft.html">vSFT 反馈内化</a>、
+      <a href="daily-2026-12-01-harness-model-driven-context.html">模型自管上下文</a>。</p>
+
+    <h2>背景与动机</h2>
+    <p>
+      数据驱动的递归自我改进（data-centric RSI）在语言模型上已经跑通：模型产生行为 → 行为变成新数据 → 再用数据训练模型。换到<strong>工具调用 agent</strong>，数据不再是静态文本，而是<strong>可执行环境</strong>（数据库、API 模拟器、代码仓库、验证器）。论文指出，这一多出来的环节让闭环很容易断成三截：agent 没看清目标模型到底缺什么（行为理解不完整）、写出来的环境没有忠实实现训练意图（环境实现不忠实）、上一轮的反馈没有真正进入下一轮（反馈断连）。结果就是「每轮都在造环境，但每轮都像第一次造」。
+    </p>
+    <p>
+      这和本站此前两条线正好互补：<a href="daily-2026-11-23-frontline-crossenv.html">CrossEnv</a> 解决「从已有工具能力自动合成任务」，<a href="daily-2026-11-30-frontline-maco-rl.html">Maco-RL</a> 解决「多任务混训的配额与缓冲」，而 EnvOpt 关心的是<strong>环境本身随模型变化而演化</strong>——目标模型变强了，旧任务就失去梯度，环境必须跟着重做。它把「数据 agent」当成一个需要被严谨约束的研究者，而不是一个自由发挥的代码生成器。
+    </p>
+
+    <h2>机制拆解</h2>
+    <h3>① 闭环写成三方程，三截断各配一个组件</h3>
+    <p>论文把每一轮 <code>t</code> 的数据研究循环写成：</p>
+    <pre><code>D_t = DataAgent(C_t)                         # 研究上下文 → 环境/任务/验证器
+(&#960;_{t+1}, F_t) = TrainEval(&#960;_t, D_t)          # 目标模型 GRPO 训练 + 公开集评估
+C_{t+1} = UpdateContext(C_t, D_t, F_t)        # 反馈写回上下文，进入下一轮</code></pre>
+    <table>
+      <thead><tr><th>截断</th><th>表现</th><th>EnvOpt 组件</th><th>作用</th></tr></thead>
+      <tbody>
+        <tr><td>行为理解不完整</td><td>agent 报告泛泛而谈，漏掉失败机制</td><td><strong>TBM</strong> Traceable Behavioral Map</td><td>每条机制保留到源轨迹的链接，分层合并 + 抽样审查</td></tr>
+        <tr><td>环境实现不忠实</td><td>任务能跑，但不对应想练的能力</td><td><strong>IEC</strong> Iterative Environment Construction</td><td>规划 → builder 实现 → 独立 review → 修订，产出环境/任务/验证器三元组</td></tr>
+        <tr><td>反馈断连</td><td>训练奖励和评估各说各话</td><td><strong>TCR</strong> Target-Conditioned Context Refinement</td><td>按能力目标对齐「训练目标 ↔ 实际 RL ↔ 目标评估」</td></tr>
+      </tbody>
+    </table>
+
+    <h3>② TBM：既保留证据，又比 vanilla 分析短 12%–29%</h3>
+    <p>
+      TBM 先从原始轨迹（指令、工具定义、观察到的交互）抽取机制并保留源链接，再做 factor merge 合并共享前提；随后<strong>随机抽 10% 的机制记录</strong>做审查，检查合并后的报告有没有把样本中的机制及其适用条件保留下来，最后 Repair + Supplement。报告只留四个字段：domain、environment、task behavior、failure behavior。
+    </p>
+    <p>
+      论文在 1,860 条轨迹（BFCL 1,200 / τ²-Bench 417 / AppWorld 243，620 个任务 × 3 次重复）上量这个覆盖率：TBM 的任务模式覆盖率 78.1%、失败机制覆盖率 58.8%，相比 vanilla agent 分析分别 <strong>+18.4 pp / +23.2 pp</strong>；BFCL-v4 上最大，达 +26.6 pp / +31.9 pp。有意思的是报告反而更短（−12%–29%）——「可追溯」不是把原文堆进去，而是带链接的结构化压缩。
+    </p>
+
+    <h3>③ IEC：builder 与 reviewer 分离，probe rollout 做验收</h3>
+    <p>
+      IEC 先由数据 agent 根据研究上下文选定要新建/修订的环境，写清 objective、requirements、expected behaviors；再把实现交给持久化的 Env Builder subagent，产出 <code>(environment, task, verifier)</code>。验收不是 builder 自评：当前目标模型在代表性任务上跑 probe rollouts，独立 review agent 检查实现正确性、目标对齐、潜在难度，并给出接受或修订意见——实现问题退回同一个 builder，规格/难度问题退回主 data agent。这一步是「环境可执行」和「环境可学习」之间的闸门。
+    </p>
+
+    <h3>④ TCR：把奖励、训练动态、评估结果挂在同一个能力目标上</h3>
+    <p>
+      数据 agent 在改环境前先写下 target requirement、expected effect、相关公开评测任务；随后做版本感知的证据对齐：环境版本、训练任务 ID、被接受的实例、真实的 RL group / rollout、评测任务与目标分数。最后做 expectation–observation 对比：训练奖励是否出现组内差异、相关评测是否改善、哪些观察支持或反驳了当初的预期，写入 <code>C_{t+1}</code> 决定下一轮是改机制、调难度、改采样，还是直接暂停这个环境。
+    </p>
+
+    <h3>⑤ 主结果：三个模型、三个基准，全部拿下最高均分</h3>
+    <p>训练设置：外层 10 轮、每轮 96 个任务（共 960），GRPO rollout batch 8、group size 8、学习率 3e−6、KL 系数 0.005；最终在 private test split 上取 3 次评估平均。Table 1 关键行（分数为论文原值）：</p>
+    <table>
+      <thead><tr><th>模型</th><th>方法</th><th>τ²-Bench</th><th>BFCL-v4</th><th>AppWorld</th><th>Avg.</th></tr></thead>
+      <tbody>
+        <tr><td rowspan="3">Qwen3-4B-Instruct-2507</td><td>None（未训练）</td><td>31.89</td><td>25.42</td><td>8.93</td><td>22.08</td></tr>
+        <tr><td>Codex-Vanilla</td><td>21.58</td><td>25.75</td><td>13.69</td><td>20.34</td></tr>
+        <tr><td><strong>EnvOpt</strong></td><td><strong>50.60</strong></td><td><strong>42.08</strong></td><td><strong>22.22</strong></td><td><strong>38.30（+16.22）</strong></td></tr>
+        <tr><td rowspan="3">Qwen3-8B（reasoning）</td><td>None</td><td>28.54</td><td>39.50</td><td>17.86</td><td>28.63</td></tr>
+        <tr><td>Codex-Vanilla</td><td>14.39</td><td>43.67</td><td>6.75</td><td>21.60</td></tr>
+        <tr><td><strong>EnvOpt</strong></td><td><strong>37.41</strong></td><td><strong>46.67</strong></td><td><strong>24.01</strong></td><td><strong>36.03（+7.40）</strong></td></tr>
+        <tr><td rowspan="3">Qwen3-30B-A3B-Instruct</td><td>None</td><td>32.85</td><td>38.08</td><td>25.60</td><td>32.18</td></tr>
+        <tr><td>Codex-Vanilla</td><td>26.86</td><td>40.00</td><td>26.19</td><td>31.02</td></tr>
+        <tr><td><strong>EnvOpt</strong></td><td><strong>40.53</strong></td><td><strong>43.75</strong></td><td>31.35</td><td><strong>38.54（+6.36）</strong></td></tr>
+      </tbody>
+    </table>
+    <p>
+      读表要点：<strong>vanilla agent 基线不是「慢一点」，而是负收益</strong>——三个模型平均分别为 −1.74 / −7.03 / −1.16 pp；EnvOpt 对 vanilla 的优势为 +17.96 / +14.43 / +7.52 pp。对照组里任务量更大的 AWM (3K)、EnvScaler (3K) 也没赢：它们的均分分别是 19.25 / 21.79 / 22.09 和 21.79 / 28.15 / 32.72，说明「多造任务」不等于「造对任务」。顺带注意 30B 的 AppWorld 上 Fixed-Env 拿到 34.52，高于 EnvOpt 的 31.35——EnvOpt 不是逐格全胜，优势在均分与稳定性。
+    </p>
+
+    <h3>⑥ 过程指标：learnable task rate 21.4% → 58.5%</h3>
+    <p>
+      论文给「可学习任务」一个很干脆的定义：<strong>GRPO 组内 8 条 rollout 的 reward 不是常数</strong>。全常数意味着 advantage 全为 0，这组采样对策略更新没有任何信号。Codex-Vanilla 生成的任务只有 21.4% 满足这个条件，后期在 τ² 和 BFCL-v4 上甚至趋近 0%；EnvOpt 是 58.5%，绝对 +37.1 pp、相对 2.7×。这解释了为什么 960 个任务就能压过别人的 3K：有效样本数根本不在一个量级。
+    </p>
+    <p>
+      消融上，只开 TBM / TCR / IEC 三个单组件都胜过 Codex-Vanilla，但完整 EnvOpt 在每个基准上都最好，超出最强单组件 1.98–6.00 pp（Figure 5，论文未给逐柱数值，此处只引文字结论）。联合三个 benchmark 优化、在 ACEBench 与 API-Bank 上零反馈的 OOD 测试里：4B / 8B 平均提升 7.56 / 6.58 pp，OOD 上 4B 为 +0.56（ACEBench）/ +5.87（API-Bank）pp，8B 为 +4.17 / +1.13 pp——不算大，但方向一致。
+    </p>
+
+    <h3>⑦ box 小验证：为什么「任务太难」也会让 GRPO 归零</h3>
+    <pre><code># 纯 Python，无 numpy。G=8，设每条 rollout 独立成功概率 p，
+# P(组内 reward 非常数) = 1 - p^G - (1-p)^G
+p=0.02  -&gt; 0.149      p=0.03  -&gt; 0.216      p=0.05  -&gt; 0.337
+p=0.10  -&gt; 0.570      p=0.105 -&gt; 0.588      p=0.20  -&gt; 0.832
+p=0.50  -&gt; 0.992      p=0.95  -&gt; 0.337
+
+反解论文报告的 learnable rate：
+21.4% -&gt; p≈0.0297（模型复算 0.2143）
+58.5% -&gt; p≈0.1041（模型复算 0.5850）
+
+Table 1 均分算术复核（EnvOpt − None）：
+4B  38.30 − 22.08 = +16.22 pp
+8B  36.03 − 28.63 = +7.40 pp
+30B 38.54 − 32.18 = +6.36 pp</code></pre>
+    <p>
+      这条曲线是理解「可学习任务率」的关键：p=0.5 时 99.2% 的组有梯度，p=0.03 或 0.95 都只剩三成左右。用均匀伯努利模型反解，vanilla 的任务像成功概率约 3% 的「过难任务」，EnvOpt 的像约 10% 的「边界任务」——注意这只是量级对照，论文的真实任务成功率分布不是单一 p，作者也没有声称做了这个反解。实践含义却很直接：<strong>生成任务时要把难度卡在目标模型的能力边界，而不是「看起来复杂」</strong>；这与 <a href="daily-2026-11-20-frontline-reverse-curriculum.html">Depth Before Breadth</a> 的近边界集是同一件事的两种写法。
+    </p>
+
+    <h2>实践建议</h2>
+    <ul>
+      <li><strong>把「组内 reward 方差」当成数据流水线的一等指标</strong>：每轮记录 learnable task rate 与难度分布，而不是只看生成了多少任务、训练 loss 降了多少。方差为 0 的组在 GRPO 里等于白烧 rollout。</li>
+      <li><strong>builder 与 reviewer 必须分离</strong>：环境生成 agent 自评容易把「代码能跑」当成「能力对齐」；让独立 reviewer 跑 probe rollout、检查目标一致性，再把实现问题与规格问题路由到不同角色。</li>
+      <li><strong>行为分析要带证据链接</strong>：报告里每条失败机制都应能跳回原轨迹；抽样审查（论文用 10%）比「再让 agent 总结一遍」更能发现合并时的信息丢失。</li>
+      <li><strong>反馈按能力目标归档</strong>：把训练目标、实际训练动态、评估结果挂在同一个 target ID 下，下一轮才知道该改环境机制、调难度还是停掉某个环境；否则多轮演化只是反复重采样。</li>
+      <li><strong>别把「环境数 / 任务数」当规模优势</strong>：本文 960 个任务胜过 3K 任务基线；<a href="daily-2026-11-30-frontline-maco-rl.html">Maco-RL</a> 也指向同样的方向——调度与质量比堆量重要。</li>
+      <li><strong>注意边界</strong>：论文只覆盖 τ²-Bench / BFCL-v4 / AppWorld 与 Qwen3 系列，消融图没有逐项数值，3K 对照组的任务预算与本文并不严格等算力；OOD 提升幅度不大，不宜据此宣称环境演化已能泛化到任意新基准。</li>
+    </ul>
+
+    <h2>思考题</h2>
+    <details>
+      <summary>1. 为什么「任务数更多」反而可能让 agent 后训练变差？用 GRPO 的 advantage 定义给出解释。</summary>
+      <p>GRPO 的组内 advantage 用同一 prompt 的 G 条 rollout 做归一化，reward 全常数时每个样本的 advantage 都是 0，策略梯度为零。大量自动生成的任务要么太难（模型全失败）要么太简单（模型全成功），看起来覆盖了很宽的能力面，实际进入梯度更新的只占少数。EnvOpt 的 vanilla 基线后期在 τ² 与 BFCL 上 learnable rate 趋近 0，就是「任务很多、信号为零」的典型。所以有效数据量的单位是「有非零 advantage 的 rollout 组」，不是任务条数。</p>
+    </details>
+    <details>
+      <summary>2. TBM 的抽样审查为什么抽 10% 而不是全量？这种设计的风险是什么？</summary>
+      <p>全量审查等于把原始轨迹再读一遍，报告的长度优势（−12%–29%）和压缩意义就没了；10% 抽样是用少量审阅成本换「合并规则是否丢信息」的抽样估计。风险是低频但关键的失败机制恰好没被抽到，尤其当失败模式高度长尾时；论文用 Repair + Supplement 补救，但抽样本身不能给出「零遗漏」保证。工程上可以按机制族分层抽样，而不是纯随机。</p>
+    </details>
+    <details>
+      <summary>3. IEC 为什么要让 review agent 跑 probe rollout，而不是静态检查代码？</summary>
+      <p>静态检查能发现语法错误、API 签名不匹配，但发现不了「环境可运行却无可学习信号」：验证器恒返回 0、任务难度远超目标模型、奖励与意图相反。probe rollout 直接让当前目标模型试做代表性任务，观察到的 reward 分布与失败模式才是「环境是否对齐训练意图」的证据。代价是每轮要多花推理预算，论文把它放在独立 reviewer 里，避免 builder 自己调参把 probe 过拟合掉。</p>
+    </details>
+    <details>
+      <summary>4. Table 1 里 30B 模型的 AppWorld 上 Fixed-Env（34.52）高于 EnvOpt（31.35），这否定 EnvOpt 吗？</summary>
+      <p>不否定，但划出了适用边界。Fixed-Env 是每基准 20 个固定环境 × 50 任务共 1,000 任务池，训练 1 epoch / 125 updates / 8,000 rollouts；它在 30B 这个已经较强的模型上，靠固定且经过挑选的环境拿到了单项最高。EnvOpt 的优势是跨三个模型、三个基准的均分与稳定性（30B Avg. 38.54 vs 34.69），以及不需要预先手工固定环境。若只关心单一强模型、单一基准且有高质量固定环境，固定池仍是强基线。</p>
+    </details>
+    <details>
+      <summary>5. （开放题）如果把 EnvOpt 用到「长程 agent 的上下文/记忆」而不是工具环境，三个组件分别要改成什么？</summary>
+      <p>TBM 的对象从工具轨迹变成压缩/记忆操作轨迹，机制字段要记录「哪条信息在第几步被丢掉、后来是否被需要」；IEC 生成的对象变成可重放的长对话与检索语料，验证器要能判定记忆是否保留了回答所需的证据（类似 <a href="daily-2026-10-21-harness-reobserve.html">PRE 探针</a> 的做法）；TCR 则要把「训练目标 ↔ 记忆更新动态 ↔ 下游问答」按信息单元对齐。难点在于记忆的损失常常下游才暴露，反馈延迟比工具环境长得多，需要近端探针做早停。<a href="daily-2026-12-01-harness-model-driven-context.html">模型自管上下文</a> 与 <a href="daily-2026-11-27-harness-home-memory-harness.html">HoMe</a> 分别给出了上下文侧和记忆侧的旁路思路。</p>
+    </details>
+
+    <h2>参考链接</h2>
+    <ul>
+      <li><a href="https://arxiv.org/abs/2611.41901" target="_blank" rel="noopener">arXiv:2611.41901 · EnvOpt: Closed-Loop Environment Optimization for Agent Post-Training（Huang et al.，v1 2026-11-30）</a></li>
+      <li>基准与相关方法：<a href="https://arxiv.org/abs/2506.07982" target="_blank" rel="noopener">τ²-Bench（arXiv:2506.07982）</a> · <a href="https://arxiv.org/abs/2305.15334" target="_blank" rel="noopener">Gorilla / BFCL 所属项目（arXiv:2305.15334）</a> · <a href="https://arxiv.org/abs/2407.18901" target="_blank" rel="noopener">AppWorld（arXiv:2407.18901）</a> · <a href="https://arxiv.org/abs/2402.03300" target="_blank" rel="noopener">DeepSeekMath / GRPO（arXiv:2402.03300）</a> · <a href="https://huangzisu.github.io/" target="_blank" rel="noopener">一作个人主页（机构信息来源）</a></li>
+      <li>站内：
+        <a href="daily-2026-11-30-frontline-maco-rl.html">今日同组：Maco-RL</a> ·
+        <a href="daily-2026-11-23-frontline-crossenv.html">CrossEnv</a> ·
+        <a href="daily-2026-11-27-frontline-splice-options.html">SPLICE</a> ·
+        <a href="daily-2026-11-20-frontline-reverse-curriculum.html">Depth Before Breadth</a> ·
+        <a href="daily-2026-11-30-harness-vsft.html">vSFT</a> ·
+        <a href="daily-2026-12-01-harness-model-driven-context.html">模型自管上下文</a> ·
+        <a href="daily-2026-11-27-harness-home-memory-harness.html">HoMe</a> ·
+        <a href="daily-2026-10-21-harness-reobserve.html">PRE 探针</a> ·
+        <a href="daily-2026-12-02-harness-model-or-scaffold.html">今日 Harness：Model or Scaffold?</a> ·
+        <a href="daily-2026-12-02-algo-nsa.html">今日算法：NSA</a></li>
+    </ul>
+  </article>
+
+  <footer>
+    <p>© 2026 Xuanbo Guo · Built with ♥ and hosted on GitHub Pages</p>
+  </footer>
+
+  <script src="../assets/main.js"></script>
+</body>
+</html>
