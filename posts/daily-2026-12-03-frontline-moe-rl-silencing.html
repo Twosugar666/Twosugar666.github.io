@@ -1,0 +1,182 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>一线追踪｜MoE RL 的路由翻转只解释七成：PPO clip 把高熵正优势按 2:1 静默，Ozaki 位精确参考将 40%–96% BF16 翻转打到 0，整数 KV cache 让 A100 decode 快 14.16× · Xuanbo Guo</title>
+  <link rel="stylesheet" href="../assets/style.css" />
+</head>
+<body>
+  <nav class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="../index.html">Xuanbo&nbsp;Guo</a>
+      <div class="nav-links">
+        <a href="../index.html#blog">Blog</a>
+        <button id="theme-toggle" aria-label="切换主题">◐</button>
+      </div>
+    </div>
+  </nav>
+
+  <article class="post-body">
+    <a class="back-link" href="../index.html#blog">← 返回博客列表</a>
+    <h1>一线追踪｜MoE RL 的路由翻转只解释七成：PPO clip 把高熵正优势按 2:1 静默，Ozaki 位精确参考将 40%–96% BF16 翻转打到 0，整数 KV cache 让 A100 decode 快 14.16×</h1>
+    <p class="post-meta">2026-12-03 · 收藏夹：RL / Infra · 一线追踪<br />
+      来源：Zhiyuan Zhang · <em>Beyond Routing Flips: Asymmetric Silencing, Phase Bifurcation, and Bitwise-Exact Diagnosis of MoE Reinforcement Learning</em>（<a href="https://arxiv.org/abs/2612.02954" target="_blank" rel="noopener">arXiv:2612.02954</a>，cs.LG，v1 2026-12-02）。机构：University of Hertfordshire（论文 HTML 标题栏标注）。<br />
+      数字均为论文自报，见其 §2–§5、Table 1–2 与 Figure 4–6；「box 小验证」为本文用纯 Python 实跑的玩具模型，非论文数据。
+      交叉：
+      <a href="daily-2026-10-27-rounding-location.html">训练/推理舍入位置对齐</a>、
+      <a href="daily-2026-10-14-algo-moe-routing.html">MoE 路由与负载均衡</a>、
+      <a href="daily-2026-11-23-algo-expert-parallel.html">专家并行全链路</a>、
+      <a href="daily-2026-11-30-frontline-maco-rl.html">Maco-RL 混合任务调度</a>、
+      <a href="daily-2026-12-02-frontline-envopt.html">EnvOpt 环境闭环</a>。</p>
+
+    <h2>背景与动机</h2>
+    <p>
+      稀疏 MoE 的训练—推理不一致有一个很直观的放大器：同一 token 的 router logits 在 BF16 下只要差一点，top-k 专家集合就可能换人；而 RL 的 importance ratio 又对采样端与训练端的 log-prob 差异极度敏感。以往工作把「不稳定」主要归因于<strong>路由翻转</strong>，并给出 R3（Rollout Routing Replay）这类修复。本文问了三个更细的问题：翻转在 replay 之后还剩多少危害？上游 BF16 分歧在固定权重下如何与 PPO clip 相互作用？为什么更大的 mismatch 在线上反而不是单调变糟？
+    </p>
+    <p>
+      作者用一条「位精确参考 → 固定权重机制 → 15 次在线 GRPO」的证据链回答。之前本站写过 <a href="daily-2026-10-27-rounding-location.html">舍入位置对齐导致 vLLM↔HF 训练崩塌</a>，那篇讲的是<strong>两个框架谁的舍入顺序不同</strong>；这篇把问题推到 MoE 专用层：即使专家集合被 replay 对齐，FP32 log-prob 仍可能不同，理由与后果都被量化了。
+    </p>
+
+    <h2>机制拆解</h2>
+    <h3>① 先把「数值噪声」消掉：row-scaled Ozaki 整数参考</h3>
+    <p>把浮点权重按行缩放后展开成 base-128 有符号数字，激活保留 3 位、权重保留 2 位（A3W2）：</p>
+    <pre><code>d_r = clip[-127,127](roundEven(128 * u_r))
+u_{r+1} = 128 * u_r - d_r
+# r in {0,1,2} (activation), t in {0,1} (weight)
+# 原 BF16 路由翻转 -> 整数参考后 0.000%  (|Δppl| &lt;= 0.04%)</code></pre>
+    <table>
+      <thead><tr><th>模型</th><th>层数</th><th>BF16 路由翻转</th><th>整数参考</th><th>其他核查</th></tr></thead>
+      <tbody>
+        <tr><td>OLMoE-1B-7B</td><td>16</td><td>40.4%</td><td><strong>0.000%</strong></td><td rowspan="3">RTX 4090 / A100 / H100 与 TP/EP 布局零分歧；4.87M 在线 token 零差异</td></tr>
+        <tr><td>DeepSeek-V2-Lite</td><td>26</td><td>59.7%</td><td><strong>0.000%</strong></td></tr>
+        <tr><td>Qwen3-30B-A3B-Base</td><td>48</td><td>95.8%</td><td><strong>0.000%</strong></td></tr>
+      </tbody>
+    </table>
+    <p>
+      全层整数 KV cache 让 A100 decoder 从 223.5 s 降到 15.6 s，<strong>14.16×</strong>，且 0/788.6M BF16 差异。这里的关键不是「整数比 BF16 快」这么简单，而是<strong>把执行路径固定成一个可复核的参考</strong>：后续所有机制结论都建立在这个零噪声底板上。
+    </p>
+
+    <h3>② 固定权重下，PPO clip 自己就会制造不对称</h3>
+    <p>令 <code>r_i = p_sampler(i) / p_trainer(i)</code>，token 系数 <code>c_i = |∂L/∂ℓ_i|</code>。ε=0.2 时：</p>
+    <table>
+      <thead><tr><th>优势符号</th><th>r &gt; 1.2</th><th>r &lt; 0.8</th><th>后果</th></tr></thead>
+      <tbody>
+        <tr><td>A &gt; 0</td><td>被 clip，c=0</td><td>未 clip，c=r（被压低）</td><td>正强化信号两头都被削弱</td></tr>
+        <tr><td>A &lt; 0</td><td><strong>未 clip</strong>，c=r（被放大）</td><td>被 clip，c=0</td><td>负信号一侧留了「反向放大器」</td></tr>
+      </tbody>
+    </table>
+    <p>
+      论文在 100/100 batch 上观察到高熵正优势被压制约 <strong>2:1</strong>（−3.17% vs −1.66%）。驱动项是 <strong>3,427 个 A&lt;0、r&gt;1.2 的未裁剪 token</strong>——它们抵消了负优势被 clip 的损失。换句话说，mismatch 不只「加噪声」，它经由 clip 的<strong>结构性不对称</strong>变成对正向推理路径的选择性压制。
+    </p>
+
+    <h3>③ 15 次 GRPO：大多数 token 的 FP32 概率都在变</h3>
+    <p>
+      设置：OLMoE-1B-7B-0125-DPO（16 层、64 专家、top-8），RLVR-GSM 16 题 × 8 回答 × 100 updates，320 token 上限，只更新 Q/K/V/O 与 router 共 80 个张量、专家冻结；1,319 题 GSM8K 用共享 BF16 evaluator 打分（初始 41.47%）。
+    </p>
+    <table>
+      <thead><tr><th>执行路径</th><th>FP32 selected-token log-prob 不同</th><th>概率比 &gt; 1%</th><th>备注</th></tr></thead>
+      <tbody>
+        <tr><td>A0_det（原生 BF16）</td><td>90.3%（4.56M / 5.05M）</td><td>17.9%</td><td>detached ratio，r≡1</td></tr>
+        <tr><td>A7_det（σ=0.5 logit 噪声）</td><td>—</td><td>31.6%</td><td>约 10× mismatch</td></tr>
+        <tr><td>A5（Ozaki 整数前向）</td><td><strong>0 / 4.87M</strong></td><td>0%</td><td>代价 5.96×（51.0 vs 304.1 tok/s）</td></tr>
+      </tbody>
+    </table>
+    <p>
+      更扎心的一条：<strong>即使当前位置对齐了全部 16 层的专家集合</strong>，仍有 88.79%（376,367/423,866）的 BF16 token 在 FP32 log-prob 位上不同。这正是「R3 之后还剩什么」的答案来源。
+    </p>
+
+    <h3>④ 布局翻转只解释约 70%，剩下 30% 是零翻转残差</h3>
+    <table>
+      <thead><tr><th>诊断</th><th>数值</th><th>含义</th></tr></thead>
+      <tbody>
+        <tr><td>深度级联</td><td>L0 0.73% → L15 10.68%，<strong>14.7×</strong></td><td>越深的 MoE 越难靠单层对齐</td></tr>
+        <tr><td>累计集合翻转</td><td>45.0% token 至少翻 1 层</td><td>零翻转 token 仍有 55.0%</td></tr>
+        <tr><td>单步 R3 上限</td><td>翻转 token 贡献 69.6%–70.8% 的静默</td><td>零翻转 token 仍占 <strong>29.2%–30.4%</strong></td></tr>
+        <tr><td>熵的反直觉</td><td>低熵翻转 48.34% &gt; 高熵 42.11%，但低熵静默 0/6,924</td><td>翻转多 ≠ 有害；饱和 margin 让它无害</td></tr>
+        <tr><td>位置反转</td><td>翻转 27%→48%（随位置增大），静默却在 pos 0 达 1.09%、尾部降 68%</td><td>prefill 与 teacher 的分歧最值钱</td></tr>
+      </tbody>
+    </table>
+    <p>
+      高熵层吸收了 88.26%（6,111/6,924）的静默，其中 Top-10% 熵独占 49.61%。因此只盯「路由是否 replay 过」会漏掉大半机制：<strong>熵门控决定谁受伤，clip 决定伤得多不对称</strong>。
+    </p>
+
+    <h3>⑤ 在线悖论：噪声更大反而没掉点</h3>
+    <p>
+      把 sampler 分母 <code>ℓ_s</code> 放进 PPO 后：A0_log 三个种子全掉（−19/−53/−30 题，探索性 −2.58 pp）；A7_log 有约 10× mismatch，却只是 −66/−40/+12，配对交互 +0.20 pp（不显著）。Shapley 分解把变化拆成规则项 C_rule 与轨迹项 C_traj：A0 的规则项只有 −0.5 pp，但 Seed 2 轨迹项 −9.0 pp；A7 的规则项约 −5.5 pp，却被 Seed 2/3 的 +8.7/+5.2 pp 轨迹项抵消。相位图上 A0_log 三个种子都<strong>过锐化</strong>（H 最低降到 0.191），A7_log 三个种子却<strong>被噪声阻挡锐化</strong>（H 升到 0.286），混合奖励组 392 vs 466。
+    </p>
+    <p>
+      这解释了为什么小幅 mismatch 的伤害可能比大幅 mismatch 更明显：<strong>大噪声改写了整条轨迹</strong>，不再只是局部静默。作者也明确标注这些准确率差异是探索性的（3 种子、80% power 需约 2.50 pp），不能当定论。
+    </p>
+
+    <h3>⑥ box 小验证：从系数公式复现 2:1 与零翻转残差</h3>
+    <pre><code># 纯 Python，无 numpy，seed 20261203；r=exp(N(0,0.2))，A=±1 各半，ε=0.2
+A&gt;0 silenced 17987 (17.97%), downweighted 13322
+   coeff mass 102145.2 -&gt; 77935.6, suppression 23.70%
+A&lt;0 silenced 13210 (13.22%), downweighted 0
+   coeff mass 101901.1 -&gt; 92309.6, suppression 9.41%
+Pos/Neg suppression ratio = 2.52
+
+# 16 层逐层翻转率 p_l = 0.73% * g^l，g 由 L15=10.68% 反解
+geometric growth g=1.1959, p_L0=0.73%, p_L15=10.68%, endpoint ratio 14.6x
+cumulative tokens with &gt;=1 flip = 47.0% (paper 45.0%)
+if flips carry 70% of silencing: rate_flip/rate_noflip = 2.6x
+position wedge 27% -&gt; 48% = 1.78x</code></pre>
+    <p>
+       toy 的 2.52:1 与论文的 2:1 同一量级，但具体比值取决于 log-ratio 分布与熵分层，不能当复现；47.0% 的累计翻转率贴近论文 45.0%，说明「层数指数放大」的一阶近似够用。第二条更值得记住：若翻转 token 承担 70% 静默，则零翻转 token 的单位静默率仍有翻转 token 的约 1/2.6——这正是 R3 无法兜底的那部分。
+    </p>
+
+    <h2>实践建议</h2>
+    <ul>
+      <li><strong>先建位精确参考，再做机制归因</strong>：只要日志里还有 BF16 路径差异，任何「算法改进」都可能只是执行噪声；本文的参考路径把翻转压到 0.000%，代价是 5.96× 单 token 吞吐，适合诊断而非常驻。</li>
+      <li><strong>R3 是必要不充分</strong>：对齐当前位置专家后，仍有 88.79% 的 route-matched token 在 FP32 log-prob 上不同；把「集合一致」和「概率一致」分开记日志。</li>
+      <li><strong>记录 token 的熵分层 × 优势符号 × clip 状态</strong>：这是本文找到 2:1 静默的最小充分统计；只看 reward 曲线看不到高熵正样本被切掉。</li>
+      <li><strong>特别关注 prefill 位置 0 与 <code>&lt;bos&gt;</code> 类离群行</strong>：翻转率随位置上升，静默却在前缀最大；这与 <a href="daily-2026-10-27-rounding-location.html">舍入位置对齐</a> 和本站算法篇的 <a href="daily-2026-12-03-algo-strassen-winograd.html">BOS 行剥离</a> 是同一类离群点问题。</li>
+      <li><strong>别用 3 种子小样本宣布 RL 胜负</strong>：论文自己把 −2.58 pp 标为探索性，并指出跨种子 greedy 评估本身就会翻转 183–235 个 GSM8K 题目。</li>
+      <li><strong>边界</strong>：在线实验只覆盖 OLMoE-1B-7B + GSM8K、专家冻结；位精确实验虽跨三个 MoE 家族/四种硬件，但「整数参考 14.16× decode」与「5.96× 训练代价」不是同一 workload，不能直接相除得净收益。</li>
+    </ul>
+
+    <h2>思考题</h2>
+    <details>
+      <summary>1. 为什么「专家集合相同」仍可能出现不同的 FP32 log-prob？</summary>
+      <p>专家选择只是 top-k 的离散结果；被选中的 expert 权重乘加、router 的 softmax、层间残差都在 BF16 下按各自内核顺序舍入。集合相同只说明 argmax/top-k 没跨过阈值，不说明累加顺序、饱和行为或中间舍入相同。论文在 423,866 个 route-matched token 里仍有 88.79% 的 FP32 bits 不同，就是这个道理。</p>
+    </details>
+    <details>
+      <summary>2. 为什么 A&gt;0 与 A&lt;0 在 PPO clip 下天然不对称？写出 c_i 的两种情形。</summary>
+      <p>目标取 min(rA, clip(r,1−ε,1+ε)A)。A&gt;0 时 r&gt;1+ε 取 clip 值，梯度为零；r&lt;1−ε 仍取 rA，梯度被压低。A&lt;0 时乘负数翻转不等式：r&gt;1+ε 取 rA（未裁剪、幅度更大），r&lt;1−ε 取 clip 值，梯度为零。因此正优势在两端都被削，负优势在高端反而放大，形成结构性的 2:1 压制。</p>
+    </details>
+    <details>
+      <summary>3. 低熵 token 翻转更多却零静默，说明什么？</summary>
+      <p>说明「翻转」只是因，是否产生梯度损失还取决于 margin。低熵 token 的 softmax 已接近饱和，ε=0.2 的 clip 很少触发（本文为 0/6,924）；高熵 token 的 ratio 才容易越过 1.2/0.8。工程上应当把熵当作 clip 风险的先验，而不是把路由翻转率直接当风险代理。</p>
+    </details>
+    <details>
+      <summary>4. 为什么更大的 σ=0.5 噪声反而没让 GSM8K 掉点？</summary>
+      <p>因为局部规则效应（−5.5 pp 的量级）被轨迹效应抵消：噪声让策略无法锐化，保留了更多 mixed-reward 组（466 vs 428），后续更新还有可学信号；而 A0_log 的过锐化把 mixed group 降到 392。作者用 Shapley 把 C_rule 与 C_traj 分开，并用相位图显示两者方向正交。注意这是 3 种子的探索性结论，不是「加噪声能提升 RL」的普遍建议。</p>
+    </details>
+    <details>
+      <summary>5. 如果要复现这套诊断，最小可观测集合应该包含什么？</summary>
+      <p>至少：(a) 每层每 token 的专家集合与顺序（用于级联/位置分析）；(b) sampler 与 trainer 两侧 FP32 selected-token log-prob 与分母；(c) 精确或可界定界的熵；(d) advantage 符号、clip 状态与 token 系数；(e) 跨设备/跨布局的哈希指纹。缺 (b) 就无法区分「路由 replay 有效」与「概率仍旧漂移」，缺 (d) 就无法看到 2:1 不对称。</p>
+    </details>
+
+    <h2>参考链接</h2>
+    <ul>
+      <li><a href="https://arxiv.org/abs/2612.02954" target="_blank" rel="noopener">arXiv:2612.02954 · Beyond Routing Flips: Asymmetric Silencing, Phase Bifurcation, and Bitwise-Exact Diagnosis of MoE Reinforcement Learning（Zhiyuan Zhang，v1 2026-12-02）</a></li>
+      <li>论文引用的相关方法：<a href="https://proceedings.mlr.press/v306/ma26aw.html" target="_blank" rel="noopener">R3 / Stabilizing MoE RL by Aligning Training and Inference Routers（ICML 2026）</a> · <a href="https://arxiv.org/abs/2110.14168" target="_blank" rel="noopener">GSM8K（arXiv:2110.14168）</a> · <a href="https://arxiv.org/abs/2402.03300" target="_blank" rel="noopener">DeepSeekMath / GRPO（arXiv:2402.03300）</a></li>
+      <li>站内：
+        <a href="daily-2026-10-27-rounding-location.html">舍入位置对齐</a> ·
+        <a href="daily-2026-10-14-algo-moe-routing.html">MoE 路由</a> ·
+        <a href="daily-2026-11-23-algo-expert-parallel.html">专家并行</a> ·
+        <a href="daily-2026-11-30-frontline-maco-rl.html">Maco-RL</a> ·
+        <a href="daily-2026-12-02-frontline-envopt.html">EnvOpt</a> ·
+        <a href="daily-2026-12-03-harness-evidencetree.html">今日 Harness：EvidenceTree</a> ·
+        <a href="daily-2026-12-03-algo-strassen-winograd.html">今日算法：Strassen–Winograd</a></li>
+    </ul>
+  </article>
+
+  <footer>
+    <p>© 2026 Xuanbo Guo · Built with ♥ and hosted on GitHub Pages</p>
+  </footer>
+
+  <script src="../assets/main.js"></script>
+</body>
+</html>

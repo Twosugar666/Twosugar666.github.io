@@ -1,0 +1,180 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>学习笔记｜Strassen–Winograd 为什么在 Apple Silicon 又划算：7/8 FLOPs 撞上 23–28 FLOPs/byte 屋脊线，BOS 离群行剥离 + 去量化上提让 Llama-3 TTFT 降 5.5%–12.3% · Xuanbo Guo</title>
+  <link rel="stylesheet" href="../assets/style.css" />
+</head>
+<body>
+  <nav class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="../index.html">Xuanbo&nbsp;Guo</a>
+      <div class="nav-links">
+        <a href="../index.html#blog">Blog</a>
+        <button id="theme-toggle" aria-label="切换主题">◐</button>
+      </div>
+    </div>
+  </nav>
+
+  <article class="post-body">
+    <a class="back-link" href="../index.html#blog">← 返回博客列表</a>
+    <h1>学习笔记｜Strassen–Winograd 为什么在 Apple Silicon 又划算：7/8 FLOPs 撞上 23–28 FLOPs/byte 屋脊线，BOS 离群行剥离 + 去量化上提让 Llama-3 TTFT 降 5.5%–12.3%</h1>
+    <p class="post-meta">2026-12-03 · 收藏夹：算法 / Infra · 学习笔记<br />
+      来源：David G. Andersen（Carnegie Mellon University，Parallel Data Lab）· <em>Strassen–Winograd Matrix Multiplies and Apple Silicon: Two Fast Things That Go Fast Together</em>（<a href="https://arxiv.org/abs/2612.03052" target="_blank" rel="noopener">arXiv:2612.03052</a>，cs.DC，v1 2026-12-02）。<br />
+      数字均为论文自报，见其 Table 1–2、Table 5–7 与 §5–6；「box 小验证」为本文用纯 Python 实跑，非论文数据。
+      交叉：
+      <a href="daily-2026-10-28-algo-tensor-parallel.html">张量并行</a>、
+      <a href="daily-2026-10-30-algo-pipeline-parallel.html">流水线并行</a>、
+      <a href="daily-2026-11-24-algo-quantization.html">量化三岔路</a>、
+      <a href="daily-2026-10-30-batch-invariance-kernel-agent.html">batch 不变性与离群行</a>。</p>
+
+    <h2>背景与动机</h2>
+    <p>
+      Strassen 算法把 n×n 矩阵乘的 8 次半尺寸乘法压到 7 次，渐近 O(n<sup>2.807</sup>)，但过去三十年里的实用结论一直是「小块回退到立方 GEMM」：省下的乘法被额外的加减法访存吃掉。现代 GPU 的 tensor core 更是把屋脊线推到 150–300 FLOPs/byte，O(n²) 的助手 passes 反而比省下的 FLOPs 贵。
+    </p>
+    <p>
+      这篇论文指出一个很朴素的反例场景：Apple M1 Pro–M4 Pro 的统一内存 GPU 在 FP16/BF16 下屋脊线只有 <strong>23–28 FLOPs/byte</strong>，而本地 LLM serving 的 prefill 又是 compute-bound 的大 GEMM——GEMM 占 2K–8K prompt TTFT 的 <strong>84%–94%</strong>。两个条件一叠加，SW 就重新划算了。实现叫 DropSW，作为 system GEMM 的 wrapper 接到 mlx-lm 里。
+    </p>
+
+    <h2>机制拆解</h2>
+    <h3>① 2×2 Winograd 的 7 个乘积与 4 个输出块</h3>
+    <pre><code>M1=(A00+A11)(B00+B11)     M2=(A10+A11)B00
+M3=A00(B01−B11)           M4=A11(B10−B00)
+M5=(A00+A01)B11           M6=(A10−A00)(B00+B01)
+M7=(A01−A11)(B10+B11)
+
+C00=M1+M4−M5+M7          C01=M3+M5
+C10=M2+M4                C11=M1−M2+M3+M6</code></pre>
+    <p>
+      FLOPs 从 <code>2MKN</code> 变成 <code>7·2(M/2)(K/2)(N/2)=7/4·MKN</code>，省 1/4。于是单层递归的理论上限是 <strong>8/7≈1.14×</strong>，两层 64/49≈1.31×——这决定了它不是「数量级加速」，而是典型的十个百分点级优化。真正的问题是：额外访存什么时候比省下的算力便宜？
+    </p>
+
+    <h3>② 屋脊线交叉点：N* = 26·b·R</h3>
+    <p>输入组合需要读 A 一次、写 4 个 1/4 块（2b·MK bytes），B 同理（2b·KN）；输出侧 MLX 能把 7 个输出加法中的 6 个折进 addmm epilogue（MPS 只能折 5 个），剩下读 6 个 1/4 块 + 写 C，共 2.5b·MN。于是：</p>
+    <pre><code>Δt_comp = MKN / (4F)       &gt;       ΔB/B_mem = b(2MK+2KN+2.5MN)/B_mem
+H(M,K,N) = 6.5 / (2/N + 2/M + 2.5/K)  &gt;  26·b·R,   R=F/B_mem
+方阵时 N* = 26·b·R</code></pre>
+    <table>
+      <thead><tr><th>硬件 / 精度</th><th>F</th><th>B_mem</th><th>R（FLOPs/byte）</th><th>非融合 N*</th></tr></thead>
+      <tbody>
+        <tr><td>Apple M1 Pro GPU FP16</td><td>4.7 TF</td><td>200 GB/s</td><td>23</td><td>≈1,200</td></tr>
+        <tr><td>Apple M4 Pro GPU FP16/BF16</td><td>7.7 TF</td><td>273 GB/s</td><td>28</td><td>≈1,500</td></tr>
+        <tr><td>NVIDIA A100/H100 FP16 TC</td><td>312/989 TF</td><td>2.0/3.35 TB/s</td><td>156–295</td><td>8,100–15,300</td></tr>
+        <tr><td>H100/B200 FP8/FP4 TC</td><td>2–9 PF</td><td>3.35–8 TB/s</td><td>600–1,100</td><td>20,000–33,000</td></tr>
+      </tbody>
+    </table>
+    <p>
+      论文给出经验修正：由于部分读被计算影子覆盖的假设不成立、小叶矩阵效率更低，实测交叉点比公式高 1.4–1.75×，即方阵约 2,000–2,500。Llama-3 的 MLP up-projection <code>⟨4096,4096,14336⟩</code> 的 H=5,250，是 M4 Pro 阈值（1.4·26·2·28≈2,038）的 <strong>2.58×</strong>，所以有足够余量。同一公式也解释了为什么 M5 系列的 Neural Accelerator（R≈98–114，N*≈5,100–5,900）预期吃不到这套 wrapper 的红利。
+    </p>
+
+    <h3>③ 四个工程障碍，逐个拆</h3>
+    <table>
+      <thead><tr><th>障碍</th><th>问题</th><th>DropSW 做法</th></tr></thead>
+      <tbody>
+        <tr><td>低精度误差</td><td>SW 的加减组合放大大值行的舍入误差</td><td>BF16 只许 k=1；把 BOS 行与奇长尾行剥成对齐的立方条带</td></tr>
+        <tr><td>权重复用内存</td><td>预计算 Winograd 权重组合会让模型 RAM 涨 1.75×</td><td>在 transient scratch 里现算权重和与 4/8-bit 分组去量化</td></tr>
+        <tr><td>融合不足</td><td>MPS 只能折 5/7 个输出加法，MPSGraph 与 MLX steel 行为不同</td><td>在 MLX addmm epilogue 折 6 个，第 5 个乘积直接用 addmm 累加</td></tr>
+        <tr><td>小矩阵退化</td><td>leaf 太小或行不对齐会掉进性能悬崖</td><td>M&lt;1536 或 min(K,N)&lt;2048 直接回退 GEMM；对齐 64·2<sup>k</sup></td></tr>
+      </tbody>
+    </table>
+    <p>
+      以 Llama-3.1-8B 的 down_proj（S=4,096 时 <code>⟨4096,14336,4096⟩</code>）为例：先剥 1 行 BOS，剩 4,095；再按 64·2<sup>k</sup> 对齐剥尾行，主块 3,840 行做 k=2，剩余行合并成一次小 GEMM，最后 PackCStitch 一次写出所有象限与尾巴。
+    </p>
+
+    <h3>④ 去量化上提：反直觉的「Q4 比 FP16 慢」</h3>
+    <p>
+      MLX 的 <code>quantized_matmul</code> 在每个 MMA tile 循环里解 nibble 和 scale；prefill 是 compute-bound，这些 ALU 指令反而拖后腿——论文测到 Llama-3 在 S=4,096 时原生 Q4 只有 426 tok/s，比原生 FP16 的 488 tok/s 慢 13%。把去量化提到层调用外做一次（Deq+Steel）就有 1.04–1.12×，且数值不变；DropSW 更进一步把去量化与 <code>FusedWT</code> 融成一个 Metal kernel，按 group size 32/64 读一次 packed weights/scales/bias，读流量降到 FP16 的 0.25–0.5×，在 FP32 寄存器里形成 7 个 leaf 块，不永久占 RAM。
+    </p>
+
+    <h3>⑤ BOS 离群行：一个 row 0 毁掉整个 SW 组合</h3>
+    <p>
+      SW 的输入组合会把不同行的激活相加。Llama-3 的 down_proj 输入里 <code>&lt;bos&gt;</code> 行是巨大的 attention sink，混进组合后既造成 FP16 上溢风险，也把 partner token 的输出污染。论文测到：剥掉 down_proj 的 row 0 可以把 k=1 时 <strong>20× 的 partner-token KL 尖峰</strong>削平，防止 k=2 BF16 压力测试里的 top-1 翻转与反向污染导致的困惑度翻倍，而 TTFT 代价 &lt;0.6%。这与本站写过的 <a href="daily-2026-10-30-batch-invariance-kernel-agent.html">batch 不变性</a> 是同一类「离群行决定内核边界」的问题。
+    </p>
+
+    <h3>⑥ 端到端结果：数字要按「加速比」读</h3>
+    <table>
+      <thead><tr><th>场景（M4 Pro）</th><th>原生</th><th>DropSW</th><th>加速比</th><th>对应 TTFT 下降</th></tr></thead>
+      <tbody>
+        <tr><td>FP16 S=2,048（k=1）</td><td>4,048 ms</td><td>3,821 ms</td><td>1.06×</td><td>5.6%</td></tr>
+        <tr><td>FP16 S=8,192（k=2）</td><td>18,035 ms</td><td>16,160 ms</td><td>1.12×</td><td>10.4%</td></tr>
+        <tr><td>FP16 4×2,048 + Fuse</td><td>16,091 ms</td><td>14,116 ms</td><td>1.14×</td><td>12.3%</td></tr>
+        <tr><td>BF16 S=8,192（k=1）</td><td>18,059 ms</td><td>16,778 ms</td><td>1.08×</td><td>7.1%</td></tr>
+      </tbody>
+    </table>
+    <p>
+      量化模型上 4-bit/8-bit 的 8B 与 27B 合计 <strong>1.09–1.25×</strong>（去量化上提 1.04–1.12× 叠加 SW 1.04–1.13×），即 TTFT 降 8.5%–20%；峰值内存只增 0.41–0.74 GB（S≤4,096），S=8,192 时 0.97–1.24 GB。精度上，65,536-token WikiText-2 困惑度在 FP16 k=2 下只 +0.0002，BF16 peelDown 下 +0.0006、top-1 一致率 98.59%。
+    </p>
+    <p>
+      两个边界值得记：超过 8K 后 self-attention 占比从 14.6%（8K）涨到 25.4%（16K）、40.3%（32K），SW 能加速的份额变小；单 token decode（M=1）一律回退原生内核。所以这不是「让长上下文无限快」，而是<strong>把 prefill 里最大的那块 GEMM 削薄</strong>。
+    </p>
+
+    <h3>⑦ box 小验证：恒等式、屋脊线与 BF16 舍入</h3>
+    <pre><code># 纯 Python，无 numpy，seed 20261203
+7 half-size GEMMs vs 8: max abs diff = 0
+k=1 FLOP ratio 7/8 = 0.8750, ideal speedup 8/7 = 1.1429x
+k=2 ideal speedup 64/49 = 1.3061x
+  M1 Pro FP16          R= 23 -&gt; N* = 26*b*R = 1196
+  M4 Pro FP16/BF16     R= 28 -&gt; N* = 26*b*R = 1456
+  A100/H100 FP16 TC    R=156 -&gt; N* = 26*b*R = 8112
+  H100 FP16 TC         R=295 -&gt; N* = 26*b*R = 15340
+Llama up-proj &lt;4096,4096,14336&gt; H=5250; 1.4*N*(M4 Pro)=2038; headroom 2.58x
+BF16: bf16(1024+1)=1024.0, bf16(1024+9)=1032.0, u=2^-8=0.003906</code></pre>
+    <p>
+      第一行的 0 说明上面 7 个乘积的 Winograd 公式本身正确，后面才是工程问题；1.1429× 也解释了为什么 Table 5 的端到端加速落在 1.06–1.14×——理论上限就摆在那里。最后一行用位截断模拟 BF16：1025 与 1033 都被舍到 1024/1032，+1 直接消失；当输入行里有 BOS 级别的离群值时，这种相对误差会被 SW 的加减组合传播到 partner token，这正是剥行的理由。
+    </p>
+
+    <h2>实践建议</h2>
+    <ul>
+      <li><strong>先看屋脊线，再看算法</strong>：同一个 SW wrapper 在 M1/M4 Pro 上划算、在 H100 tensor core 上不划算，差别全在 R。做系统优化前先量出 F 与 B_mem，而不是照搬论文结论。</li>
+      <li><strong>prefill 与 decode 分开优化</strong>：prefill 是 compute-bound，适合 SW；decode 是带宽-bound，回退原生内核。多 prompt batching（4×2,048）能把 attention 占比压到 4.5%，反而比单个 8K prompt 省得更多。</li>
+      <li><strong>量化路径先做去量化上提</strong>：1.04–1.12× 是不改数值、风险最低的一步；再叠 SW。这与 <a href="daily-2026-11-24-algo-quantization.html">GPTQ/AWQ/SmoothQuant</a> 的「量化不是免费」是同一条经验。</li>
+      <li><strong>把离群行当一等公民</strong>：BOS/attention sink 的峰值行要单独 peel 并做立方 GEMM；别让它参与任何 {0,±1} 输入组合。FP8/FP4 更危险——narrow operand 无法无损构成 SW 输入和，需先去量化到 16-bit 或动态缩放。</li>
+      <li><strong>注意 chunk 配置</strong>：mlx-lm 默认 2,048 的 prefill_step_size 让 k=2 与输入融合都触发不了；调到 4,096/8,192 才吃到完整收益。</li>
+      <li><strong>边界</strong>：论文只测 M1 Pro/M4 Pro 与 Llama-3.1-8B / Qwen3.8-27B 的 MLX 路径；M5 的预测、FP8/FP4 的 N* 都是分析外推，不是实测。SW 的理论上限 1.14×/1.31× 也意味着别期待另一个数量级。</li>
+    </ul>
+
+    <h2>思考题</h2>
+    <details>
+      <summary>1. 为什么 SW 在 tensor core 上更难赢，而在 Apple 统一内存上更容易？</summary>
+      <p>看阈值 N*=26·b·R。R=F/B_mem 越高，说明计算相对访存越便宜，SW 额外 O(n²) 的助手 passes 就越贵。A100/H100 FP16 TC 的 R=156–295，N* 上万；M1/M4 Pro 的 R=23–28，N* 只有约 1,200–1,500。统一内存带宽不高但算力也不夸张，恰好落在 SW 的甜点区。</p>
+    </details>
+    <details>
+      <summary>2. 为什么单测矩阵乘能快 2× 以上，端到端 TTFT 却只有 1.06–1.14×？</summary>
+      <p>两个原因。其一，单层 SW 的 FLOPs 只降到 7/8，理论上限 8/7≈1.14×，k=2 也只有 1.31×；其二，TTFT 里还有 attention、KV cache 更新、embedding、采样等非 GEMM 部分，且长上下文时 attention 占比快速上升（8K 14.6% → 32K 40.3%）。Amdahl 定律直接把矩阵乘收益稀释了。</p>
+    </details>
+    <details>
+      <summary>3. 为什么原生 Q4 prefill 会慢过 FP16？</summary>
+      <p>因为 prefill 是 compute-bound，瓶颈不是权重带宽。mlx-lm 的 quantized_matmul 在每个 MMA tile 里解 nibble、乘 group scale，这些 ALU 操作与计算抢周期，抵消了读流量下降的好处。把去量化提到 tile 循环外一次做完（Deq+Steel）既有 1.04–1.12×，又保持数值不变，说明「量化一定更快」只在 decode 的带宽约束下成立。</p>
+    </details>
+    <details>
+      <summary>4. 剥掉 BOS 行为什么成本不到 0.6%，收益却是 20× KL 尖峰的消失？</summary>
+      <p>因为剥的是一行：把 row 0（以及奇长尾行）单独送进一次小立方 GEMM，主块继续用对齐后的 SW。额外成本是对角几行的小 GEMM 和一次 stitch；收益是避免离群值进入 Winograd 的 {0,±1} 组合后把误差放大并传播到所有 partner token。这类「一行换全局稳定性」的交易在 attention sink 场景里极其划算。</p>
+    </details>
+    <details>
+      <summary>5. 这套思路能搬到 <a href="daily-2026-10-28-algo-tensor-parallel.html">张量并行</a> 的多卡 prefill 吗？</summary>
+      <p>不能直接搬。SW 改变的是单卡 GEMM 的算力/访存比，而张量并行引入的是 all-reduce 通信；在多卡上首先要看通信是否已成为瓶颈，此时省 12.5% 的本地 FLOPs 未必改变总时延。更现实的落点是<strong>每张卡内部</strong>的本地 GEMM，前提是切分后的 leaf 仍满足 H&gt;26bR 与 64·2<sup>k</sup> 对齐；GQA 下按 KV head 切分还会改变 K 维大小，需要重算交叉点。</p>
+    </details>
+
+    <h2>参考链接</h2>
+    <ul>
+      <li><a href="https://arxiv.org/abs/2612.03052" target="_blank" rel="noopener">arXiv:2612.03052 · Strassen–Winograd Matrix Multiplies and Apple Silicon: Two Fast Things That Go Fast Together（David G. Andersen，v1 2026-12-02）</a> · <a href="https://github.com/efficient/dropsw" target="_blank" rel="noopener">论文给出的 DropSW 源码</a></li>
+      <li>论文上下文：<a href="https://github.com/ml-explore/mlx" target="_blank" rel="noopener">MLX</a> · <a href="https://github.com/ggml-org/llama.cpp" target="_blank" rel="noopener">llama.cpp</a></li>
+      <li>站内：
+        <a href="daily-2026-10-28-algo-tensor-parallel.html">张量并行</a> ·
+        <a href="daily-2026-10-30-algo-pipeline-parallel.html">流水线并行</a> ·
+        <a href="daily-2026-11-24-algo-quantization.html">量化三岔路</a> ·
+        <a href="daily-2026-10-30-batch-invariance-kernel-agent.html">batch 不变性</a> ·
+        <a href="daily-2026-12-02-algo-nsa.html">NSA</a> ·
+        <a href="daily-2026-12-03-frontline-moe-rl-silencing.html">今日一线：MoE RL 静默</a> ·
+        <a href="daily-2026-12-03-harness-evidencetree.html">今日 Harness：EvidenceTree</a></li>
+    </ul>
+  </article>
+
+  <footer>
+    <p>© 2026 Xuanbo Guo · Built with ♥ and hosted on GitHub Pages</p>
+  </footer>
+
+  <script src="../assets/main.js"></script>
+</body>
+</html>

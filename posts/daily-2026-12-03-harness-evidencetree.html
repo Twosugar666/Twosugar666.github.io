@@ -1,0 +1,184 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>学习笔记｜EvidenceTree：先冻结检验再开留出集——e-value 必须全留存，5000 次全零搜索误报 53.98%→2.28%，150 次真训练 0 次错误提升 · Xuanbo Guo</title>
+  <link rel="stylesheet" href="../assets/style.css" />
+</head>
+<body>
+  <nav class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="../index.html">Xuanbo&nbsp;Guo</a>
+      <div class="nav-links">
+        <a href="../index.html#blog">Blog</a>
+        <button id="theme-toggle" aria-label="切换主题">◐</button>
+      </div>
+    </div>
+  </nav>
+
+  <article class="post-body">
+    <a class="back-link" href="../index.html#blog">← 返回博客列表</a>
+    <h1>学习笔记｜EvidenceTree：先冻结检验再开留出集——e-value 必须全留存，5000 次全零搜索误报 53.98%→2.28%，150 次真训练 0 次错误提升</h1>
+    <p class="post-meta">2026-12-03 · 收藏夹：Harness / Agent · 学习笔记<br />
+      来源：Pierre-Luc Bacon（CarbonForge / Université de Montréal / Mila）、Vincent Taboga、Jean-Maxime Larouche（CarbonForge）· <em>EvidenceTree: An Auditable Confirmation Harness for Adaptive Scientific Agents</em>（<a href="https://arxiv.org/abs/2612.02770" target="_blank" rel="noopener">arXiv:2612.02770</a>，cs.AI，v1 2026-12-01；E-Values: From Statistics to ML workshop）。<br />
+      数字均为论文自报，见其 Table 1–2、Figure 1 与附录 D–F；「box 小验证」为本文用纯 Python 实跑的玩具模型，非论文数据。
+      交叉：
+      <a href="daily-2026-10-21-harness-reobserve.html">PRE 预注册探针</a>、
+      <a href="daily-2026-11-23-harness-cosight.html">版本化 control assets</a>、
+      <a href="daily-2026-11-25-harness-agent-kernel-sgr.html">子图恢复与上下文继承</a>、
+      <a href="daily-2026-12-02-harness-model-or-scaffold.html">harness 能力归因</a>。</p>
+
+    <h2>背景与动机</h2>
+    <p>
+      Agent 做科学发现时，假设、实验、结果、修正都在同一个循环里。问题在于：最后那句「我们确认 X 成立」用的留出数据，可能早就被探索过程的某次结果影响过；一次不显著的验证可能被悄悄丢掉；也可能试了几十个 claim 只报成功的那个。传统固定样本检验的 p 值在这种自适应流程下不再可直接解释。
+    </p>
+    <p>
+      统计工具其实现成：<strong>e-process</strong> 允许数据相关停止、复现累积和在线多重检验。但它的前提很硬——<strong>检验与错误水平必须在看到结果之前固定</strong>。Agent 的工具调用顺序没人强制这件事。EvidenceTree 的观点很明确：统计成分不新，贡献是把前提做成<strong>工具边界上可执行的约束</strong>。这和本站写过的 <a href="daily-2026-10-21-harness-reobserve.html">PRE 预注册探针</a> 是同一类思路——把「先写下来再看」做成运行时闸门，而不是靠 prompt 自觉。
+    </p>
+
+    <h2>机制拆解</h2>
+    <h3>① 四方分权：agent 看得见 claim，看不到资源</h3>
+    <table>
+      <thead><tr><th>角色</th><th>拥有什么</th><th>不能做什么</th></tr></thead>
+      <tbody>
+        <tr><td>Investigator（LLM）</td><td>探索工具、提交 Claim（population / endpoint / estimand / 单侧或等价假设）</td><td>拿不到 provider 凭据、拿不到结果生成方法</td></tr>
+        <tr><td>Host-side provider</td><td><code>MeasurementContract</code> + <code>VerificationProtocol</code>：观测、边界、实验单元、分配、信息边界、cap</td><td>不能先于 claim 注册释放 held-out 结果</td></tr>
+        <tr><td>Compiler</td><td>确定性 schema 检查，降成 <code>VerificationIR</code> + <code>EProcessIR</code> 两个带版本 IR</td><td>拒绝 endpoint 不匹配、观测不兼容、越界 bound、不支持类型</td></tr>
+        <tr><td>Append-only ledger</td><td>记录固定了什么、保留了什么、按声明重放</td><td>不替 provider 验证假设真实性</td></tr>
+      </tbody>
+    </table>
+    <p>生命周期是 <strong>Prepare → Activate → Collect</strong>：Prepare 编译不含结果的 provider 计划并预留资源；Activate 分配 claim 索引和错误水平（复现沿用同一索引与累计 log E）；<strong>只有 Collect 才打开资源</strong>， investigator 收到的是 <code>log E</code> 与状态，不是原始结果。不显著的证据仍留在乘积里。</p>
+
+    <h3>② e-value 的三条代数，逐条对应一种 agent 坏习惯</h3>
+    <pre><code># 方向性原假设下，provider 必须保证 E[X | G_{i,r,n-1}] &lt;= m
+factor = 1 + lambda * (X - m),   lambda in [0, 1/m]
+E_i = prod_n factor              # 任意停时都是合法 e-value
+
+# 复现必须连乘，不能丢弃不显著的那一轮
+log E_total = sum_r log E_tilde_r
+
+# 在线错误分配（异步 e-LOND）：K_i 只数「已完成的支持」
+gamma_i = 6 / (pi^2 * i^2)
+alpha_i = alpha * gamma_i * (K_i + 1)
+support if E_i &gt;= 1 / alpha_i</code></pre>
+    <p>
+      第一条挡「边看边停」：只要 stake 由过去决定，乘积就是 test supermartingale，Ville 不等式给出任意停时的误报上界。第二条挡「不显著就重跑」：丢掉坏结果从 E=1 重来会高估证据。第三条挡「试很多 claim 只报一个」：γ 用平方倒数归一化，α 随 claim 索引递减，异步版本按已支持数回补预算。Proposition 1 说明在条件均值约束与完成序满足时，FWER 控制在 α，FDR 在每个固定 launch 数之后受控。
+    </p>
+
+    <h3>③ Figure 1：一个复现把「不显著」变成「确认」</h3>
+    <p>
+      LLM 先筛 12 个回归器，冻结一个 UCI Concrete 上「提升 &gt; 3 MPa」的 claim。编译器在开放留出行<strong>之前</strong>固定两份 IR。第一批 log E = 1.670（未达门槛），但留在乘积里；复现从 1.670 接着走到 <strong>2.814 ≥ 2.800</strong>。如果第一批被丢弃，只剩 1.144，结论就反了。更强的 claim 从未激活，对应资源始终封存。
+    </p>
+
+    <h3>④ 全零搜索审计：重置 e-value 是灾难</h3>
+    <p>
+      脚本 investigator 在八叉树上搜索 5,000 个种子，每次确认抽签是公平 ±1，因此所有 claim 都为零假设；偶然支持会打开新候选，后验 claim 依赖前面的结果。只改变「cap 到了但没支持时怎么办」：
+    </p>
+    <table>
+      <thead><tr><th>规则 / 最大重试</th><th>0</th><th>1</th><th>2</th><th>3</th><th>budget</th></tr></thead>
+      <tbody>
+        <tr><td>丢弃证据，从 E=1 重启（消融）</td><td>1.70%</td><td>3.46%</td><td>5.02%</td><td>6.60%</td><td><strong>53.98%</strong></td></tr>
+        <tr><td>保留证据，继续连乘（EvidenceTree）</td><td>1.70%</td><td>2.80%</td><td>3.30%</td><td>3.48%</td><td><strong>2.28%</strong></td></tr>
+      </tbody>
+    </table>
+    <p>
+      没有跨 claim 规则时，单个 claim 的 e-process 在 15% 的运行里失效；每次看一眼就做固定样本检验是 43%。注意这张表比较的是<strong>同一 claim 的重试策略</strong>，不是「能确认多少真发现」——保留证据会让确认更难，这正是它控制误报的代价。
+    </p>
+
+    <h3>⑤ 真实集成：36/36 重放通过，但别当 benchmark 分数</h3>
+    <p>
+      CausalGame 上 18 个 scenario–trial 对 × 2 种 agent 条件共 36 次会话：agent 探索无人机集群干预并提交设计与存活 claim，之后 host 才在 1,000 架留出无人机上跑冻结模拟器。36/36 的 claim 都在模拟前固定，provider receipt 与 ledger 前缀一致，两份 ledger 共 <strong>20,322 个事件</strong>精确重放，保留 20 个支持 / 16 个不显著 claim。作者强调这是系统轨迹，不是能力分数。
+    </p>
+    <p>
+      LLMServingSim 上 4 对匹配 episode 更有意思：EvidenceTree 把 4 个选定 claim 全部扣住，新评估发现 2/4 达标、2/4 落在零侧；无闸门控制组直接发布 4/4，其中 3/4 达标。但只有 EvidenceTree 用了受保护模拟与生命周期动作，算力不等，作者明确标为<strong>描述性比较</strong>，不能读成「闸门让准确率更高」。
+    </p>
+
+    <h3>⑥ Iris 真训练：0% vs 98.7% / 27.3% 的错误提升</h3>
+    <p>
+      840 点 MLP 网格上做 best-first 搜索，检验「&gt;1 点准确率提升」，每个 claim 用一对全新训练 run。150 个匹配的 4,800-run episode，由未见过的 500-seed oracle 判定：
+    </p>
+    <table>
+      <thead><tr><th>决策规则</th><th>错误支持运行占比 ↓</th><th>每次支持平均观测数</th><th>最终真实准确率</th></tr></thead>
+      <tbody>
+        <tr><td>只看 pilot 均值（无确认）</td><td>98.7%</td><td>0</td><td>92.9%</td></tr>
+        <tr><td>每次偷看都做 z 检验</td><td>27.3%</td><td>8</td><td>93.3%</td></tr>
+        <tr><td><strong>EvidenceTree，自适应 α 支出</strong></td><td><strong>0.0%</strong></td><td><strong>50</strong></td><td>89.9%</td></tr>
+      </tbody>
+    </table>
+    <p>
+      代价说得很清楚：认证搜索最终准确率比 z 检验低 3.4 点，因为它放弃弱增益（power 0.12）。这是「统计有效性 vs 搜索贪心」的真实取舍，不是免费午餐。
+    </p>
+
+    <h3>⑦ box 小验证：预算公式与「留 vs 丢」的方向</h3>
+    <pre><code># 纯 Python，无 numpy，seed 20261203；alpha=0.05，K_i=0
+i=1 gamma=0.607927 alpha_i=0.030396 1/alpha_i=32.9
+i=2 gamma=0.151982 alpha_i=0.007599 1/alpha_i=131.6
+i=3 gamma=0.067547 alpha_i=0.003377 1/alpha_i=296.1
+i=4 gamma=0.037995 alpha_i=0.001900 1/alpha_i=526.4
+i=5 gamma=0.024317 alpha_i=0.001216 1/alpha_i=822.5
+sum gamma(1..2000)=0.99970
+UCI log E: 1.670 + (2.814 - 1.670) = 2.814 (threshold 2.800); discarded = 1.144
+
+# 玩具零假设：X~Bern(0.5), m=0.5, lambda=1 -> factor=0.5/1.5
+# 5000 seeds, 5 x cap 4, tau=3
+  retain running product = 26.60%
+  reset to E=1 each try  = 49.54%</code></pre>
+    <p>
+      γ 之和收敛到 1（前 2000 项 0.99970），所以 α_i 是一条递减且总预算受控的序列；UCI 示例的 log E 加算术直接复核了「丢掉第一批会翻案」。蒙特卡洛只用来说明<strong>方向</strong>：允许重置会让误报上升；绝对值 26.60%/49.54% 与论文 Table 1 的 2.28%/53.98% 不可比——论文是八叉树 + e-LOND 的跨 claim 过程，toy 没有多重检验支出，也没有 claim 索引，别拿它当复现。
+    </p>
+
+    <h2>实践建议</h2>
+    <ul>
+      <li><strong>从工具列表里删掉凭据，而不是写进 system prompt</strong>：agent 只能提交结构化 Claim 与请求状态/重放；provider 接口在 host 侧，这是全文最关键的一条工程设计。</li>
+      <li><strong>把「编译」做成确定性纯函数</strong>：输入 investigator 记录 + provider 声明 + host policy，输出带版本 IR 与 digest；任何 endpoint/观测/边界不匹配都直接拒绝，别让 LLM 在同一轮里改检验。</li>
+      <li><strong>Lifecycle 三态要真的有状态机</strong>：Prepare 不产结果、Activate 才定 α_i 与 claim 索引、Collect 才开资源；复现必须继承累计 log E，禁止「重新来过」。</li>
+      <li><strong>日志按 append-only 存，支持 strict replay</strong>：论文用 20,322 个事件证明可重放；没有重放能力的「审计」只是存了一份叙述。</li>
+      <li><strong>并发 claim 只数「已完成的支持」进 K_i</strong>：这是异步 e-LOND 的细节；把 pending 也算进去会错误收紧预算。</li>
+      <li><strong>边界要写进文档</strong>：harness 不验证 provider 的条件均值假设，不判断 claim 是否科学有趣，不检测动机，也挡不住其他泄漏；只支持有界标量/Bernoulli 与单侧/等价 claim。<a href="daily-2026-12-02-harness-model-or-scaffold.html">IRT 归因</a>告诉我们脚手架能解释 5%–14% 方差，但这里的能力是「执行前提」，不是「聪明程度」。</li>
+    </ul>
+
+    <h2>思考题</h2>
+    <details>
+      <summary>1. 为什么「不显著的复现」必须留在乘积里，而不是当成没发生？</summary>
+      <p>因为支持与否由累计证据决定。一轮 Ẽ&lt;1 的验证是把后验证据拉低的事实，丢掉它再从 E=1 开始，等于只保留运气好的轨迹。在零假设下，∏Ẽ_r 仍是合法 e-value（逐次条件化成立）；重置打破了「所有结果都进入乘积」的条件，Table 1 里误报从 2.28% 涨到 53.98% 就是后果。</p>
+    </details>
+    <details>
+      <summary>2. Prepare / Activate / Collect 为什么必须分开？合并成一步会怎样？</summary>
+      <p>合并后 agent 很可能在看到一两个结果之后再决定「这次算哪个 claim、用什么错误水平」，这正好违反 e-process 的预注册前提。分开后，Prepare 冻结不含结果的计划，Activate 分配索引与 α_i，Collect 才打开资源；每一步都留 digest，才能证明顺序没有被后来的结果倒灌。</p>
+    </details>
+    <details>
+      <summary>3. LLMServingSim 里 EvidenceTree「发布更少且达标率更低」，算失败吗？</summary>
+      <p>不算，但要正确解读。控制组发布 4/4、其中 3/4 达标；EvidenceTree 扣住全部 4 个，新评估显示只有 2/4 真达标。闸门的作用是阻止 2 个零侧 claim 混入，代价是也可能漏掉真增益（Iris 上 power 0.12、最终准确率低 3.4 点）。而且两边算力不等，作者把它标为描述性比较，不能当「准确率赢了」的证据。</p>
+    </details>
+    <details>
+      <summary>4. 这套 harness 和「可复用留出集 / reusable holdout」有什么不同？</summary>
+      <p>可复用留出集通过限制每次披露多少信息，让同一份样本能被多次使用，前提是披露预算与自适应规则匹配。EvidenceTree 不在 agent 侧反复释放同一批结果，而是在 claim 注册前绑定 provider 声明、注册后由 host 控制资源与错误水平，并保留所有结果。它假设条件有效性成立，不提供更广泛的多轮复用保护，也不验证 provider 是否真的满足该假设。</p>
+    </details>
+    <details>
+      <summary>5. 如果要把它装进长程 coding agent，最先要改哪一层？</summary>
+      <p>先改工具边界：把「跑测试/跑 benchmark」拆成探索态（随便跑，不产生确认）和确认态（冻结 commit、评估脚本、指标与 α_i 后由 host 跑新样本）。其次要给 claim 一个可机读的 endpoint 与 estimand，否则编译器无法拒绝「换个指标再报」。最后把缓存与前缀复用纳入信息边界——否则同一批结果经过不同 prompt 又被看一遍，条件均值假设就破了；参见 <a href="daily-2026-11-25-harness-agent-kernel-sgr.html">Agent-Kernel 的上下文继承</a> 与 <a href="daily-2026-11-23-harness-cosight.html">版本化 control assets</a>。</p>
+    </details>
+
+    <h2>参考链接</h2>
+    <ul>
+      <li><a href="https://arxiv.org/abs/2612.02770" target="_blank" rel="noopener">arXiv:2612.02770 · EvidenceTree: An Auditable Confirmation Harness for Adaptive Scientific Agents（Bacon et al.，v1 2026-12-01）</a> · <a href="https://github.com/carbonforgeAI/EvidenceTree" target="_blank" rel="noopener">论文给出的代码与冻结记录仓库</a></li>
+      <li>论文引用的相关工作：<a href="https://arxiv.org/abs/2607.12480" target="_blank" rel="noopener">TRACE（arXiv:2607.12480）</a> · <a href="https://arxiv.org/abs/2607.04293" target="_blank" rel="noopener">CausalGame（arXiv:2607.04293）</a></li>
+      <li>站内：
+        <a href="daily-2026-10-21-harness-reobserve.html">PRE 预注册探针</a> ·
+        <a href="daily-2026-11-23-harness-cosight.html">Co-Sight control assets</a> ·
+        <a href="daily-2026-11-25-harness-agent-kernel-sgr.html">Agent-Kernel SGR</a> ·
+        <a href="daily-2026-12-01-harness-model-driven-context.html">模型自管上下文</a> ·
+        <a href="daily-2026-12-02-harness-model-or-scaffold.html">Model or Scaffold?</a> ·
+        <a href="daily-2026-12-03-frontline-moe-rl-silencing.html">今日一线：MoE RL 静默</a> ·
+        <a href="daily-2026-12-03-algo-strassen-winograd.html">今日算法：Strassen–Winograd</a></li>
+    </ul>
+  </article>
+
+  <footer>
+    <p>© 2026 Xuanbo Guo · Built with ♥ and hosted on GitHub Pages</p>
+  </footer>
+
+  <script src="../assets/main.js"></script>
+</body>
+</html>
