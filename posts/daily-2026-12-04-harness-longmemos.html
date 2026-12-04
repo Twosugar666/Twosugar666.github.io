@@ -1,0 +1,191 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>学习笔记｜LongMemOS：把长期记忆做成零 LLM 写入的 append-only 账本——32 KiB UTF-8 切分 + SHA-256 + supersedes 版本链；10,957 项审计 LongMemEval-M 92.40%、BEAM-10M 62.00%，但 CR-MH 只有 10% · Xuanbo Guo</title>
+  <link rel="stylesheet" href="../assets/style.css" />
+</head>
+<body>
+  <nav class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="../index.html">Xuanbo&nbsp;Guo</a>
+      <div class="nav-links">
+        <a href="../index.html#blog">Blog</a>
+        <button id="theme-toggle" aria-label="切换主题">◐</button>
+      </div>
+    </div>
+  </nav>
+
+  <article class="post-body">
+    <a class="back-link" href="../index.html#blog">← 返回博客列表</a>
+    <h1>学习笔记｜LongMemOS：把长期记忆做成零 LLM 写入的 append-only 账本——32 KiB UTF-8 切分 + SHA-256 + supersedes 版本链；10,957 项审计 LongMemEval-M 92.40%、BEAM-10M 62.00%，但 CR-MH 只有 10%</h1>
+    <p class="post-meta">2026-12-04 · 收藏夹：Harness / Agent · 学习笔记<br />
+      来源：Yi Wang（Fidwell Technology / 大连菲德韦尔科技有限公司）· <em>LongMemOS: Zero-LLM-Write Deterministic Long-Term Memory for Enterprise AI Agents</em>（<a href="https://arxiv.org/abs/2612.04831" target="_blank" rel="noopener">arXiv:2612.04831</a>，cs.AI，v1 2026-12-03；文内日期 2026-11-28）。审计集：<a href="https://github.com/LongmemOS/longmemos-benchmarks" target="_blank" rel="noopener">10,957 条公开判定 kit</a>、<a href="https://github.com/LongmemOS/uamp-spec/releases/tag/v0.2.0" target="_blank" rel="noopener">UAMP v0.2.0</a>、<a href="https://doi.org/10.5281/zenodo.24623205" target="_blank" rel="noopener">Zenodo 存档</a>。
+      数字均为论文自报；作者明确说明各基准的 reader / judge / 聚合口径不同，<strong>不构成与外系统的同协议 head-to-head</strong>。「box 小验证」一节是本文用纯 Python 对账本语义与表格算术的复核，不是论文数据。
+      交叉：
+      <a href="daily-2026-11-27-harness-home-memory-harness.html">HoMe</a>、
+      <a href="daily-2026-12-01-harness-model-driven-context.html">Model-Managed Context</a>、
+      <a href="daily-2026-10-12-harness-agent-forgetting.html">Agent Forgetting</a>、
+      <a href="daily-2026-10-22-harness-cache-engineering.html">Cache Engineering</a>、
+      <a href="daily-2026-09-07-harness-compaction.html">Compaction</a>、
+      <a href="daily-2026-10-27-harness-compact-bench.html">Compact-Bench</a>。</p>
+
+    <h2>背景与动机</h2>
+    <p>
+      长程 agent 的记忆流水线大多在<strong>写路径</strong>上放模型：Mem0、Zep/Graphiti、Infini Memory 在 ingestion 时调 LLM 抽原子事实、建时序图、重写主题文档；检索时还要 dense embedding。这在企业场景带来四个问题：每轮都有推理费、写可用性绑死模型 endpoint、反复摘要丢失原始措辞与否定约束（"不要 X"、"阈值 &lt; 0.3"）、以及多服务栈（向量库 + 图库 + worker）的部署负担。
+    </p>
+    <p>
+      LongMemOS 的赌注是把写路径做成<strong>确定性系统</strong>：单个 Rust 可执行文件，<strong>零 LLM 调用、零学习到的 embedding、零外网请求</strong>；事实的原话落进加密 append-only 账本，冲突与版本通过显式 <code>supersedes</code> 链解决，跨会话整合（论文叫 Deep-Dream）只能异步跑在旁路。检索侧才允许 reader 模型与可选的语义插件。这与本站此前讨论的 <a href="daily-2026-11-27-harness-home-memory-harness.html">HoMe</a>（把记忆当可优化 harness 资产、用 session diff 做归因）和 <a href="daily-2026-12-01-harness-model-driven-context.html">NOOA</a>（让模型自己 collapse / 归档上下文）形成有意思的对照：一个把「记什么」交给模型，一个把「怎么写」彻底从模型手里拿走。
+    </p>
+
+    <h2>机制拆解</h2>
+    <h3>① Immutable Truth Ledger：写路径只做三件事</h3>
+    <p>
+      每次 <code>POST /v2/memories/ingest</code>：原文 UTF-8 逐字保存；超过 <strong>32 KiB</strong> 的 payload 按<strong>字符边界</strong>切分（CJK 多字节不会被拦腰截断）；每条记录拿到服务端分配的单调序号与 UTC 提交时间，避免多主机时钟漂移影响顺序。完整性由 <code>POST /v2/memories/verify</code> 提供：传入 event id、可选字节区间 <code>[a,b)</code> 与外部保存的 <code>expected_sha256</code>，服务端从不可变存储重读字节、重算摘要并返回是否一致。
+    </p>
+    <pre><code>ingest(turn):                          # 零 LLM / 零 embedding / 零网络
+    for chunk in split_utf8(turn, 32768):   # 回退到最近完整 codepoint 边界
+        seq = next_monotonic_sequence()    # server-assigned, 不信客户端时钟
+        append_encrypted(seq, utc, chunk)  # append-only ledger
+
+verify(event_id, span, expected_sha256):
+    raw  = read_immutable_bytes(event_id, span)
+    return recomputed_sha256(raw) == expected_sha256
+
+supersedes(old_id, new_id):            # 不覆盖历史
+    link(old -&gt; new)                   # 查询时解析 Active / Superseded</code></pre>
+    <p>
+      注意「不覆盖」带来的语义变化：事实修订（"我以前喜欢蓝色，现在喜欢绿色"）不是 update 而是加一条新边，Active 状态在<strong>查询和异步整合时</strong>解析，因此 <code>as_of</code> 时间旅行与审计回放天然可用。这和 <a href="daily-2026-10-12-harness-agent-forgetting.html">Agent Forgetting</a> 里的「忘掉什么」正相反——这里从不删，只改活跃指针。
+    </p>
+
+    <h3>② 检索与控制面隔离</h3>
+    <p>
+      查询先做<strong>强制预过滤</strong>：按授权 <code>read_scopes</code>、ABAC 密级天花板（public &lt; internal &lt; confidential &lt; restricted）与可选 <code>as_of</code> 快照过滤，之后才进入打分与图遍历。多路确定性混合检索组合词法/形态匹配、轻量图索引的结构锚点、离线跨语言概念桥接和时间邻域信号；语义插件是接口保留项，不属于默认零依赖路径。
+    </p>
+    <p>
+      协议层 UAMP v0.2.0 暴露 <code>/v2/memories/*</code> data plane，管理台 lmos-studio 只走隔离的 <code>/admin/v1/*</code> control plane——关掉管理台不影响在跑的 ingest/recall。多 agent 一致性靠原子 Idempotency-Key（重复重试回放 receipt、payload 被篡改返 409）与强提交可见性（<code>X-LMOS-Consistency: strong</code>：确认后的写入对随后的授权 recall 立即可见）。企业版用离线 Ed25519 许可 + HKDF-SHA256 绑定客户域，vault headers / 快照把域 id 作 AEAD associated data，支持按 scope 子密钥做 crypto-shredding。
+    </p>
+
+    <h3>③ 审计协议：为什么强调「重算」而不是「跑分」</h3>
+    <table>
+      <thead><tr><th>基准</th><th>执行 commit</th><th>Reader（run lock）</th><th>item 级 judge</th></tr></thead>
+      <tbody>
+        <tr><td>LongMemEval S / M</td><td>d186fe63</td><td>deepseek-v4-1-flash-261017</td><td>gpt-4o-2024-08-06 ×1,000</td></tr>
+        <tr><td>LoCoMo</td><td>266a89e5</td><td>deepseek-v4.1-flash-1017</td><td>gpt-4o ×1,986</td></tr>
+        <tr><td>BEAM 1M / 10M</td><td>3019b3df</td><td>deepseek-v4.1-flash-1017</td><td>gpt-4o ×900</td></tr>
+        <tr><td>PersonaMem-v2 128k</td><td>f82705d8</td><td>deepseek-v4.1-flash-1017</td><td>gpt-4o ×5,000</td></tr>
+        <tr><td>MemoryAgentBench</td><td>df6f14c8</td><td>deepseek-v4.1-flash-1017</td><td>确定性 ×1,671；gpt-4o ×400</td></tr>
+      </tbody>
+    </table>
+    <p>
+      六个评测集共用同一个冻结引擎 digest <code>6fe5dc92…</code>，10,957 条判定全部公开，离线 verifier 可重算聚合；论文还主动披露：719/10,957 行（6.56%）的自由文本答案做了保守 <code>[redacted]</code> 掩码，LongMemEval 与其它基准的 reader id 字面写法不同（<code>deepseek-v4-1-flash</code> vs <code>deepseek-v4.1-flash</code>）且未证明是同一别名，5,600 次成功 Stage-J 调用共 4,502,455 input + 1,635,387 output token、按 $2.50/$10.00 每百万计 $27.61。这类「把账本与账本本身的可复现性都摊开」的做法，比单个分数更值得学习。
+    </p>
+
+    <h2>结果：强项、口径陷阱与短板</h2>
+    <table>
+      <thead><tr><th>评测集</th><th>条数</th><th>重算结果</th><th>备注</th></tr></thead>
+      <tbody>
+        <tr><td>LongMemEval-S</td><td>500</td><td><strong>477/500 = 95.40%</strong></td><td>约 115k token/实例</td></tr>
+        <tr><td>LongMemEval-M</td><td>500</td><td><strong>462/500 = 92.40%</strong></td><td>约 1.5M token/实例；同一批 500 个 id，历史长度约 13×</td></tr>
+        <tr><td>LoCoMo</td><td>1,986</td><td>1,720/1,986 = 86.61%</td><td>Cat 1–4：1,430/1,540 = 92.86%；Cat 5（对抗）：290/446 = <strong>65.02%</strong></td></tr>
+        <tr><td>BEAM 1M / 10M</td><td>900</td><td>641/900 = 71.22% pass；mean rubric 65.24%</td><td>1M：73.86% / 67.56；10M：62.00% / 57.13</td></tr>
+        <tr><td>PersonaMem-v2 128k</td><td>5,000</td><td>mean 75.92%；pass 4,018/5,000 = 80.36%；≥0.9：3,271/5,000 = 65.42%</td><td>11 档离散分；0.5 边界只占 4.88%</td></tr>
+        <tr><td>MemoryAgentBench</td><td>2,071</td><td>micro-avg 75.9210%；CR-SH 91/100；CR-MH <strong>10/100</strong></td><td>五种聚合口径差 12.3 pp（见下）</td></tr>
+      </tbody>
+    </table>
+    <p>
+      <strong>同一份结果，聚合方式能差 12 个百分点</strong>：MemoryAgentBench 的 micro-avg 75.9210%、等能力等源 70.4529%、等能力 item-pooled 66.9565%、论文子任务分组（ReDial@10）64.7529%、五桶 pooled 63.6652%、把 ReDial 换成 R@5 则 63.6383%。作者把六种写法全列出来，明确拒绝挑一个最好看的当 headline。类似地，BEAM 只测了 45/100 个对话、900/2,000 道题；LongMemEval 的 S/M 复用同一批 id，10,957 是「dataset–item evaluations」而不是 10,957 个独立问题。
+    </p>
+    <p>
+      短板也很明确：多跳冲突消解（CR-MH）<strong>只有 10%</strong>；长上下文的 adversarial 类别 LoCoMo Cat 5 只有 65.02%；10M 子集通过率从 1M 的 73.86% 掉到 62.00%。这符合架构取舍——确定性写路径保留原话与版本链，但没有在写时做跨条目的语义归纳，多跳冲突需要更强的推理/整合，而这恰好被排除在写路径之外。
+    </p>
+
+    <h3>④ 系统开销：冻结引擎 167 ms 冷启动，v2.1 版 40.3 ms</h3>
+    <table>
+      <thead><tr><th>构建 / 环境</th><th>指标</th><th>数值</th></tr></thead>
+      <tbody>
+        <tr><td>冻结 6fe5dc92（历史测量）</td><td>冷启 / 观测下限 / 典型 RSS / BEAM-10M 峰值</td><td>167 ms / 47.1 MiB / ~75 MB / ~195 MB</td></tr>
+        <tr><td>v2.1 mb-server（Linux/WSL2）</td><td>冷启中位数（51.7, 40.3, 39.7 ms）；idle VmRSS</td><td>40.3 ms；5.97 MB（receipt 单位）</td></tr>
+        <tr><td>v2.1 mb-server（Linux/WSL2）</td><td>100 次查询 recall P95（server / client e2e）</td><td>4.80 ms / 5.31 ms</td></tr>
+        <tr><td>v2.1 mb-server（Windows NTFS）</td><td>冷启中位数；idle working set</td><td>59.3 ms；8.33 MiB</td></tr>
+      </tbody>
+    </table>
+    <p>写路径的模型费用是 $0，但 reader 与 judge 的费用另算；BEAM-10M 的 10 段对话本地 ingest 中位 301.35 s（186.07–344.43 s，0 重试），tmpfs 峰值 222.4 MB。这是「把成本从每轮模型调用挪到本地 CPU/存储」的典型系统权衡。</p>
+
+    <h2>box 小验证（纯 Python，非论文数据）</h2>
+    <p>两个迷你实验：UTF-8 边界切分与 supersedes 版本解析；顺便复算几个论文表格里的分数。</p>
+    <pre><code># 1) 32 KiB 切在中文字符中间
+b = ('A'*32767 + '记忆' + 'BBB').encode()   # 32,776 bytes
+cut = 32768                                  # 落在 '记' 的第一个字节 0xe8
+while cut &gt; 0 and (b[cut] &amp; 0xC0) == 0x80: cut -= 1
+# 实测：cut = 32767，第一块末尾 'AAAAAA'，第二块开头 '记'，拼接无损
+
+# 2) 版本链：old 被 new supersede 就不再是 Active
+events = [(1,'pref=blue',None), (2,'pref=green',1),
+          (3,'policy=v2',None), (4,'policy=v3',3)]
+active(as_of=99) -&gt; [(2,'pref=green',1), (4,'policy=v3',3)]
+active(as_of=2)  -&gt; [(2,'pref=green',1)]
+active(as_of=3)  -&gt; [(2,'pref=green',1), (3,'policy=v2',None)]
+
+# 3) 表格算术
+477/500 = 95.40% ; 462/500 = 92.40% ; 差 = 3.00 pp
+1430/1540 = 92.86% ; 290/446 = 65.02% ; 1720/1986 = 86.61%
+517/700 = 73.86% ; 124/200 = 62.00% ; (517+124)/900 = 71.22%</code></pre>
+    <p>
+      版本链那段揭示了一个容易忽略的实现要求：<code>as_of=t</code> 的回放必须同时过滤「t 之后的新事件」和「在 t 之前就已把旧记录标记为 superseded 的边」，两条条件都要作用在边的时间戳上；否则时间旅行会返回未来才发生的覆盖关系。论文给了链结构和接口，但没公开完整的边时间语义实现，这里只是按 append-only 语义做的最小复现。
+    </p>
+
+    <h2>边界与开放问题</h2>
+    <ul>
+      <li>作者自己强调不能把它们的结果当成「同协议打赢 Mem0/Zep」：Table 3 的参考分数来自各家自己的 reader、prompt 和聚合口径，LongMemOS 没有重跑外系统。</li>
+      <li>reader 用 deepseek-v4-flash 系列，judge 用 gpt-4o，系统表现对 reader 选择敏感（论文 §5.2 做了 225 对 paired reader 敏感性测试）；换 reader 需要重跑整套审计。</li>
+      <li>零 LLM 写入保住了逐字溯源，但把「抽取、归纳、冲突消解」的压力全推给查询时；多跳冲突 10% 说明目前还没有在旁路整合里解决它。</li>
+      <li>2026-12-03 同批 arXiv 上还有不少记忆系统论文（如各种 agent memory benchmark 与 self-evolving memory）。这里选 LongMemOS 是因为它公开了冻结二进制 digest、全量判定 kit 和五种聚合口径，可核查性最高。</li>
+    </ul>
+
+    <details>
+      <summary>1. 「零 LLM 写入」为什么在长程 agent 里是架构选择，而不只是省钱技巧？</summary>
+      <p>写路径上的 LLM 抽取会引入三个系统性耦合：可用性依赖 endpoint、每次摘要都可能改变原文（丢失否定与数值阈值）、抽取结果不确定导致同一历史事件在不同时刻写入不同表示。对需要审计的企业工作流，这三点比 API 费用更致命。LongMemOS 把「事实」定义为不可变字节 + 单调序号 + 摘要，把「当前有效事实」定义为版本链解析的结果，于是「 recalled text 是否等于当年存的原文」变成了可计算问题（verify 接口），而不是模型自信度问题。代价是查询时要做更多确定性检索与多路融合。</p>
+    </details>
+    <details>
+      <summary>2. 为什么 LongMemEval-M 历史长度约 13×，分数只掉 3 pp，而 BEAM 从 1M 到 10M 掉 11.86 pp？</summary>
+      <p>两者的任务结构不同：LongMemEval S/M 复用同一批 500 个 question id，本质是「同一问题在多长历史里还能找到证据」；零 LLM 写入 + 逐字保存 + 强检索让证据仍然可命中。BEAM 的 10M 子集是更长、更分散的对话（45 个对话 900 题中取 200），且用 rubric 打分而非二分类，长历史里多跳/跨片段信息更难凑齐。论文没有把这两个下降放在同一变量下做对照，所以只能说「观测到差异」，不能说 13× 一定只掉 3 pp。</p>
+    </details>
+    <details>
+      <summary>3. MemoryAgentBench 的六种聚合口径从 75.92% 到 63.64%，差在哪？该引用哪个？</summary>
+      <p>差别在「能力强项是否被高权重小类稀释」：micro-avg 把 2,071 道题一视同仁，准确检索（AR, n=1,000）等大类权重高；等能力/等源聚合让四个能力域等权，多跳冲突（CR-MH 10/100）这种小类就拉低很多；把 ReDial 的 R@10 换成更严的 R@5（23.00%→14.08%）又降约 0.1 pp。引用时必须连同聚合公式一起引用。论文选择全列，实际上是对「单数字排行」的方法论批评——本站 <a href="daily-2026-12-02-harness-model-or-scaffold.html">Model or Scaffold?</a> 讨论的 IRT 分解也是同一类问题：总分相同，能力归因可能完全不同。</p>
+    </details>
+    <details>
+      <summary>4. <code>supersedes</code> 链与「异步整合（Deep-Dream）」如何分工？为什么整合不能在写路径上？</summary>
+      <p>写路径只保证「新事件已追加、旧事件未被删、边已记下」；解析 Active、合并重复事实、生成主题级摘要是可能触发多次读、甚至调模型的操作，耗时与不确定性和「每轮必须快速持久化」冲突。所以 LongMemOS 把整合放到 off-path 的空闲窗口，并把结果也写成带版本的事件，仍可由 <code>as_of</code> 回放。这样即使整合出错或模型不可用，原始账本和已确认的链仍然完好——这是典型的 write-ahead / 后台 compaction 思路，与 <a href="daily-2026-09-07-harness-compaction.html">上下文压缩</a>的「不丢原文、可回退」原则一致。</p>
+    </details>
+    <details>
+      <summary>5. （开放题）如果多跳冲突消解要从 10% 提上来，应该加模型还是加索引？</summary>
+      <p>按论文的失败分析，多跳冲突需要同时找到多条相互冲突的证据并判断哪条更新；纯词法/结构锚点检索可能连全相关证据都召回不全（CR-MH 的 SubEM 10% 与 token F1 11.45% 很接近，说明连正确片段都没凑齐）。第一步应该是诊断 recall：给 oracle 证据看答对率，如果仍低才是推理问题。若 recall 是瓶颈，可以在旁路引入<strong>异步</strong>的实体/主题图扩展与跨条目的 supersedes 传递闭包缓存（仍不进写路径）；若推理是瓶颈，则查询时让 reader 拿到全部候选冲突链，用更贵模型做一次消解。两种改法都会破坏「零模型」的纯粹性，但都不必破坏「不可变账本」这个核心。</p>
+    </details>
+
+    <h2>参考链接</h2>
+    <ul>
+      <li><a href="https://arxiv.org/abs/2612.04831" target="_blank" rel="noopener">arXiv:2612.04831 · LongMemOS（Yi Wang，Fidwell Technology）</a> · <a href="https://github.com/LongmemOS/longmemos-benchmarks" target="_blank" rel="noopener">审计 kit</a> · <a href="https://github.com/LongmemOS/uamp-spec/releases/tag/v0.2.0" target="_blank" rel="noopener">UAMP v0.2.0</a> · <a href="https://doi.org/10.5281/zenodo.24623205" target="_blank" rel="noopener">Zenodo DOI</a></li>
+      <li>外部基准：<a href="https://arxiv.org/abs/2410.10813" target="_blank" rel="noopener">LongMemEval (2410.10813)</a> · <a href="https://arxiv.org/abs/2510.27246" target="_blank" rel="noopener">BEAM (2510.27246)</a> · <a href="https://arxiv.org/abs/2507.05257" target="_blank" rel="noopener">MemoryAgentBench (2507.05257)</a> · <a href="https://arxiv.org/abs/2504.19413" target="_blank" rel="noopener">Mem0 (2504.19413)</a> · <a href="https://arxiv.org/abs/2501.13956" target="_blank" rel="noopener">Zep (2501.13956)</a> · <a href="https://arxiv.org/abs/2606.10677" target="_blank" rel="noopener">Infini Memory (2606.10677)</a> · <a href="https://arxiv.org/abs/2307.03172" target="_blank" rel="noopener">Lost in the Middle (2307.03172)</a></li>
+      <li>站内：
+        <a href="daily-2026-11-27-harness-home-memory-harness.html">HoMe</a> ·
+        <a href="daily-2026-12-01-harness-model-driven-context.html">Model-Managed Context</a> ·
+        <a href="daily-2026-10-12-harness-agent-forgetting.html">Agent Forgetting</a> ·
+        <a href="daily-2026-10-22-harness-cache-engineering.html">Cache Engineering</a> ·
+        <a href="daily-2026-09-07-harness-compaction.html">Compaction</a> ·
+        <a href="daily-2026-10-27-harness-compact-bench.html">Compact-Bench</a> ·
+        <a href="daily-2026-12-02-harness-model-or-scaffold.html">Model or Scaffold?</a> ·
+        <a href="daily-2026-12-04-frontline-tmin-reward-hacking.html">今日一线：TMin</a></li>
+    </ul>
+  </article>
+
+  <footer>
+    <p>© 2026 Xuanbo Guo · Built with ♥ and hosted on GitHub Pages</p>
+  </footer>
+
+  <script src="../assets/main.js"></script>
+  <script src="../assets/glossary.js"></script>
+</body>
+</html>

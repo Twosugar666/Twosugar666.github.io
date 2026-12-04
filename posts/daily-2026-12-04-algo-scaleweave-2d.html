@@ -1,0 +1,196 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>学习笔记｜ScaleWeave 二维并行：1D TP 每卡通信 O(1)、2D TP 降到 O(1/√n)——64 卡 scale-up 域吞吐最高 1.53×、迭代时间 −40.6%，2D ETP 把 dispatch 限制在列、权重 gather 限制在行 · Xuanbo Guo</title>
+  <link rel="stylesheet" href="../assets/style.css" />
+</head>
+<body>
+  <nav class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="../index.html">Xuanbo&nbsp;Guo</a>
+      <div class="nav-links">
+        <a href="../index.html#blog">Blog</a>
+        <button id="theme-toggle" aria-label="切换主题">◐</button>
+      </div>
+    </div>
+  </nav>
+
+  <article class="post-body">
+    <a class="back-link" href="../index.html#blog">← 返回博客列表</a>
+    <h1>学习笔记｜ScaleWeave 二维并行：1D TP 每卡通信 O(1)、2D TP 降到 O(1/√n)——64 卡 scale-up 域吞吐最高 1.53×、迭代时间 −40.6%，2D ETP 把 dispatch 限制在列、权重 gather 限制在行</h1>
+    <p class="post-meta">2026-12-04 · 收藏夹：算法 / Infra · 学习笔记<br />
+      来源：Zhiyi Yao、Leyi Ye（复旦大学未来信息创新学院）、Yuedong Xu（复旦大学计算机科学与技术学院）、Zizhong Chen（UC Riverside）· <em>ScaleWeave: Unified 2D Scaling for Large Model Training in Scale-up Domains</em>（<a href="https://arxiv.org/abs/2612.04762" target="_blank" rel="noopener">arXiv:2612.04762</a>，cs.DC / cs.NI，v1 2026-12-03，14 页）。实现基于 Megatron + MindSpeed-LLM / torch-npu，评测在 CloudMatrix 的 64 卡 Ascend 910 域上。
+      公式与数字均来自论文正文 / Table I；「box 小验证」一节是本文用纯 Python 对通信公式与表格算术的复核，<strong>不是论文的实测值</strong>。
+      交叉：
+      <a href="daily-2026-10-28-algo-tensor-parallel.html">1D 张量并行</a>、
+      <a href="daily-2026-11-23-algo-expert-parallel.html">专家并行</a>、
+      <a href="daily-2026-10-29-algo-sequence-parallel.html">序列并行</a>、<a href="daily-2026-10-23-algo-zero.html">ZeRO</a>、
+      <a href="daily-2026-10-30-algo-pipeline-parallel.html">流水线并行</a>、
+      <a href="daily-2026-10-14-algo-moe-routing.html">MoE 路由</a>。</p>
+
+    <h2>背景与动机</h2>
+    <p>
+      传统数据中心网络里跨机带宽有限，所以「域内」只用 8 卡做 TP；但新的 scale-up 域把几十到几百张加速器用超高带宽连起来：论文举例 NVIDIA GB200 NVL72 每卡双向 <strong>1.8 TBps</strong>、CloudMatrix 384 卡每卡 <strong>392 GBps</strong> 单向（UB link，7 端口 × 56 GBps/lane）。域变大了，原本「太重」的通信模式可能突然变划算——ScaleWeave 的核心问题就是：<strong>1D TP / EP 在 64 卡域里还行吗？不行的话，二维切分是否值得复活？</strong>
+    </p>
+    <p>
+      实测回答是都不行：Qwen-3 30B 起做 TP 弱扩展，64 卡时扩展效率只有 <strong>15.2%</strong>，通信占总时间高达 <strong>52.1%</strong>；EP 理论上 All-to-All 每卡流量随 1/n 下降，但路由不均度 δ 在 64 卡达到 <strong>6.73</strong>（最重卡 / 平均卡），通信时间被 straggler 锁死。本篇不是介绍一个新模型，而是把「为什么二维」「二维怎么推广到 MoE」「如何让自动搜索和运行时扛得住」这三件事讲透。
+    </p>
+
+    <h2>机制拆解</h2>
+    <h3>① 先算清楚 1D 的通信账</h3>
+    <p>
+      设输入长度 s、batch b、hidden h、GPU 数 n。Megatron-LM 的 1D TP：第一层权重按行切、第二层按列切，一个 MLP block 只需对中间结果做一次 All-Reduce；ring 算法下每卡流量
+    </p>
+    <pre><code>T_TP   = 2·s·b·h·(n−1)/n                        → O(1) per GPU
+T_EP   = 2·s·b·h·k·(n−1)/n · δ(n)/n             → 名义 O(1/n)，被 δ 放大
+T_2DTP = (5·s·b·h + 8·h²)·(√n−1)/n               → O(1/√n) per GPU
+T_2DETP= 2sbhk·δ(√n)/n·(√n−1)/√n + 2Mhhₑ·(√n−1)/n
+
+其中 k = 每 token 激活的专家数，M = 专家总数，hₑ = 专家中间宽度；
+δ(n)= 最重 GPU 数据量 / 平均 GPU 数据量（实测 64 卡 Qwen3 为 6.73）。</code></pre>
+    <p>
+      TP 的 O(1) 是关键：虽然 ring All-Reduce 是带宽最优的，但<strong>每卡要发的字节数并不随 n 下降</strong>，而通信轮次还随 n 增加，启动开销也随之涨。EP 看似更好（1/n），可 δ(64)=6.73 把理论收益吃掉；更糟的是，128 个专家铺在 64 卡上，最重卡拿到 6.73 倍平均数据量意味着有些卡几乎没活干。<a href="daily-2026-10-28-algo-tensor-parallel.html">本站 1D TP 笔记</a>推导过 f/g 共轭与每层 4 次 all-reduce；<a href="daily-2026-11-23-algo-expert-parallel.html">专家并行笔记</a>讲过负载均衡。ScaleWeave 的新意在于把这两条线放进同一个二维框架比较。
+    </p>
+
+    <h3>② 2D TP 为什么在 8 卡输、在 64 卡赢</h3>
+    <p>
+      2D TP 把 n 张卡排成 (r,c) mesh（r·c=n），权重切成 W<sub>i,j</sub> 放在 (i,j)；典型实现用逐列 / 逐行 All-Gather 收集 W<sub>i,*</sub> 与 A<sub>*,j</sub>，再做本地 GEMM 得到 O<sub>i,j</sub>。相比 1D 的全组 All-Reduce，每次集合通信只涉及一行或一列，于是每卡流量降为 O(1/√n)。代价是常数项：激活项从 2sbh 变成 <strong>5sbh</strong>，权重项 8h²；在常见 8 卡域里，这点常数优势抵不过更大的系数，所以主流框架（Megatron、DeepSpeed）都不把它当标准功能。
+    </p>
+    <p>
+      论文 Figure 5 的交叉可用公式直接复现：h=2048、s·b=2048 时，n=4 的 2D 流量是 1D 的 2.17×，n=8 是 1.70×，n=16 是 1.30×，到 <strong>n=64 变成 0.72×</strong>——这就是「scale-up 域改变并行策略排序」的定量含义。注意论文也提到非方阵 mesh 仍然可用（最高 1.15× 吞吐收益），不强制 r=c。
+    </p>
+
+    <h3>③ 2D ETP：MoE 的 dispatch 走列、权重走行</h3>
+    <p>
+      2D ETP 在 (r,c) mesh 上把 M 个专家分布到 r 行（每行 M/r 个），<strong>再在行内 c 张卡上把每个专家切片</strong>；输入激活只沿 batch 维切。四步执行：
+    </p>
+    <table>
+      <thead><tr><th>步骤</th><th>通信</th><th>范围</th><th>搬什么</th></tr></thead>
+      <tbody>
+        <tr><td>1. dispatch</td><td>All-to-All</td><td>逐列（跨行）</td><td>token 送到目标专家所在行</td></tr>
+        <tr><td>2. gather</td><td>All-Gather</td><td>逐行（跨列）</td><td>本行专家的权重分片</td></tr>
+        <tr><td>3. compute</td><td>无</td><td>本地</td><td>本地 GEMM</td></tr>
+        <tr><td>4. combine</td><td>All-to-All</td><td>逐列（跨行）</td><td>输出送回 token 所属的卡</td></tr>
+      </tbody>
+    </table>
+    <p>
+      与 attention 层的 2D TP 衔接需要一次轻量 layout 变换：2D TP 输出是 s×(b/r)×(h/c)，做一次逐列 All-to-All 让每张卡拿到 b/(rc) 个 batch 的完整 hidden 切片，流量为 <code>sbh(√n−1)/n</code>；变换实现为异步 GPU 集合通信，buffer 可跨 block 复用。2D ETP 还定义三种 dataflow：<strong>IAS</strong>（中间激活不动，激活是瓶颈时好）、<strong>NAS</strong>（non-MoE 激活重分，hidden 变大后更好）、<strong>ES</strong>（专家不动，专家权重 dominate 时好），和 2D TP 的 LS/RS/OS 一起被抽象成同一个配置维度。
+    </p>
+
+    <h3>④ 让 Alpa 搜得动：三层原语 + 通信 Top-k 裁剪</h3>
+    <p>
+      二维之后配置空间爆炸，ScaleWeave 不重写 planner，而是把选择拆成正交可组合的三层原语：<code>MeshLayout ℒ(𝒪,r,c,s<sub>d</sub>,s<sub>w</sub>)</code>（算子组的 mesh 形状与激活/权重切法）、<code>Dataflow 𝒟(𝒪,f)</code>（谁留本地、谁通信）、<code>ParallelGroup 𝒢(𝒪,ℒ,𝒟)</code>（嵌套组合的层次单元）。搜索时：
+    </p>
+    <pre><code>for g in ExtractGroups(G):
+    for L in C_L: for D in C_D: for G' in C_G:
+        T = CommCost(g,L,D) + ReshardCost(g,G',L,D)
+        keep (g,L,D,G') if T in Top-k for g
+G_red = ApplyPrimitiveConstraints(G, kept)
+P_global = ExistingPlanner(G_red)        # 论文用 Alpa (arXiv:2201.12023)
+P_final  = Assemble(P_global, kept)</code></pre>
+    <p>
+      依据是：在固定算子切分下，不同 2D 配置主要差在<strong>通信</strong>而非计算量，所以先用通信成本筛出 Top-k，再把剩余空间交给现有 planner 决定算子放置等非 2D 决策。这是「不造新 planner，而是给老 planner 一个可消费的子空间」的工程路线。
+    </p>
+
+    <h3>⑤ 运行时：依赖解耦重叠 + 跨行 rebalance</h3>
+    <p>
+      连续两个 2D 算子之间，关键依赖通常由<strong>激活</strong>承载，而下一层的<strong>权重</strong>通信与当前层计算无关。ScaleWeave 因此提前发起第二层权重的通信，把它叠在第一层计算上，同时显式等待激活到齐才启动第二层计算——只依赖数据依赖、不猜通信时长，所以对 MoE 路由不均与变长训练都稳健。
+    </p>
+    <p>
+      跨行 rebalance 利用的是 2D ETP 的一个副产品：每一行是独立 EP 组、看到不同 token batch，同一批专家在行间的热度差异很大。于是在标准 All-to-All 之前插入一次<strong>逐列</strong>集合通信，把最热的 R 个专家对应的 token 重新摊到各行。论文说实践中 R=1 或 2 就够——straggler 通常至少持有一个最热专家。这个操作在 hidden size 4096 时把 step time 降 <strong>10.6%</strong>；hidden 小时反而因为新增的逐列 All-to-All 延迟而不划算。
+    </p>
+
+    <h2>实测结果</h2>
+    <table>
+      <thead><tr><th>设置</th><th>结果</th><th>对照</th></tr></thead>
+      <tbody>
+        <tr><td>64 卡弱扩展，Qwen3（128 小专家）</td><td>最高 <strong>1.53×</strong> 吞吐（对比 1D TP / EP）；其中 2D ETP 对 1D EP 最高 1.43×</td><td>1D TP 扩展效率仅 15.2%</td></tr>
+        <tr><td>弱扩展，GPT dense</td><td>2D TP 最高 1.34× 吞吐；非方阵 mesh 另有最高 1.15×</td><td>同尺寸模型随 card 数放大</td></tr>
+        <tr><td>强扩展，稀疏模型</td><td>step time 比 TP 最多 −70.6%、比 EP 最多 <strong>−40.6%</strong></td><td>模型与数据固定，只变并行度</td></tr>
+        <tr><td>强扩展，dense GPT</td><td>对 1D TP 最高 2.39× 加速</td><td></td></tr>
+        <tr><td>64 卡 Qwen3 时间分解</td><td>通信占 16.7%</td><td>1D TP 52.5%、1D EP 24.8%</td></tr>
+        <tr><td>mesh 形状（48 卡，batch=64）</td><td>(24×2) 比 (1×48) step time −20.9%</td><td>batch 小时反向，倾向大 c</td></tr>
+        <tr><td>通信重叠（IAS / NAS）</td><td>step time −6.5% / −7.3%</td><td>收益取决于权重传输占比</td></tr>
+      </tbody>
+    </table>
+    <p>
+      自动搜索的 Table I（16 卡）也很实在：MLP-L24 无搜索 320.3 ms → brute-force 261.1 ms（搜索 634.3 s）→ ScaleWeave 267.1 ms（428.1 s）；Transformer-L12 无搜索 585.8 ms → brute-force 434.9 ms（1086.1 s）→ ScaleWeave 442.5 ms（738.9 s）。即用稍差的 plan 换来最高 32.5% 的搜索时间下降；论文声称对无搜索基线最多降 24.4%（Transformer 这一行实算 24.5%）。
+    </p>
+    <p>
+      测试平台细节值得注意：论文把 Ascend 910 NPU 也称作「GPU」，每卡 128 GB HBM、7 个 UB 端口 × 56 GBps/lane、单向聚合 392 GBps，两层 Clos；8 卡一板配 4 张 Kunpeng CPU，CPU↔GPU 走同一 UB、196 GB。软件栈 npu-driver 25.3.rc1.2 + CANN 8.3.RC1。所以这些绝对数字是 CloudMatrix 上的，换到 NVLink 域需要重测；但通信复杂度的比较与 2D ETP 的结构不依赖具体硬件。
+    </p>
+
+    <h2>box 小验证（纯 Python，非论文数据）</h2>
+    <pre><code>import math
+def t1d(n,s=2048,h=2048,b=1): return 2*s*b*h*(n-1)/n
+def t2d(n,s=2048,h=2048,b=1): return (5*s*b*h+8*h*h)*(math.sqrt(n)-1)/n
+
+# n    1D(M elem)  2D(M elem)   2D/1D
+# 4       6.291       13.631     2.167   ← 小域 2D 输
+# 8       7.340       12.462     1.698   ← 传统 8 卡域仍输
+# 16      7.864       10.224     1.300
+# 64      8.258        5.964     0.722   ← 大域 2D 赢
+# 1D 从 n=4 到 64 只因 (n-1)/n 增长 31.25%，并不会随 n 下降
+
+print(6.73)                       # EP 64 卡 straggler 放大倍数
+print(1-428.1/634.3)              # 32.5% 搜索时间下降
+print(1-267.1/320.3, 1-442.5/585.8)   # 16.6% / 24.5% 前向时间下降</code></pre>
+    <p>
+      这组计算只是把论文的两个通信公式代进同一组 (s,b,h)：它<strong>不能</strong>替代 Figure 5 的实测，因为真实系统还有集合通信启动开销、拓扑映射和计算重叠；但它解释了为什么 crossover 出现在 16–64 卡之间，而不是「2D 永远更好」。
+    </p>
+
+    <h2>边界与开放问题</h2>
+    <ul>
+      <li>论文没有动态改专家放置：static planner 定 mesh / 切分 / 专家分布，运行时只动 token 分布。真正的专家复制或迁移要维护参数一致性，作者列为未来工作。</li>
+      <li>跨行 rebalance 在 hidden 小时是负收益；和通信重叠一样，收益来源都是「权重传输占比」，因此配置选择必须看 shape，不能只看卡数。</li>
+      <li>2D ETP 的三种 dataflow（IAS/NAS/ES）在正文只给了原理与示意图，完整通信公式放在补充材料；本文只引用正文可核查的部分。</li>
+      <li>实验模型 7B–32B、64 卡；扩展到数百卡或更大模型后 δ(n)、mesh 形状与重计算策略如何变，论文没给数据。</li>
+    </ul>
+
+    <details>
+      <summary>1. 为什么 ring All-Reduce 已经是带宽最优，TP 还不能扩展？</summary>
+      <p>带宽最优只说明「完成这一轮 All-Reduce 所需的总字节数最少」，不说明「每卡负载随卡数下降」。1D TP 的每卡流量是 2sbh(n−1)/n：n=4 时已经是 1D 极限的 75%，n=64 时 98.4%，几乎不随 n 降；同时 ring 的轮次是 n−1，启动延迟线性增长。所以在高带宽域里，瓶颈从带宽变成「每卡固定流量 + 轮次开销」。2D 的做法不是优化 All-Reduce 本身，而是把张量切到全部 n 张卡上，让每次集合通信只在 r 或 c 张卡间进行——改变算法结构，而不是换更好的 collective。</p>
+    </details>
+    <details>
+      <summary>2. 2D TP 常数项 5sbh 比 1D 的 2sbh 大，为什么论文还说它更可扩展？</summary>
+      <p>看渐近与常数的交点：2D 每卡流量 (5sbh+8h²)(√n−1)/n ≈ (5sbh+8h²)/√n，1D 逼近 2sbh。令两者相等大致在 √n ≈ (5sbh+8h²)/(2sbh) = 2.5 + 4h/(sb)。取 h=2048、sb=2048 得 √n≈6.5，即 n≈42 附近 crossover；box 实算 n=16 仍 1.30×、n=64 已 0.72×，与此一致。传统域只有 8 卡，√n≈2.8，2D 的常数劣势压过渐近优势；当 scale-up 域到 64/72/384 卡，结论反转。</p>
+    </details>
+    <details>
+      <summary>3. 2D ETP 和已有的 DeepSpeed-MoE / Megatron ETP 有什么本质差别？</summary>
+      <p><a href="https://arxiv.org/abs/2201.05596" target="_blank" rel="noopener">DeepSpeed-MoE</a> 的 ETP 是一种固定的 EP+TP 组合。ScaleWeave 的 2D ETP 把「专家分布到行、专家权重再按列切、token 只按 batch 切」做成可配置布局，并给出 IAS/NAS/ES 三种 dataflow 与可搜索的 mesh 形状：权重贵时选 ES、激活贵时选 IAS、hidden 大时选 NAS。它不是第五种固定组合，而是一个能表达多种组合、按通信成本挑方案的表示层；这也是论文强调「创新在统一表示 + 裁剪策略，而非新 planner」的原因。</p>
+    </details>
+    <details>
+      <summary>4. 跨行 rebalance 插入的逐列 All-to-All 不会和原有的 dispatch 冲突吗？</summary>
+      <p>会，而且这正是它有适用边界的原因。新增的逐列通信把热点 token 重新摊到各行，然后再做标准的 2D ETP dispatch；多一次集合通信意味着多一次同步。hidden=4096 时 straggler 减少带来的收益（−10.6% step time）大于额外延迟；hidden 小时被搬运的数据量相对小、通信延迟占比高，就变成净亏损。论文没有给出自动开关这个机制的阈值策略，只给了经验观察——这是把 rebalance 接入自动搜索时的开放问题。</p>
+    </details>
+    <details>
+      <summary>5. （开放题）如果 scale-up 域从 64 卡扩到 384 卡，2D 还够吗？</summary>
+      <p>按 2D 的 O(1/√n) 趋势，384 卡相对 64 卡还能再降约 √6≈2.45 倍，但有两个新变量：一是 mesh 形状未必方形（384 = 8×48 或 16×24），行/列流量不对称会放大某一边；二是 δ(n) 可能继续恶化，2D ETP 把 imbalance 作用域限制在 √n 行组内，理论上比全局 EP 好，但没有 384 卡实测。更自然的下一步是三维（DP × 2D TP/ETP 或行/列/深度分层）并把 hierarchical all-to-all 做进来；论文在 related work 里提到 Mesh-Attention、MeshSlice 等互补方向，但没有给出三维方案。</p>
+    </details>
+
+    <h2>参考链接</h2>
+    <ul>
+      <li><a href="https://arxiv.org/abs/2612.04762" target="_blank" rel="noopener">arXiv:2612.04762 · ScaleWeave（Yao, Ye, Xu, Chen；复旦大学 / UC Riverside）</a></li>
+      <li>文中核对过的相关工作：<a href="https://arxiv.org/abs/1909.08053" target="_blank" rel="noopener">Megatron-LM (1909.08053)</a> · <a href="https://arxiv.org/abs/2201.12023" target="_blank" rel="noopener">Alpa (2201.12023)</a> · <a href="https://arxiv.org/abs/2201.05596" target="_blank" rel="noopener">DeepSpeed-MoE (2201.05596)</a> · <a href="https://arxiv.org/abs/2105.04663" target="_blank" rel="noopener">GSPMD (2105.04663)</a> · <a href="https://arxiv.org/abs/2506.12708" target="_blank" rel="noopener">CloudMatrix384 (2506.12708)</a> · <a href="https://arxiv.org/abs/2504.06095" target="_blank" rel="noopener">Nonuniform TP (2504.06095)</a> · <a href="https://arxiv.org/abs/2512.20968" target="_blank" rel="noopener">Mesh-Attention (2512.20968)</a></li>
+      <li>站内：
+        <a href="daily-2026-10-28-algo-tensor-parallel.html">张量并行</a> ·
+        <a href="daily-2026-11-23-algo-expert-parallel.html">专家并行</a> ·
+        <a href="daily-2026-10-29-algo-sequence-parallel.html">序列 / 上下文并行</a> ·
+        <a href="daily-2026-10-30-algo-pipeline-parallel.html">流水线并行</a> ·
+        <a href="daily-2026-10-23-algo-zero.html">ZeRO</a> ·
+        <a href="daily-2026-10-14-algo-moe-routing.html">MoE 路由</a> ·
+        <a href="daily-2026-12-04-frontline-tmin-reward-hacking.html">今日一线：TMin</a> ·
+        <a href="daily-2026-12-04-harness-longmemos.html">今日 Harness：LongMemOS</a></li>
+    </ul>
+  </article>
+
+  <footer>
+    <p>© 2026 Xuanbo Guo · Built with ♥ and hosted on GitHub Pages</p>
+  </footer>
+
+  <script src="../assets/main.js"></script>
+  <script src="../assets/glossary.js"></script>
+</body>
+</html>
