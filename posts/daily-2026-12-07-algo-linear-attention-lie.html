@@ -1,0 +1,216 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>学习笔记｜非归一化线性注意力的 Lie 代数：一层是三次型，两个 head 的括号是五次型——最优深度 ⌈log₃(2R+1)⌉，rank-one 头也能生成全部 Gram 多项式 · Xuanbo Guo</title>
+  <link rel="stylesheet" href="../assets/style.css" />
+</head>
+<body>
+  <nav class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="../index.html">Xuanbo&nbsp;Guo</a>
+      <div class="nav-links">
+        <a href="../index.html#blog">Blog</a>
+        <button id="theme-toggle" aria-label="切换主题">◐</button>
+      </div>
+    </div>
+  </nav>
+
+  <article class="post-body">
+    <a class="back-link" href="../index.html#blog">← 返回博客列表</a>
+    <h1>学习笔记｜非归一化线性注意力的 Lie 代数：一层是三次型，两个 head 的括号是五次型——最优深度 ⌈log₃(2R+1)⌉，rank-one 头也能生成全部 Gram 多项式</h1>
+    <p class="post-meta">2026-12-07 · 收藏夹：算法 · 学习笔记<br />
+      来源：Kuo Gai（上海数学与交叉学科研究院 SIMIS）、Xiayang Li、Shihua Zhang（中国科学院数学与系统科学研究院 / 中国科学院大学）· <em>Lie Generation and Optimal-Depth Representation for Unnormalized Linear Attention</em>（<a href="https://arxiv.org/abs/2612.06913" target="_blank" rel="noopener">arXiv:2612.06913</a>，cs.LG，v1 页眉日期 2026-12-04）。
+      文中定理编号、公式与所有表格数字均取自论文 PDF/HTML 原文；「box 小验证」为本文用纯 Python 对次数升级与层序交换子的复算，不是论文实验。经典背景：<a href="https://arxiv.org/abs/1706.03762" target="_blank" rel="noopener">Transformer</a>、<a href="https://arxiv.org/abs/1812.01243" target="_blank" rel="noopener">Efficient Attention</a>、<a href="https://arxiv.org/abs/2406.06484" target="_blank" rel="noopener">DeltaNet</a>、<a href="https://arxiv.org/abs/2405.21060" target="_blank" rel="noopener">Mamba 2</a>。
+      交叉：
+      <a href="daily-2026-11-20-algo-gated-deltanet.html">Gated DeltaNet</a>、
+      <a href="daily-2026-11-26-algo-mamba-selective-ssm.html">Mamba 选择性 SSM</a>、
+      <a href="daily-2026-09-09-algo-attention.html">注意力变体</a>、
+      <a href="daily-2026-12-01-algo-direct-access-attention.html">Direct access attention</a>、
+      <a href="daily-2026-10-08-algo-flashattention.html">FlashAttention</a>。</p>
+
+    <h2>问题：把注意力看成「向量场」，它能生成哪些函数？</h2>
+    <p>
+      线性注意力的经典写法是把 softmax 拿掉，让 <code>QKᵀV</code> 通过矩阵乘法结合律改写成线性复杂度。本文研究的是更抽象的<strong>非归一化</strong>版本：令 <code>X ∈ ℝ^{N×d}</code>，<code>G = XᵀX</code> 是 Gram 矩阵，则一个 head 的输出可以写成
+    </p>
+    <pre><code>Q Kᵀ V_val W_O = X (W_Q W_Kᵀ) (Xᵀ X) (W_V W_O)
+                = X A G B                # A = W_Q W_Kᵀ, B = W_V W_O
+
+残差块： X ↦ X + h · F_{A,B}(X),     F_{A,B}(X) = X A G B
+目标类： X ↦ X · P(Xᵀ X)             # P 是 Gram 矩阵的矩阵值多项式
+
+层数 vs 次数：
+  F_{A,B}(tX) = t³ F_{A,B}(X)          # 一个 head 的 Gram 系数是 1 次，状态 3 次
+  [F_{A,B}, F_{C,D}](tX) = t⁵ [...]    # 两个 head 的括号落在 Gram 2 次，状态 5 次</code></pre>
+    <p>
+      两个自然问题随之而来：(1) 把这样的 head 用残差方式复合，究竟能生成哪些高阶 Gram 多项式交互？(2) 如果想精确表示某个 Gram 次数为 <code>R</code> 的目标，最少要堆几层注意力？论文给出的答案是：生成能力<strong>完整</strong>（所有正次数 Gram 多项式系数都能生成，甚至每个 head 的两侧矩阵都限制为 rank-one 也行），而且深度下界<strong>精确</strong>为 <code>⌈log₃(2R+1)⌉</code>。
+    </p>
+    <p>
+      需要注意模型边界：论文明确把 softmax、行归一化、mask、位置项、非单位核特征与 FFN 排除在外。所以它讲的是<strong>线性注意力这一族更新算子的代数结构</strong>，不是完整 Transformer 的表达能力定理；本站 <a href="daily-2026-11-20-algo-gated-deltanet.html">Gated DeltaNet</a> / <a href="daily-2026-11-26-algo-mamba-selective-ssm.html">Mamba</a> 讨论的门控与选择性状态更新属于另一类机制。
+    </p>
+
+    <h2>机制拆解</h2>
+    <h3>① Gram 次数与系数空间</h3>
+    <p>
+      记 <code>V_d</code> 为对称（实）或 Hermite（复）矩阵空间，实维数 <code>m = d(d+1)/2</code> 或 <code>d²</code>；输出系数空间 <code>W_d</code> 的实维数 <code>q = d²</code> 或 <code>2d²</code>。Gram 次数 <code>r</code> 的齐次系数空间满足
+    </p>
+    <pre><code>E_r  ≃  W_d ⊗ Sym^r(V_d*)        dim_R E_r = q · C(m+r-1, r)
+F_P(tX) = t^(2r+1) F_P(X)          # r=0/1/2 → 状态次数 1/3/5</code></pre>
+    <p>论文 Table 1 给出低次数的实维数：</p>
+    <table>
+      <thead><tr><th>域</th><th>d</th><th>m = dim V_d</th><th>dim E₁</th><th>dim E₂</th><th>dim E₃</th></tr></thead>
+      <tbody>
+        <tr><td>实数 ℝ</td><td>2</td><td>3</td><td>12</td><td>24</td><td>40</td></tr>
+        <tr><td>复数 ℂ</td><td>2</td><td>4</td><td>32</td><td>80</td><td>160</td></tr>
+        <tr><td>实数 ℝ</td><td>3</td><td>6</td><td>54</td><td>189</td><td>504</td></tr>
+        <tr><td>复数 ℂ</td><td>3</td><td>9</td><td>162</td><td>810</td><td>2,970</td></tr>
+      </tbody>
+    </table>
+    <p>
+      复数情形要按 Hermite 矩阵的 <code>d²</code> 个实坐标来数，输出空间是 <code>2d²</code> 维实空间，所以<strong>不是</strong>简单把实数那行乘 2（例如 d=2、r=1 是 12→32，而不是 24）。这也是很多人第一次算维数会踩的坑。
+    </p>
+
+    <h3>② Lie 括号为什么能「升次数」</h3>
+    <p>
+      两个残差更新 <code>X+hU(X)</code> 与 <code>X+hV(X)</code> 交换顺序，一阶项相同，差别出现在 <code>h²</code>：
+    </p>
+    <pre><code>R_V^h ∘ R_U^h − R_U^h ∘ R_V^h = h² [U,V](X) + O(h³)
+[U,V] = D V [U] − D U [V]                      # 论文的 bracket 约定
+
+对于 U = X P(G), V = X Q(G)：
+  D F_P(X)[Z] = Z P(G) + X D P(G)[ ZᵀX + XᵀZ ]
+  [F_P,F_Q](X) = X · B(P,Q)(G)
+  B(P,Q) = P Q − Q P
+         + D Q[ Pᵀ G + G P ]
+         − D P[ Qᵀ G + G Q ]
+
+若 P ∈ E_r, Q ∈ E_s，则每一项都是 Gram 次数 r+s ⇒ B(E_r,E_s) ⊆ E_{r+s}</code></pre>
+    <p>
+      关键点是：括号<strong>不只是矩阵交换子</strong>。因为更新 <code>X</code> 会同时改变 <code>G=XᵀX</code>，导数项 <code>D P[·]</code> / <code>D Q[·]</code> 会把次数往上抬。两个 attention head（各为 E₁）的括号落在 E₂，也就是状态五次型。这就是「复合可以生成高阶交互」的代数来源。
+    </p>
+
+    <h3>③ 三个结果：生成、构造、最优深度</h3>
+    <ul>
+      <li><strong>生成完整性</strong>（实/复特征，<code>d ≥ 2</code>）：non-normalized attention head 生成的 formal real Lie 代数，恰好是所有正次数 Gram 多项式系数 <code>⊕_{r≥1} E_r</code>；即使每个生成元的 <code>A</code>、<code>B</code> 都被限制为 rank-one 也成立。</li>
+      <li><strong>精确构造</strong>：任意 <code>X ↦ X P(XᵀX)</code> 都能由有限径向 Lie 分解转成多头残差网络。若分解有 <code>J</code> 个词、各词长度 <code>r_j</code>、<code>S=Σ r_j</code>、<code>R*=max r_j</code>，则 Theorem 14 给出深度 <code>L ≤ ⌈log₃(2R*+1)⌉</code>、宽度 <code>D = d(1+2S)</code>、总头数 <code>≤ d²(3S−2J)</code>；网络参数<strong>与 token 数 N 无关</strong>。</li>
+      <li><strong>深度下界</strong>：若目标的 Gram 次数为 <code>R</code> 且最高次齐次部分诱导非零向量场，则任何实现都至少要 <code>⌈log₃(2R+1)⌉</code> 层。上下界吻合，所以这个深度是<strong>最优</strong>的。数值上 R=1→1 层、R=2/3/4→2 层、R=5→3 层——次数涨到 5 倍，深度只多 2 层，原因正是每层能把次数近似乘 3。</li>
+    </ul>
+
+    <h3>④ 构造实验：把定理真的跑成网络</h3>
+    <p>
+      <strong>结构化目标</strong>：取 <code>d ∈ {10,100}</code>、<code>N=d</code>，目标 <code>p_i(G)=½z_i + z_i z_{k(i)} + h_i² − 1</code>（Gram 次数 R=2，状态五次），先减掉最佳线性拟合。按论文的显式两层构造，宽度 <code>D=4d</code>、两层头数 <code>H₁=3d</code> / <code>H₂=2d</code>，在 20 个独立输入上测：
+    </p>
+    <table>
+      <thead><tr><th>d</th><th>D</th><th>H₁ + H₂</th><th>L</th><th>NMSE</th><th>最大逐元素误差</th></tr></thead>
+      <tbody>
+        <tr><td>10</td><td>40</td><td>30 + 20</td><td>2</td><td>4.14 × 10<sup>−31</sup></td><td>4.44 × 10<sup>−16</sup></td></tr>
+        <tr><td>100</td><td>400</td><td>300 + 200</td><td>2</td><td>8.59 × 10<sup>−31</sup></td><td>1.94 × 10<sup>−16</sup></td></tr>
+      </tbody>
+    </table>
+    <p>
+      <strong>随机多项式目标</strong>：<code>d=2</code>、R=1…5 各 20 个目标，用精确有理数做系数分解，100 个目标的系数残差全部为零；<code>N ∈ {1,2,4}</code>、<code>s ∈ {0.5,1,2}</code> 共 1,800 次评估，相对误差全部低于 10<sup>−14</sup>。资源随次数增长如下（Table 3，每行 20 个目标、360 次输入评估）：
+    </p>
+    <table>
+      <thead><tr><th>Gram 次数 R</th><th>深度 L</th><th>最大宽度 D</th><th>最大总头数</th><th>最大相对误差</th></tr></thead>
+      <tbody>
+        <tr><td>1</td><td>1</td><td>50</td><td>32</td><td>7.04 × 10<sup>−16</sup></td></tr>
+        <tr><td>2</td><td>2</td><td>242</td><td>268</td><td>1.93 × 10<sup>−15</sup></td></tr>
+        <tr><td>3</td><td>2</td><td>706</td><td>938</td><td>3.05 × 10<sup>−15</sup></td></tr>
+        <tr><td>4</td><td>2</td><td>1,638</td><td>2,392</td><td>4.68 × 10<sup>−15</sup></td></tr>
+        <tr><td>5</td><td>3</td><td>3,274</td><td>5,076</td><td>9.52 × 10<sup>−15</sup></td></tr>
+      </tbody>
+    </table>
+    <p>
+      注意「精确可表示」不等于「容易学到」：宽度与头数在 R=5 时已到 3,274 / 5,076，构造解离实际训练很远。
+    </p>
+
+    <h3>⑤ 随机初始化训练：构造解 ≠ 可训练解</h3>
+    <p>
+      论文在结构化目标上做了控制实验（8,192 个训练矩阵、8,000 次 Adam 更新、batch 64、float32 训练 / float64 评估，2,048 个 ID 测试矩阵；五组新初始化取中位数）。Table 4 的关键行：
+    </p>
+    <table>
+      <thead><tr><th>d</th><th>L</th><th>head 类型 / 每层头数</th><th>参数量</th><th>Train NMSE</th><th>ID test NMSE</th></tr></thead>
+      <tbody>
+        <tr><td>10</td><td>2</td><td>rank-one / 40</td><td>13.2k</td><td>0.00614</td><td>0.00591</td></tr>
+        <tr><td>10</td><td>2</td><td>无限制 / 40</td><td>256.4k</td><td>0.0147</td><td>0.0144</td></tr>
+        <tr><td>10</td><td>2</td><td>无限制 / 2（参数对齐）</td><td>13.2k</td><td>0.520</td><td>0.541</td></tr>
+        <tr><td>100</td><td>2</td><td>rank-one / 400</td><td>1,320k</td><td>0.188</td><td>0.865</td></tr>
+        <tr><td>100</td><td>2</td><td>无限制 / 2（参数对齐）</td><td>1,320k</td><td>0.841</td><td>0.883</td></tr>
+        <tr><td>100</td><td>3</td><td>rank-one / 400</td><td>1,960k</td><td>0.125</td><td>0.888</td></tr>
+        <tr><td>100</td><td>3</td><td>无限制 / 2（参数对齐）</td><td>1,960k</td><td>0.679</td><td>0.835</td></tr>
+      </tbody>
+    </table>
+    <p>
+      d=10 时，<strong>对齐头数</strong>（40 vs 40）能把训练/测试 NMSE 的差距缩小到约 2 倍以内；只看参数对齐（13.2k vs 13.2k）则差两个数量级（0.00591 vs 0.541）。d=100 时 rank-one 的训练 NMSE 更低，但 ID 测试在两层相当、三层反而更高（0.888 vs 0.835）。论文自己强调：这些比较只针对测过的参数化与 8,000-step 预算，<strong>不能推出 rank-one 普遍更优</strong>。
+    </p>
+
+    <h3>⑥ box 小验证（次数升级与层序交换子）</h3>
+    <pre><code>seed=20261207   X = [[1,2],[3,-1]]   A,B,C,D 取 d=2 的 rank-one 外积
+
+  t=1  ||F(tX)|| / ||F(X)||        = 1.000000   (期望 t³=1)
+  t=2  ||F(tX)|| / ||F(X)||        = 8.000000   (期望 t³=8)
+  t=3  ||F(tX)|| / ||F(X)||        = 27.000000  (期望 t³=27)
+
+  t=1  ||[U,V](tX)|| / ||[U,V](X)||= 1.000000   (期望 t⁵=1)
+  t=2  ||[U,V](tX)|| / ||[U,V](X)||= 32.000000  (期望 t⁵=32)
+  t=3  ||[U,V](tX)|| / ||[U,V](X)||= 243.000000 (期望 t⁵=243)
+
+  h=0.010  || R_V R_U − R_U R_V − h²[U,V] ||_max = 3.533e-01   (≈ h³×3.5e5)
+  h=0.005  ... = 4.832e-02   (≈ h³×3.9e5)
+  h=0.002  ... = 3.253e-03   (≈ h³×4.1e5)
+
+论文 Table 1 实系数空间维数 d=2: E1/E2/E3 = 12/24/40 (R) 与 32/80/160 (C)
+论文最优深度 ceil(log_3(2R+1)):  R=1→1, R=2→2, R=3→2, R=4→2, R=5→3</code></pre>
+    <p>
+      这里用解析导数实现 <code>DF_P(X)[Z] = ZP(G) + X DP(G)[ZᵀX+XᵀZ]</code>，避免了数值差分在括号接近零时的放大误差。三条观察：(1) 单个 head 严格三次齐次；(2) 两个 head 的 Lie 括号严格五次齐次，与 <code>B(E₁,E₁) ⊆ E₂</code> 一致；(3) 层序差的余项是 O(h³)，除 <code>h²</code> 后近似为常数，正好对应论文 Taylor 展开中丢掉的三阶项。脚本在 <code>/tmp/box_20261207.py</code>，纯标准库。
+    </p>
+
+    <h2>实践建议</h2>
+    <ul>
+      <li><strong>不要只读「线性注意力 = O(N)」</strong>：本文说明线性注意力的表达力可以用 Gram 多项式次数系统地刻画，堆层的收益是<strong>次数相乘</strong>而非线性累加；这为「层数是表达力资源」提供了具体刻度。</li>
+      <li><strong>rank-one 不是表达力瓶颈</strong>：定理说即使 <code>A</code>、<code>B</code> 都受秩 1 限制（对应 query/key/value 投影宽度为 1）也能生成全部正次数 Gram 系数；但训练实验里 rank-one 的优势只在特定参数化与预算下出现，别把表达力结论直接当优化结论。</li>
+      <li><strong>区分「宽度/头数」与「深度」的代价</strong>：R=5 的构造解宽度 3,274、头数 5,076，而深度只要 3。若目标是省深度，别忘了所付出的宽度账单。</li>
+      <li><strong>留意 target 的齐次性</strong>：如果目标里混有不同 Gram 次数的项，需要分别分解再求和；论文的目标类明确是 <code>X P(XᵀX)</code>，加入位置项、softmax 归一化或 FFN 后定理不再直接适用。</li>
+      <li><strong>与工程实现的距离</strong>：本站 <a href="daily-2026-10-08-algo-flashattention.html">FlashAttention</a> 讲的是 softmax 注意力的 IO 优化，<a href="daily-2026-12-01-algo-direct-access-attention.html">Direct access attention</a> 讲的是查表式注意力，都与本文的代数刻画互补而非替代。</li>
+    </ul>
+
+    <h2>思考题</h2>
+    <details>
+      <summary>1. 为什么说「两个 head 的括号不只是矩阵交换子」？如果只有 P Q − Q P 项，会漏掉什么？</summary>
+      <p>因为 head 作用在 <code>X</code> 上时会同时改变 Gram 矩阵 <code>G=XᵀX</code>。括号 <code>[F_P,F_Q]</code> 的导数项 <code>DQ[PᵀG+GP] − DP[QᵀG+GQ]</code> 正是「先施加一个更新，再在变化后的 G 上求另一个场的方向导数」带来的。若只保留 <code>PQ−QP</code>，得到的是固定 G 下的代数交换子，既可能把本应存在的 E₂ 分量丢掉，也会错误地认为括号就是常见的矩阵 commutator。论文强调这一点是为了说明：注意力残差复合的代数结构与「作用在静态特征上的矩阵乘法」不同。</p>
+    </details>
+    <details>
+      <summary>2. 定理说 rank-one head 就能生成所有正次数 Gram 系数，为什么训练实验还需要比较无限制 head？</summary>
+      <p>表达力的「可生成」是存在性陈述：存在一个网络参数配置精确表示目标；训练实验问的是从随机初始化出发、有限步数内能否找到它。无限制 head 的参数化更宽（d=10、40 头时 256.4k vs 13.2k），优化路径可能更平滑，但也可能过参数化导致更差的解（实验里反而 0.0147 vs 0.00614）。rank-one 约束把搜索空间缩小到与构造解一致的子流形，在这组数据上更容易优化，但 d=100 三层的 ID 测试又比无限制差。结论只能是「特定参数化 + 特定预算下的经验比较」，不能替代表达力定理。</p>
+    </details>
+    <details>
+      <summary>3. ⌈log₃(2R+1)⌉ 这个深度下界是怎么来的？为什么是 3 而不是 2？</summary>
+      <p>论文的 Proposition 15 从多项式次数增长得到：一个注意力 head 的 Gram 系数是 1 次、对应状态 3 次；残差复合时，一个 <code>r</code> 次系数经过下一层后，最高状态次数按 <code>3(2r+1)</code> 的规律增长（括号/导数项贡献了额外的 2r 部分），使得 <code>L</code> 层能达到的最高 Gram 次数约为 <code>(3^L−1)/2</code>。反解 <code>R ≤ (3^L−1)/2</code> 就得到 <code>L ≥ ⌈log₃(2R+1)⌉</code>。所以底数是 3 而不是 2，根源在于一个 head 本身是三次型（<code>X A XᵀX B</code> 含三个 X 因子），复合时次数以 3 为基数增长；这也解释了 R=1..5 的深度序列 1,2,2,2,3。</p>
+    </details>
+    <details>
+      <summary>4. 这套结果能直接用来设计更强的线性注意力模型吗？</summary>
+      <p>要非常小心。论文的模型排除了 softmax、行归一化、mask、位置项、非单位核特征与 FFN，真实模型里的这些组件会改变可表达函数类；构造解的宽度/头数也远大于实用配置（R=5 时需 3,274 宽、5,076 头）。更现实的用法是把它当作分析工具：给一个线性注意力变体，先看它的更新能否写成 <code>X P(G)</code> 或等价受控形式，再用 Gram 次数与深度下界判断「它理论上需要多少层」，从而区分「表达力不够」和「优化不到位」。这与本站 <a href="daily-2026-11-20-algo-gated-deltanet.html">Gated DeltaNet</a> 用 delta rule 解决 memory collision、<a href="daily-2026-11-26-algo-mamba-selective-ssm.html">Mamba</a> 用选择性门控改变状态更新的思路是互补的：一个改状态更新规则，一个刻画复合后的表达力上限。</p>
+    </details>
+
+    <h2>参考链接</h2>
+    <ul>
+      <li><a href="https://arxiv.org/abs/2612.06913" target="_blank" rel="noopener">arXiv:2612.06913 · Lie Generation and Optimal-Depth Representation for Unnormalized Linear Attention（Gai / Li / Zhang，SIMIS + 中科院数学与系统科学研究院 + 国科大，2026-12-04）</a></li>
+      <li>经典背景：<a href="https://arxiv.org/abs/1706.03762" target="_blank" rel="noopener">arXiv:1706.03762 · Attention Is All You Need</a> · <a href="https://arxiv.org/abs/1812.01243" target="_blank" rel="noopener">arXiv:1812.01243 · Efficient Attention</a> · <a href="https://arxiv.org/abs/2406.06484" target="_blank" rel="noopener">arXiv:2406.06484 · Parallelizing Linear Transformers with the Delta Rule</a> · <a href="https://arxiv.org/abs/2405.21060" target="_blank" rel="noopener">arXiv:2405.21060 · Transformers are SSMs</a></li>
+      <li>站内：
+        <a href="daily-2026-11-20-algo-gated-deltanet.html">Gated DeltaNet</a> ·
+        <a href="daily-2026-11-26-algo-mamba-selective-ssm.html">Mamba 选择性 SSM</a> ·
+        <a href="daily-2026-09-09-algo-attention.html">注意力变体</a> ·
+        <a href="daily-2026-12-01-algo-direct-access-attention.html">Direct access attention</a> ·
+        <a href="daily-2026-10-08-algo-flashattention.html">FlashAttention</a></li>
+    </ul>
+  </article>
+
+  <footer>
+    <p>© 2026 Xuanbo Guo · Built with ♥ and hosted on GitHub Pages</p>
+  </footer>
+
+  <script src="../assets/main.js"></script>
+  <script src="../assets/glossary.js"></script>
+</body>
+</html>

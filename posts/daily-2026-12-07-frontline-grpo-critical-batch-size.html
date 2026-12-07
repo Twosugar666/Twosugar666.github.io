@@ -1,0 +1,166 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>一线追踪｜GRPO 的批量不是越大越好：加 prompt 能把有效批量推到 3.6k，加 rollout 只到 60——157→87/125 步与 √B 学习率划出两条扩展轴 · Xuanbo Guo</title>
+  <link rel="stylesheet" href="../assets/style.css" />
+</head>
+<body>
+  <nav class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="../index.html">Xuanbo&nbsp;Guo</a>
+      <div class="nav-links">
+        <a href="../index.html#blog">Blog</a>
+        <button id="theme-toggle" aria-label="切换主题">◐</button>
+      </div>
+    </div>
+  </nav>
+
+  <article class="post-body">
+    <a class="back-link" href="../index.html#blog">← 返回博客列表</a>
+    <h1>一线追踪｜GRPO 的批量不是越大越好：加 prompt 能把有效批量推到 3.6k，加 rollout 只到 60——157→87/125 步与 √B 学习率划出两条扩展轴</h1>
+    <p class="post-meta">2026-12-07 · 收藏夹：RL / Infra · 一线追踪<br />
+      来源：Rachit Bansal、Clara Mohri（共同一作）、Natalie Abreu、David Alvarez-Melis、Sham Kakade（Kempner Institute at Harvard University）· <em>Critical Batch Size for LLM Policy Optimization</em>（<a href="https://arxiv.org/abs/2612.07110" target="_blank" rel="noopener">arXiv:2612.07110</a>，cs.LG，v1 页眉日期 2026-12-04）。
+      数字均取自论文 PDF/HTML 正文与图注；「box 小验证」为本文用纯 Python 按论文公式做的复算，不是论文实测。理论基线来自 McCandlish et al. <a href="https://arxiv.org/abs/1812.06162" target="_blank" rel="noopener">arXiv:1812.06162</a>；GRPO 本体见 <a href="https://arxiv.org/abs/2402.03300" target="_blank" rel="noopener">DeepSeekMath / GRPO</a> 与本站 <a href="daily-2026-09-16-algo-grpo.html">GRPO 笔记</a>。
+      交叉：
+      <a href="daily-2026-09-04-algo-dapo.html">DAPO</a>、
+      <a href="daily-2026-12-04-frontline-tmin-reward-hacking.html">TMin</a>、
+      <a href="daily-2026-11-30-frontline-maco-rl.html">Maco-RL</a>、
+      <a href="daily-2026-09-08-algo-adam.html">Adam</a>、
+      <a href="daily-2026-09-03-arise-rl.html">ARISE</a>。</p>
+
+    <h2>为什么预训练的「批量-步数」经验不能直接搬到 RL</h2>
+    <p>
+      在预训练里，临界批量（critical batch size, CBS）的经验规律很干净：低于 CBS 时，批量翻倍，达到同一 loss 所需的优化步数近似减半；超过 CBS 后，步数下降的收益递减，总样本量开始上升。把这条规律搬到 LLM 后训练会立刻遇到一个结构差异：<strong>RL 的批量有两个自由度</strong>——prompt 数 <code>B</code> 与每个 prompt 的采样数 <code>K</code>，总序列数是 <code>B×K</code>。同样把序列数翻倍，「多问一批题」和「每道题多抽几条」显然不是一回事。
+    </p>
+    <p>
+      这篇论文把问题拆成理论和实验两半：理论上给出 <code>B</code> 与 <code>K</code> 的梯度噪声分解与各自的临界尺度；实验上在 Qwen2.5-Math-1.5B-Instruct + DAPO 训练集上，对每个批量配置扫学习率，取「最快到达目标准确率」的那次运行来画曲线。结论是：<strong>沿 prompt 轴扩批的有效区间比沿 rollout 轴长得多</strong>，而且学习率的正确缩放方式在两条轴上完全不同。
+    </p>
+
+    <h2>机制拆解</h2>
+    <h3>① 梯度协方差拆成「题间」和「题内」两项</h3>
+    <p>
+      记单条 rollout 的梯度贡献为 <code>g(q,o)</code>，批量估计为 <code>Ĝ = (1/BK) Σ_b Σ_k g(q_b, o_bk)</code>。用全方差分解可得：
+    </p>
+    <pre><code>Cov(Ĝ) = Σ_q / B  +  Σ_{o|q} / (B·K)
+
+Σ_q     = Cov_q( E_{o|q}[g(q,o)] )       # 不同题的期望梯度不一样
+Σ_{o|q} = E_q[ Cov_{o|q}(g(q,o)) ]       # 同一道题内，采样回复的波动
+
+局部二次近似下的最优步长：
+  ε_opt(B,K) = ε_max / ( 1 + σ_prompt²/B + σ_rollout²/(B·K) )
+  ε_max      = ||G||² / (Gᵀ C G)
+
+  σ_prompt²   = tr(C Σ_q)     / (Gᵀ C G)
+  σ_rollout²  = tr(C Σ_{o|q}) / (Gᵀ C G)</code></pre>
+    <p>
+      这一条式子已经解释了核心差异：<code>B</code> 同时压低题间和题内噪声，<code>K</code> 只压低题内噪声。因此在同一序列预算下，增加 prompt 数总不差于增加 rollout 数（论文的 Corollary 2 给出 <code>ε_opt(2B,K) ≥ ε_opt(B,2K)</code>，只要 <code>σ_prompt² &gt; 0</code> 就是严格大于）。注意 <code>K→∞</code> 时步长仍有天花板 <code>ε_max/(1+σ_prompt²/B)</code>：<strong>对同一批题无限采样，永远消不掉「题不够多」这件事</strong>。
+    </p>
+
+    <h3>② 两个临界尺度：一个按 prompt 数算，一个按 rollout 数算</h3>
+    <p>
+      沿用 McCandlish 的噪声尺度模型，论文定义 <code>B_crit(K) = σ_prompt² + σ_rollout²/K</code> 与 <code>K_crit(B) = σ_rollout²/(B + σ_prompt²)</code>，使 <code>ε_opt = ε_max/(1+B_crit/B)</code>。一个值得记住的推论：<code>K_crit(B)</code> 随 <code>B</code> 单调不增——<strong>题采得越多，每题再多加 rollout 的边际价值就越低</strong>。这与「rollout 数越多越好」的直觉相反，也是下面实验里两条曲线很快分叉的原因。
+    </p>
+
+    <h3>③ 实验设置（避免把结论读成通用定律）</h3>
+    <table>
+      <thead><tr><th>项目</th><th>论文设置</th></tr></thead>
+      <tbody>
+        <tr><td>模型 / 数据</td><td>Qwen2.5-Math-1.5B-Instruct；DAPO 训练集；AIME 1983–2024（933 题）上每次验证采样 1 条回复，指标 mean@1</td></tr>
+        <tr><td>算法</td><td>fully on-policy GRPO（每批 rollout 只做一次优化步），group-relative 优势均值中心化 + 标准差归一；PPO 目标但 on-policy 不做 clip；token-mean 聚合</td></tr>
+        <tr><td>采样 / 长度</td><td>vLLM，temperature 1.0，top-p 1.0，无 top-k；最大 prompt / response 为 1,024 / 3,072 token；token 计数按 4,096 序列预算；实测平均回复约 900 token</td></tr>
+        <tr><td>优化器</td><td>AdamW，β=(0.9, 0.999)，KL 系数 10<sup>−3</sup>（KL 消融里 10<sup>−2</sup>），无熵 bonus</td></tr>
+        <tr><td>硬件 / 并行</td><td>单节点 4× NVIDIA H100 / A100 / H200；bf16，FSDP，梯度重计算，按 token 动态组批（每卡 32,768 token）</td></tr>
+        <tr><td>取点规则</td><td>每个批量配置扫多个学习率，取达到目标最快的一次；不同 GPU 的运行用同配置实测速度比折算</td></tr>
+      </tbody>
+    </table>
+
+    <h3>④ 主结果：两条轴差了一个数量级</h3>
+    <p><strong>Figure 1：到达 50% mean@1 的步数</strong>：</p>
+    <table>
+      <thead><tr><th>扩展方式</th><th>拟合临界批量</th><th>起点</th><th>翻倍后</th><th>理想反比应为</th></tr></thead>
+      <tbody>
+        <tr><td>增加 prompt（固定 K=16）</td><td>B* ≈ 3.6k prompts（N* ≈ 58k 序列）</td><td>B=128, K=16：157 步</td><td><strong>87 步</strong></td><td>78.5 步</td></tr>
+        <tr><td>增加 rollout（固定 B=128）</td><td>K* ≈ 60 rollouts（N* ≈ 7.7k 序列）</td><td>B=128, K=16：157 步</td><td><strong>125 步</strong></td><td>78.5 步</td></tr>
+      </tbody>
+    </table>
+    <p>
+      读法：序列数同样翻倍，加 prompt 拿到 44.6% 的步数下降，加 rollout 只有 20.4%；而理想线性收益是 50%。<strong>两者的有效批量上限不在一个量级</strong>：prompt 轴能推到约 3.6k 题，rollout 轴在每题约 60 条时就饱和。论文的 Fig. 3 还给出学习率规律：沿 prompt 轴，最快学习率随 <code>√B</code> 增长直到平台；沿 rollout 轴，最快学习率几乎不变。这和「多题要放大步长、多样本不要」的理论预测一致，也解释了为什么直接把预训练的 batch-size/lr 配方照搬过来会失灵。
+    </p>
+
+    <h3>⑤ CBS 不是常数，以及两个「不重要的因素」</h3>
+    <ul>
+      <li><strong>目标越高，CBS 越大</strong>：固定 K=16，把目标准确率从 35% 提到 62%，拟合的 <code>B*_T</code> 从约 2.1k prompts 涨到 8.2k prompts（§5.1）。所以「CBS=3.6k」只对应 50% 这个目标点。</li>
+      <li><strong>优势估计噪声影响很小</strong>：§5.2 用 leave-one-out（RLOO）优势替换 group-relative 优势，steps-to-target 曲线几乎不动。也就是说，在这套设置里决定 CBS 的是<strong>批次里有哪些题</strong>，而不是优势估计本身有多准——这条对最近一堆「改优势估计降方差」的工作是个冷静的注脚。</li>
+      <li><strong>KL 正则影响也很小</strong>：§5.4 把 KL 系数从 10<sup>−3</sup> 提到 10<sup>−2</sup>，最快学习率与到达目标步数基本一致；CBS 对这条正则不敏感。</li>
+      <li><strong>固定 4 卡时墙钟时间是非单调的</strong>：§5.3 里 prompt 扫描（K=16）到达 50% 的总时间从 B=4 的约 19 小时降到 B=128 的 2.5 小时，一路到 B=1024 仍维持 2.5–2.8 小时，再往上反而变慢。拆分看，B=4→128 的累计生成时间 17→1.3 小时、优化时间 2→1.2 小时；超过几千条序列/步后，生成时间近似线性增长（论文归因于 vLLM 的 continuous batching 上限 4096）。<strong>步数收益不会自动变成时间收益</strong>。</li>
+    </ul>
+
+    <h3>⑥ box 小验证（纯 Python 复算，非论文数据）</h3>
+    <pre><code>seed=20261207
+
+拟合模型  B=128-&gt;256 : 157 -&gt; 81.2 步 (论文实测 87)
+拟合模型  K=16-&gt;32  : 157 -&gt; 95.0 步 (论文实测 125)
+理想反比 halving    : 78.5 步；两种扩批都没达到理想线
+
+由 Bcrit(16)=3600 与 Kcrit(128)=60 反解曲率加权噪声尺度：
+  sigma_prompt²=656.8   sigma_rollout²=47090.5      # 仅为算术演示，论文未报这两个数
+  B=128 K=16 seq= 2048  eps_opt/eps_max=0.0343
+  B=256 K=16 seq= 4096  eps_opt/eps_max=0.0664
+  B=128 K=32 seq= 4096  eps_opt/eps_max=0.0567
+同预算 4096 序列：扩 prompt / 扩 rollout 的步长比 = 1.170</code></pre>
+    <p>
+      三点读法：(1) 用 Fig. 1 的拟合 CBS 反推上的噪声尺度，会让预测步数略低于实测（81.2 vs 87、95.0 vs 125）——这是预期的，因为曲线是拟合且每个点独立选了学习率；(2) 反解出的 <code>σ_rollout²</code> 远大于 <code>σ_prompt²</code>，因此扩大 <code>K</code> 的边际收益衰减得特别快；(3) 在同样的 4,096 序列预算下，扩 prompt 的最优步长比扩 rollout 高 17%，与论文 Corollary 2 的排序一致。脚本在 <code>/tmp/box_20261207.py</code>，只依赖标准库。
+    </p>
+
+    <h2>实践建议</h2>
+    <ul>
+      <li><strong>先加题，再加采样</strong>：如果训练数据是 DAPO / 数学题这类可无限扩充的来源，优先把 <code>B</code> 往上推到几千 prompt；固定题池时再考虑增大 <code>K</code>，并预期它很快饱和。</li>
+      <li><strong>扩 prompt 时同步放大学习率</strong>：论文观察到最快学习率随 <code>√B</code> 上升（直到 CBS 附近的平台）；扩 rollout 时保持学习率近似不变。照搬这两条到 <a href="daily-2026-09-16-algo-grpo.html">GRPO</a> / <a href="daily-2026-09-04-algo-dapo.html">DAPO</a> 训练脚本前，仍要按自己的模型与数据扫一遍。</li>
+      <li><strong>不要用「序列数」一个数报批量</strong>：论文里的 <code>B=128,K=16</code> 与 <code>B=256,K=8</code> 序列数相同但效率不同。复现实验时两个维度都要写进配置。</li>
+      <li><strong>目标准确率变了就重测 CBS</strong>：35% 目标下 2.1k、62% 目标下 8.2k，跨阶段复用同一个「最佳批量」会误判。</li>
+      <li><strong>区分优化步数与墙钟时间</strong>：4 卡节点上 B=1024 之后步数还在降，时间却不降反升；上线前要分开看 generation 与 optimization 两段耗时，并核对 vLLM continuous batching 上限。</li>
+      <li><strong>与低成本 RL 的关系</strong>：本站 <a href="daily-2026-12-04-frontline-tmin-reward-hacking.html">TMin</a> 与 <a href="daily-2026-11-30-frontline-maco-rl.html">Maco-RL</a> 讨论的是「用更便宜的 rollout 换同等信号」，本文讨论的是「同样的 rollout 该怎么分组」；两者可以叠加：rollout 变便宜后，把预算从 <code>K</code> 挪到 <code>B</code> 更划算。</li>
+    </ul>
+
+    <h2>思考题</h2>
+    <details>
+      <summary>1. 为什么增加 rollouts 数 K 无法把题间噪声 Σ_q/B 降下来？如果题池只有 100 道题，是否意味着 K 完全没用？</summary>
+      <p>Σ_q 是「不同题的期望梯度不同」造成的方差，它由抽样了哪些题决定；对同一道题采样再多回复，也只是把这道题的条件期望估得更准，不会改变批次的题目集合，所以公式里 Σ_q/B 不含 K。但 K 并非完全没用：它压低 Σ_{o|q}/(BK)，在 B 很小、每题奖励稀疏（例如 pass@1 很低）时，K 太小会导致 group-relative 优势几乎为零、梯度信号很弱。论文说的是边际收益的尺度：K* ≈ 60 是这套 1.5B 数学设置下的饱和点，不是普适常数。题池只有 100 道时，B 无法超过 100，此时 K 反而是唯一能增大有效批量的轴；只是要接受它无法消除题间偏差，尤其要小心过拟合到这 100 道题。</p>
+    </details>
+    <details>
+      <summary>2. 论文说「更强的 KL 正则基本不改 CBS」。这是不是说明 KL 系数可以随便调？</summary>
+      <p>不能这样外推。论文比较的是 10<sup>−3</sup> 与 10<sup>−2</sup> 两个系数下的 steps-to-target 与最快学习率，在这套短程数学任务上差别很小；它说明的是 CBS 这个<strong>批量缩放性质</strong>对 KL 不敏感，而不是 KL 对策略行为没有影响。KL 仍然决定策略偏离参考模型的程度、探索范围和长期稳定性，尤其在长程 agent 任务里影响可能大得多。另外实验的 KL 是逐 token 加到 loss 上的近似估计器，换实现或换模型规模都需要重测。</p>
+    </details>
+    <details>
+      <summary>3. 4 卡节点上 B=1024 之后「步数还在降、时间反而升」，由哪些量决定？</summary>
+      <p>总时间 ≈ 每步生成时间 × 步数 + 每步优化时间 × 步数。B 小时，每步生成时间增长远慢于 B（GPU 批量效率提升、continuous batching 摊薄开销），所以步数下降占主导；当每步序列数超过 vLLM continuous batching 的 4096 上限后，生成时间近似正比于 B，步数下降带来的收益被抵消，而样本效率此时已经进入递减区，于是总时间上升。优化侧在批量很大时也重新变成瓶颈（梯度、显存、通信）。这也解释了为什么论文强调 CBS 的墙钟收益「只在有足够并行资源、每步时间近似不变时才成立」。</p>
+    </details>
+    <details>
+      <summary>4. 如果把这套结论用在长程 tool-use agent 的 RL 上，哪些地方必须重新验证？</summary>
+      <p>至少四点：(1) 奖励不再是 0/1 终局判题，方差来源会多出工具失败、环境随机性、长轨迹长度差异，<code>Σ_{o|q}</code> 的结构可能完全不同；(2) 序列长度从约 900 token 涨到几万 token，生成时间的扩展规律和 continuous batching 上限会变；(3) prompt 的获取成本不同——数学题可以随意加，真实 agent 任务往往要合成或标注，CBS 大不等于能便宜地拿到那么多题；(4) 异步 rollout、部分完成轨迹、压缩上下文等 harness 机制会改变「每道题一条独立轨迹」的假设，见 <a href="daily-2026-09-03-arise-rl.html">ARISE</a> 与 <a href="daily-2026-12-04-frontline-tmin-reward-hacking.html">TMin</a> 里的讨论。可复用的是方法：分别扫 B 和 K、分别报步数与墙钟、按目标准确率重测 CBS。</p>
+    </details>
+
+    <h2>参考链接</h2>
+    <ul>
+      <li><a href="https://arxiv.org/abs/2612.07110" target="_blank" rel="noopener">arXiv:2612.07110 · Critical Batch Size for LLM Policy Optimization（Bansal / Mohri / Abreu / Alvarez-Melis / Kakade，Kempner Institute at Harvard University，2026-12-04）</a></li>
+      <li>背景：<a href="https://arxiv.org/abs/1812.06162" target="_blank" rel="noopener">arXiv:1812.06162 · An Empirical Model of Large-Batch Training</a> · <a href="https://arxiv.org/abs/2402.03300" target="_blank" rel="noopener">arXiv:2402.03300 · DeepSeekMath（GRPO）</a> · <a href="https://arxiv.org/abs/2503.14476" target="_blank" rel="noopener">arXiv:2503.14476 · DAPO</a> · <a href="https://arxiv.org/abs/1412.6980" target="_blank" rel="noopener">arXiv:1412.6980 · Adam</a></li>
+      <li>站内：
+        <a href="daily-2026-09-16-algo-grpo.html">GRPO 笔记</a> ·
+        <a href="daily-2026-09-04-algo-dapo.html">DAPO</a> ·
+        <a href="daily-2026-12-04-frontline-tmin-reward-hacking.html">TMin</a> ·
+        <a href="daily-2026-11-30-frontline-maco-rl.html">Maco-RL</a> ·
+        <a href="daily-2026-09-08-algo-adam.html">Adam</a> ·
+        <a href="daily-2026-09-03-arise-rl.html">ARISE</a></li>
+    </ul>
+  </article>
+
+  <footer>
+    <p>© 2026 Xuanbo Guo · Built with ♥ and hosted on GitHub Pages</p>
+  </footer>
+
+  <script src="../assets/main.js"></script>
+  <script src="../assets/glossary.js"></script>
+</body>
+</html>

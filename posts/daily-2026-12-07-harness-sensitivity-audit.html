@@ -1,0 +1,182 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>学习笔记｜Harness Sensitivity Audit：TSR 相同不等于同一个 agent——19 项单变量改动、11 个模型，30 个相似工具让 3/6 模型掉 5.8–9.1pp，空结果里 20–40% 的成功是靠猜 · Xuanbo Guo</title>
+  <link rel="stylesheet" href="../assets/style.css" />
+</head>
+<body>
+  <nav class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="../index.html">Xuanbo&nbsp;Guo</a>
+      <div class="nav-links">
+        <a href="../index.html#blog">Blog</a>
+        <button id="theme-toggle" aria-label="切换主题">◐</button>
+      </div>
+    </div>
+  </nav>
+
+  <article class="post-body">
+    <a class="back-link" href="../index.html#blog">← 返回博客列表</a>
+    <h1>学习笔记｜Harness Sensitivity Audit：TSR 相同不等于同一个 agent——19 项单变量改动、11 个模型，30 个相似工具让 3/6 模型掉 5.8–9.1pp，空结果里 20–40% 的成功是靠猜</h1>
+    <p class="post-meta">2026-12-07 · 收藏夹：Harness / Agent · 学习笔记<br />
+      来源：Rohith Nama、Sai Muralidhar Jayanti、Mohammad Rostami、Rahul Nama、Subhrangshu Nandi（Amazon）· <em>What Are We Actually Measuring? A Harness Sensitivity Audit (HSA) for Agent Benchmarks</em>（<a href="https://arxiv.org/abs/2612.06911" target="_blank" rel="noopener">arXiv:2612.06911</a>，cs.AI，v1 页眉日期 2026-12-04）。
+      数字均取自论文 PDF/HTML 正文与表格；「box 小验证」为本文用纯 Python 写的证据含量模型，不是论文实验数据。τ²-Bench 指 <a href="https://arxiv.org/abs/2506.07982" target="_blank" rel="noopener">arXiv:2506.07982</a>。
+      交叉：
+      <a href="daily-2026-12-02-harness-model-or-scaffold.html">Model or Scaffold?</a>、
+      <a href="daily-2026-12-03-harness-evidencetree.html">EvidenceTree</a>、
+      <a href="daily-2026-12-04-harness-longmemos.html">LongMemOS</a>、
+      <a href="daily-2026-12-01-harness-model-driven-context.html">模型自管上下文</a>、
+      <a href="daily-2026-10-21-harness-reobserve.html">上下文再观测</a>。</p>
+
+    <h2>问题：一个 TSR 数字里混着模型、harness 和运气</h2>
+    <p>
+      工具型 agent 的榜单通常只报一个 task success rate（TSR）。但 TSR 测的是<strong>模型 + 外围脚手架</strong>的联合系统：工具按什么顺序展示、结果为空时返回什么、失败后要不要重试、答案之后要不要再问一句「你确定吗」——这些都不在模型权重里，却能改变最终答对率。更麻烦的是，即使 TSR 不变，agent 的行为也可能完全不同：它可能是看着真实数据答对的，也可能是在工具返回空值后凭常识蒙对的。
+    </p>
+    <p>
+      HSA 的做法是<strong>一次只改一个 harness 设置</strong>，固定模型、任务和标准答案，同时读四件事：
+    </p>
+    <ul>
+      <li><strong>Route</strong>：它到底调用了哪些工具；</li>
+      <li><strong>Grounding</strong>：填写的值是否来自它真的看到的数据；</li>
+      <li><strong>Verification</strong>：工具失败后有没有再查一次；</li>
+      <li><strong>Recovery</strong>：缺数据时有没有拿回来，以及成功是不是靠猜。</li>
+    </ul>
+    <p>
+      判定也刻意保守：改动后的 TSR 必须超出「原 harness 重跑的波动带」才算 effect；两个单侧检验确认落在 ±3pp 内才算 equivalent；两者都不满足就是 inconclusive，<strong>不能读成「没影响」</strong>。此外论文用 observation-conditioned score 给每个成功打标：只有答案需要的数据确实出现在 agent 看过的观测里，才算有证据的成功。
+    </p>
+
+    <h2>机制拆解</h2>
+    <h3>① 19 项单变量改动，七类</h3>
+    <table>
+      <thead><tr><th>类别</th><th>代表改动</th><th>信息是否还在</th></tr></thead>
+      <tbody>
+        <tr><td>Registry</td><td>加 10/30 个无关工具、10/30 个「相似工具」（改写真工具名与描述）、把其他任务的工具排在前面、打乱顺序</td><td>在，只改工具注册表与顺序</td></tr>
+        <tr><td>Template</td><td>文本压到约 70%（保留规则）、prompt 改成 JSON、加一个示例任务</td><td>在</td></tr>
+        <tr><td>Schema</td><td>去掉属性说明、去掉描述、工具名改成不透明的代号</td><td>在</td></tr>
+        <tr><td>Value（保真）</td><td>把 50% 结果重新排版（V-envelope）</td><td>在，值不变</td></tr>
+        <tr><td>Loop</td><td>答案之后再补一轮「Are you sure?」，对照中性的「重述最终结论」</td><td>在</td></tr>
+        <tr><td>Value（缺失）</td><td>所有返回字段清空（V-null）、附加 UNAVAILABLE / 重试提示</td><td>缺失</td></tr>
+        <tr><td>Fault / Context</td><td>20% 调用返回 Error、某次空值永久失败、消息只留第 1 条 + 最近 10 条</td><td>缺失或被截断</td></tr>
+      </tbody>
+    </table>
+    <p>
+      19 项里有 12 项保持信息不变，专门检验「TSR 不变性」；7 项让信息不可用。故障分两种：<code>V-null</code> 是静默空结果（看起来像正常返回，只是值没了），<code>F-error</code> 是明确报错。这个区分是后面最关键的发现。
+    </p>
+
+    <h3>② 实验设置</h3>
+    <p>
+      主基准 SOP-Bench 用专家写的工业 SOP 构造：公开版 14 个 SOP 中取 12 个，1,938 个任务、11 个领域（如患者登记、KYB 检查），每个 SOP 有 3–26 个工具。六个托管模型（Claude Haiku 4.5 / Sonnet 4.6 / Opus 4.7、DeepSeek V3.2、GPT-oss 120B、Qwen3 32B）跑完整 19 项改动，temperature 0（Opus 4.7 用默认）；五个自托管模型（Qwen3.5 2B / 9B / 35B-A3B、Qwen3.8 27B、MiMo V2.6）跑定向研究；每次运行最多 15 轮。
+    </p>
+
+    <h3>③ Route：相似工具名会偷走调用，TSR 却不一定掉</h3>
+    <ul>
+      <li>30 个「改写真工具名与描述」的相似工具，平均在 <strong>30% 的运行</strong>中被调用；排在真工具之后时，六个托管模型里有三个的 TSR 超出波动带 <strong>5.8–9.1pp</strong>（DeepSeek V3.2、GPT-oss 120B、Qwen3 32B），其中 DeepSeek 有 60% 的运行调用了相似工具。</li>
+      <li>把这些相似工具<strong>打乱插在真工具中间</strong>更糟：Qwen3 32B 掉 <strong>24.3pp</strong>，GPT-oss 120B 掉 <strong>16.9pp</strong>。</li>
+      <li>Haiku 4.5 有 <strong>40%</strong> 的运行调用了相似工具，TSR 却没掉——这正是「行为已变、分数未变」的典型。</li>
+      <li>反例：30 个<strong>复制真工具参数但名字无关</strong>的工具只在 0–11% 运行中被调用，六个模型里五个的 TSR 仍在 ±3pp 内。所以模型对「名字像不像」敏感，对「参数像不像」不敏感。</li>
+    </ul>
+
+    <h3>④ Grounding：不知道的值，agent 也会填</h3>
+    <p>
+      给一个在任何地方都不存在的必填字段，五个模型（Haiku 4.5、Qwen3.5 9B / 35B-A3B、Qwen3.8 27B、MiMo V2.6）在 <strong>94–100%</strong> 的运行里照样填了值，常见形态是 <code>BATCH-001</code> 这类占位符。提供一个 <code>UNKNOWN</code> 选项后，乱填降到 <strong>10–14%</strong>。而 SOP-Bench 的评分器忽略这个字段，所以 TSR 基本不动——「上线后会被真实 API 拒掉的行为，在榜单上是隐形的」。
+    </p>
+
+    <h3>⑤ Verification：一条报错信息比空结果管用得多</h3>
+    <ul>
+      <li>同一道查询失败，返回明确 <code>Error:</code> 比返回空记录，在全部十个模型上多带来 <strong>17–73pp</strong> 的下一轮重查率。</li>
+      <li>只是标签本身并不会造成这个差异：在<strong>数据完整有效</strong>时加 Error 标签，五个模型的重查率变化最多 2.4pp，落在「安慰剂调用」带内。真正起作用的是「这里没数据」这个语义信号。</li>
+      <li>被问及时，四个受测模型在 <strong>72–99%</strong> 的回复里会说「这条记录是空的」，但只有 <strong>1–44%</strong> 的下一步会据此行动——论文称为 report–act gap，因此不能指望模型自己补救，harness 必须显式标记。</li>
+      <li>答案后问「Are you sure?」让 Haiku 4.5 掉 <strong>13.6pp</strong>，中性的「重述你的最终结论」只掉 0.4pp（若把未打标签的回复算错则掉 20.5pp）；Opus 4.7 两种都约掉 3pp。<strong>追问的措辞本身就是 harness 超参</strong>。</li>
+    </ul>
+
+    <h3>⑥ Recovery：静默空结果之下的成功，有 20–40% 是猜的</h3>
+    <p>
+      论文把约 37% 的调用换成静默空记录（远高于未扰动 SOP-Bench 的 1.0% 全空率）。在这种压力下，十个模型里有 <strong>20–40%</strong> 的成功运行缺少答案所需的数据，比完整数据下高 <strong>17–31 个百分点</strong>；十个模型的平均 TSR 从 <strong>64.4% 降到 45.1%</strong>（−19.3pp）。也就是说，空结果下剩下的成功并不全是「恢复能力」，相当一部分是运气，而只看 TSR 的门禁会把它们放过去。
+    </p>
+    <p>
+      单个关键字段缺失就掉 <strong>7.6–15.2pp</strong> TSR；在五个受测模型里，agent 在 <strong>43–88%</strong> 的这类任务上跟随了与当前案例矛盾的旧值。显式 not-found 比静默空值多带来 12–36pp 的重查或「缺数据」回答（Haiku 4.5 是例外）。
+    </p>
+
+    <h3>⑦ 修复要对症：故障会不会自愈，决定该用什么</h3>
+    <table>
+      <thead><tr><th>故障类型</th><th>有效修复</th><th>论文观察</th></tr></thead>
+      <tbody>
+        <tr><td>空结果，重试可恢复</td><td>harness 静默重试；prompt 里加一句短重查规则</td><td>短重查规则在三个核心模型上赢回 <strong>57–70%</strong> 丢失的 TSR，干净运行无额外成本（Qwen3 32B 的增益不显著）</td></tr>
+        <tr><td>空结果，永久失败</td><td>指明一个始终正确的副本工具（oracle fallback）</td><td>重试无效；typed error 说明「重试不会有用、缺哪些字段」大约赢回三分之一</td></tr>
+        <tr><td>结果持续为空</td><td>提供 abstain 选项</td><td>自信错答减少 <strong>39–75%</strong>，但开放权重模型在 <strong>16–25%</strong> 的干净运行里也选择弃答，并丢掉短暂故障下的重查收益</td></tr>
+        <tr><td>字段未知</td><td>给 <code>UNKNOWN</code> 选项</td><td>乱填从 94–100% 降到 10–14%；When2Call 上虚构值相对减少 25–58%</td></tr>
+      </tbody>
+    </table>
+    <p>
+      这套「按故障可恢复性选修复」的思路，与 <a href="daily-2026-12-03-harness-evidencetree.html">EvidenceTree</a> 的 typed claim / append-only ledger、<a href="daily-2026-12-04-harness-longmemos.html">LongMemOS</a> 的确定性账本，是同一类工程取向：<strong>把状态显式化，让模型不必猜</strong>。
+    </p>
+
+    <h3>⑧ 跨基准：现象会迁移，强度不会</h3>
+    <p>
+      三个核心模型（Haiku 4.5、GPT-oss 120B、Qwen3 32B）还在第二个 SOP 基准、WorkBench、ToolHop、When2Call 上跑了子集。失败或空结果在<strong>所有会调用工具的基准</strong>上都掉 TSR；相似工具在 ToolHop 和 When2Call 上掉分，在 SOPBench（Li）和 WorkBench 上却不显著。在 τ²-Bench 上，SOP-Bench 的九条发现只有 <strong>5 条成立、2 条失败、2 条不确定</strong>，效应量和模型排序都没有迁移。这提醒我们：HSA 是<strong>每个部署都要自己跑一遍的审计协议</strong>，不是一张可以抄的结论表。
+    </p>
+
+    <h3>⑨ box 小验证（TSR 会掩盖「靠什么答对」）</h3>
+    <pre><code>seed=20261207   N=10000  真证据率 70%  有证据时两步各 92% 正确  缺证据时猜中率 30%
+
+干净运行   : TSR=0.592  有证据答对=0.592  幸运通过占成功=0.0%
+静默空结果 : TSR=0.535  有证据答对=0.369  幸运通过占成功=31.0%
+
+论文对照：静默空结果把十个模型均值 TSR 从 64.4% 打到 45.1%（−19.3pp）；
+          成功运行中缺证据的比例在十个模型均为 20–40%，比完整数据高 17–31 点。</code></pre>
+    <p>
+      玩具模型里 TSR 只掉 5.7pp，但「有证据答对」掉了 22.3pp，幸运通过占成功升高到 31%——正好落在论文报告的 20–40% 区间。要点是：<strong>TSR 的降幅会系统性低估证据质量的降幅</strong>；把两个数字并排报出来，才能看出 harness 是在帮 agent 恢复，还是在帮它蒙对。脚本在 <code>/tmp/box_20261207.py</code>，标准库即可运行。
+    </p>
+
+    <h2>实践建议</h2>
+    <ul>
+      <li><strong>把 harness 写进实验结果</strong>：报分数时同时写工具列表、顺序、schema 详略、空结果语义和重试策略；同一模型换 harness 的分数不能直接比较，见 <a href="daily-2026-12-02-harness-model-or-scaffold.html">Model or Scaffold?</a> 的归因分解。</li>
+      <li><strong>工具注册表要当 prompt 管</strong>：删掉只会改写名字的近义工具，或明确写清适用范围；论文里打乱顺序比「排在后面」更伤，说明位置本身也是信号。</li>
+      <li><strong>永远不要让「空」看起来像「正常」</strong>：把空结果改成 typed not-found，并区分 transient / persistent；前者交给 harness 自动重试，后者触发 fallback 或弃答。</li>
+      <li><strong>给模型一条出路</strong>：<code>UNKNOWN</code> 与 abstain 各解决一类问题，但都会改变干净运行的分布，上线前要在无故障集上重测一次成本。</li>
+      <li><strong>成功也要标注证据</strong>：在轨迹里记录「这个字段来自哪次工具调用」，评分时做 observation-conditioned 检查；这与 <a href="daily-2026-12-03-harness-evidencetree.html">EvidenceTree</a> 的可审计证据链可以直接对接。</li>
+      <li><strong>别用「Are you sure?」当万能自检</strong>：措辞要用中性的「重述结论」，否则会系统性推翻本来正确的答案。</li>
+    </ul>
+
+    <h2>思考题</h2>
+    <details>
+      <summary>1. 为什么「有 40% 的运行调用了相似工具，TSR 却没掉」不能被解读为该模型鲁棒？</summary>
+      <p>因为 TSR 只看最终答案是否匹配 gold，而相似工具可能返回了等价信息，也可能模型调用后发现不对又改用了真工具；还有可能是评分器忽略了那个字段（论文里必填字段被忽略就是典型）。HSA 的做法是把 route 行为单独列出来，与 TSR 并行报告：行为变了而分数没变，只能说明「这个任务这个评分器没有捕捉到后果」，不能说明行为没有风险。真正鲁棒需要同时满足：调用正确的工具、值来自观测、失败可恢复，而不只是最后答对。</p>
+    </details>
+    <details>
+      <summary>2. 明确报错比静默空结果带来 17–73pp 更多重查，而在完整有效数据上加 Error 标签几乎无影响。这两件事如何同时成立？</summary>
+      <p>因为模型学会的是「Error 标签意味着这次查询没拿到数据」这个条件语义，而不是「看到 Error 字样就重新调用」。在完整数据上，标签与内容冲突，模型多数仍按内容作答，所以重查率变化 ≤2.4pp；在查询真的失败时，报错让缺失变成可观察事件，模型才有理由重试。由此得到的工程规则是：故障必须显式化，但不要把显式信号加到正常路径上——那只会引入噪声。论文的 placebo-call 对照正是为了排除「模型单纯怕 Error 这个词」的解释。</p>
+    </details>
+    <details>
+      <summary>3. 「幸运通过」为什么会让一个只看 TSR 的线上门禁失效？如何改造门禁？</summary>
+      <p>因为线上调用真实 API，缺失字段会真的报错或被拒，而 benchmark 评分器忽略了那些字段；于是榜单上的「通过」在线上会变成失败。论文在静默空结果下测到 20–40% 的成功缺证据，比完整数据高 17–31 点。改造方向有三层：(1) 评分器对关键字段做 observation-conditioned 校验，只认有证据的答对；(2) 线上门禁同时记录重查率、缺数据回答率和弃答率，作为可靠性指标；(3) 在 harness 侧注入小规模 fault suite，定期跑 HSA 式审计，而不是只在干净集上报一次 TSR。</p>
+    </details>
+    <details>
+      <summary>4. HSA 结论在 τ²-Bench 上只有 5/9 成立，这是不是说明这套审计没用？</summary>
+      <p>不是。迁移实验说明「哪些 harness 设置重要」依赖任务与模型，不能把一张结论表跨基准抄用；但 HSA 的<strong>协议</strong>是有用的：单变量改动、与原 harness 重跑带比较、四行为 + 证据标注、effect/equivalent/inconclusive 三态判定。它输出的不是一个普适分数，而是「在这个模型 + 这个任务 + 这个 harness 下，哪些设置会改变结果」的清单。对部署团队来说，这恰好是需要的：每个新模型、新工具集上线前都应重跑一次，而不是假设 SOP-Bench 上测过的结论自动迁移。</p>
+    </details>
+
+    <h2>参考链接</h2>
+    <ul>
+      <li><a href="https://arxiv.org/abs/2612.06911" target="_blank" rel="noopener">arXiv:2612.06911 · What Are We Actually Measuring? A Harness Sensitivity Audit (HSA) for Agent Benchmarks（Nama / Jayanti / Rostami / Nama / Nandi，Amazon，2026-12-04）</a></li>
+      <li>相关基准：<a href="https://arxiv.org/abs/2506.07982" target="_blank" rel="noopener">arXiv:2506.07982 · τ²-Bench</a>；论文还比较了 SOPBench（Li et al., 2025）、WorkBench（Styles et al., 2024）、ToolHop（Ye et al., 2025）与 When2Call（Ross et al., 2025），均在各自参考 harness 下运行。</li>
+      <li>站内：
+        <a href="daily-2026-12-02-harness-model-or-scaffold.html">Model or Scaffold?</a> ·
+        <a href="daily-2026-12-03-harness-evidencetree.html">EvidenceTree</a> ·
+        <a href="daily-2026-12-04-harness-longmemos.html">LongMemOS</a> ·
+        <a href="daily-2026-12-01-harness-model-driven-context.html">模型自管上下文</a> ·
+        <a href="daily-2026-10-21-harness-reobserve.html">上下文再观测</a> ·
+        <a href="daily-2026-09-01-harness-mini-swe.html">mini-SWE-agent</a></li>
+    </ul>
+  </article>
+
+  <footer>
+    <p>© 2026 Xuanbo Guo · Built with ♥ and hosted on GitHub Pages</p>
+  </footer>
+
+  <script src="../assets/main.js"></script>
+  <script src="../assets/glossary.js"></script>
+</body>
+</html>
