@@ -1,0 +1,190 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>学习笔记｜UnderPar：把 Lean 证明优化 harness 做成「追加式对话 + 零模型规则搜索 + US$3 预算账本」——未缓存输入 5,793→175 token/次、输入成本 −10%，规则搜索在第一次模型调用前把均分 33.17→39.76 · Xuanbo Guo</title>
+  <link rel="stylesheet" href="../assets/style.css" />
+</head>
+<body>
+  <nav class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="../index.html">Xuanbo&nbsp;Guo</a>
+      <div class="nav-links">
+        <a href="../index.html#blog">Blog</a>
+        <button id="theme-toggle" aria-label="切换主题">◐</button>
+      </div>
+    </div>
+  </nav>
+
+  <article class="post-body">
+    <a class="back-link" href="../index.html#blog">← 返回博客列表</a>
+    <h1>学习笔记｜UnderPar：把 Lean 证明优化 harness 做成「追加式对话 + 零模型规则搜索 + US$3 预算账本」——未缓存输入 5,793→175 token/次、输入成本 −10%，规则搜索在第一次模型调用前把均分 33.17→39.76</h1>
+    <p class="post-meta">2026-12-08 · 收藏夹：Harness / Agent · 学习笔记<br />
+      来源：Xinyu Guo、Zelin Zhao、Cassie S. Mitchell、Yongxin Chen（Georgia Institute of Technology, Atlanta, GA, USA）· <em>UnderPar: A Budget-Capped LLM Agent Harness for Lean Proof Optimization</em>（<a href="https://arxiv.org/abs/2612.07926" target="_blank" rel="noopener">arXiv:2612.07926</a>，cs.AI，v1 2026-12-04；代码 <a href="https://github.com/Xinyu-XC/underpar" target="_blank" rel="noopener">github.com/Xinyu-XC/underpar</a>）。
+      数字均为论文自报：Lean Refactor Arena 闭源赛道，三 agent 共用 Claude Opus 5.5，OpenRouter 列表价，每题 US$3 上限；比较实验为同一批 47 题的两次运行（1,127 / 1,250 次调用）与 18 题的四种配方（每类 3 题）。作者明确指出两次运行之间 thinking 设置与长证明的 effort 规则也变了，因此 delta conversation 的对比<strong>不是受控隔离实验</strong>。「box 小验证」为本文纯 Python 实算。
+      交叉：
+      <a href="daily-2026-10-22-harness-cache-engineering.html">Cache Engineering</a>、
+      <a href="daily-2026-12-01-harness-model-driven-context.html">模型自管上下文</a>、
+      <a href="daily-2026-12-07-harness-sensitivity-audit.html">Harness 灵敏度审计</a>、
+      <a href="daily-2026-12-04-harness-longmemos.html">LongMemOS</a>、
+      <a href="daily-2026-10-30-harness-spine.html">Spine</a>、
+      <a href="daily-2026-12-08-frontline-veilgrpo.html">今日一线：VeilGRPO</a>。</p>
+
+    <h2>背景与动机</h2>
+    <p>
+      Lean Refactor Arena 的任务很具体：给定一条 Lean 4 定理，保持 statement 不变，把证明写得更短、elaboration 的 heartbeat 更少，并能在题目列出的所有 toolchain 上编译。UnderPar 是这个闭源赛道的参赛 harness。它把模型用在哪儿这件事切得很干净：<strong>模型只提补丁，不当裁判</strong>；补丁是否留下，由 Lean 编译器和本地分数决定。
+    </p>
+    <p>
+      更有意思的是它对「钱」的处理。长程 agent 的账单几乎全是重复送入的输入——本站的 <a href="daily-2026-10-30-harness-spine.html">Spine</a> 算过「每请求输入 × 请求数 ≈ 总 token」，<a href="daily-2026-10-22-harness-cache-engineering.html">Cache Engineering</a> 讲过前缀缓存如何被改写破坏。UnderPar 把这两条经验压缩成三件工程事实：<strong>对话必须 append-only，能不算模型就不算模型，每次调用前先做预算预留</strong>。在每题 US$3 的硬上限下，这三件事比 prompt 技巧更决定结果。
+    </p>
+
+    <h2>机制拆解</h2>
+    <h3>① 评分函数：一份把长度与 heartbeat 明码标价的清单</h3>
+    <p>
+      每题 i 列出 toolchain 集合 V_i 与参考证明 (L₀, H₀)。候选证明 π 的本地分：
+    </p>
+    <pre><code>s_i(π) = (100/3) [ (1 − L(π)/L₀) + (1 − H(π)/H₀) + (1/|V_i|) Σ_{v∈V_i} 1[π 在 v 上编译通过] ]
+S      = (1/N) Σ_i s_i(π_i)
+
+# 什么都不改、所有 toolchain 都过时：33.33 分（三项各 100/3）
+# 提交榜单 84.71% = 长度减少 74.04%、heartbeat 减少 80.08%、zero-shot 100% 三项均值</code></pre>
+    <p>
+      这意味着「短」「省」「能编译」各占三分之一；一个证明再短，只要有一个 toolchain 编译不过，就已经丢掉 33.33 分。最终提交 47 条来自报告那次运行、13 条来自更早运行，每条都在 US$3 预算内从原始 benchmark 证明生成。
+    </p>
+
+    <h3>② delta conversation：把重复上下文变成 cache read</h3>
+    <p>
+      provider 的前缀缓存按字节匹配：从上次请求到现在，第一个不同的字节之后全部失效。最初的 harness 每轮把 turn 消息整段重发，而这段消息以 notes 与当前最优证明开头——两者每轮都变，于是缓存几乎用不上。改版后 <strong>已发过的部分逐字节不动，每轮只在末尾追加 Δ</strong>：上一轮结果、变化了的当前最优、agent 尚未看到的 notes、预算行。agent 自己的旧回复以纯文本回送，不带 thinking。
+    </p>
+    <p>
+      价格点 (p_in, p_w, p_r) = (4, 5, 0.20) US$/M token。一段 n token 的文本被用 k 轮，整发成本 k·n·p_in，缓存成本 n·(p_w+(k−1)p_r)，后者更便宜当且仅当：
+    </p>
+    <pre><code>k &gt; (p_w − p_r)/(p_in − p_r) = (5 − 0.20)/(4 − 0.20) = 1.263
+
+用 1 轮：整发 $4.00  vs  缓存 $5.00   （缓存更贵，25%）
+用 2 轮：整发 $8.00  vs  缓存 $5.20   （省 35%）
+用 10 轮：整发 $40.00 vs  缓存 $6.80   （省 83%，k→∞ 时趋于 p_r/p_in = 1/20）</code></pre>
+    <p>
+      实测（同一批 47 题）：<strong>每调用平均输入 token 从 16,152 涨到 20,096（+24%），但输入成本从 3.04 美分降到 2.75 美分（约 −10%）</strong>。按价位拆开看变化最直观：标准价输入 5,793 → 175 token/次，cache write 1,083 → 4,758，cache read 9,276 → 15,163；总调用成本 10.13 → 9.36 美分（其中输出 3,544 → 3,302 token）。234 个 agent session 共 438 段对话，平均每段 2.6 turn；第 1、2 turn 的成本分别高 11% 与 18%，第 3 turn 起成本低 16%–36% 而输入多 14%–37%。
+    </p>
+
+    <h3>③ 预算账本：调用前预留，回复后按更高者结算</h3>
+    <p>
+      每次调用前，账本按 prompt 的字节数 b 和输出上限 m 预留 <code>r = p_in^max·b + p_out·m</code>，其中 <code>p_in^max = max(p_in, p_w) = 5</code>、<code>p_out = 20</code> US$/M，m 上限 16,000、下限 6,000。只有当「已花 S_i + 未结预留 R_i + r ≤ B=US$3」时才发请求；临近上限时先收缩 m，若收缩后低于 m_min 就不发，避免得到一条被截断的半截回复。回复后按 provider 报告成本与 token 数按列表价的<strong>较高者</strong>结算；失败且无法证明未计费的保留全部预留，只有 429 / 503 / 529 归零重试。
+    </p>
+    <p>
+      这个设计的意义在于：预算不是事后统计，而是<strong>控制流的一部分</strong>。agent 在回合开始就知道自己还剩多少，能把最后一个 model stage 的输出上限主动压到预算允许的范围，而不是花超后被平台截断。
+    </p>
+
+    <h3>④ 零模型规则搜索：八种文本编辑，编译器当裁判</h3>
+    <table>
+      <thead><tr><th>编辑族</th><th>动作</th><th>例子</th></tr></thead>
+      <tbody>
+        <tr><td>list</td><td>从 tactic 的 lemma 列表删一个/全删/删命名参数</td><td><code>simp [a, b, c] → simp [a, c]</code></td></tr>
+        <tr><td>type</td><td>删掉 <code>have</code> 的显式类型或类型标注</td><td><code>have h : P := t → have h := t</code></td></tr>
+        <tr><td>line</td><td>删一行，或连同其嵌套内容</td><td>整行移除</td></tr>
+        <tr><td>block</td><td>把一行及其嵌套块（或后 3/6/9 行）换成一个 closing tactic</td><td><code>block → grind</code></td></tr>
+        <tr><td>arms</td><td>把 case split 的所有分支换成一个 closer</td><td><code>cases h with … → cases h &lt;;&gt; grind</code></td></tr>
+        <tr><td>form</td><td>尝试等长或更短的替代写法</td><td><code>simp only [ → simp [</code></td></tr>
+        <tr><td>term</td><td>把括号子项换成占位符或一 tactics 证明</td><td><code>(f x y) → _</code> / <code>(by grind)</code></td></tr>
+        <tr><td>token</td><td>删单个 token（仅 CSLib / PhysLib 这类短证明）</td><td>单 token 移除</td></tr>
+      </tbody>
+    </table>
+    <p>
+      每轮五步：Propose（从当前最优生成各族的单点编辑）→ Filter（必须更短、括号平衡、没编译过；form 是唯一允许等长的例外）→ Schedule（各族轮流，每族先出省 token 最多的候选）→ Compile（并行编译，通过且分数更高才算赢）→ Merge（不重叠的赢家一起应用，失败就折半重试，且必须在所有 toolchain 通过才替换当前最优）。预处理阶段按类别给 215（PhysLib）到 2,880（Strata）次编译尝试，约合每类 4 个 core-hour。
+    </p>
+    <p>
+      结果：清理去掉证明文本 3.4%；规则搜索再砍掉 12.1% token 与 7.6% heartbeat，把 47 题均分从 <strong>33.17 抬到 39.76，且在第一次模型调用之前完成，44/47 题被改进</strong>。论文统计了 150 次搜索里的 158,682 个编译候选：<code>type</code> + <code>form</code> 只占 3% 的编译却贡献 44% 的改进，<code>block</code> 占 35% 编译只换来 18 个改进——这正是 Schedule 让各族轮流的理由，若按「省 token 数」统一排序，便宜高命中率的族会被 block 饿死。
+    </p>
+
+    <h3>⑤ 分类专用 agent：同一套配方并不通用</h3>
+    <p>
+      六个语料库 Strata、PhysLib、CSLib、ArkLib、LeanPool、PutnamBench 各自配置 stage 顺序、agent focus 与 prompt 侧重；三个 agent 共用同一个 Claude Opus 5.5，补丁经同一道 Lean 闸门后回流为所有 agent 的 notes。18 题（每类 3 题）的四种配方对比：
+    </p>
+    <table>
+      <thead><tr><th>类别</th><th>原始</th><th>预处理后</th><th>仅模型</th><th>模型+搜索</th><th>交替</th><th>长度优先</th></tr></thead>
+      <tbody>
+        <tr><td>Strata</td><td>33.33</td><td>37.57</td><td>66.41</td><td><strong>66.75</strong></td><td>66.71</td><td>65.75</td></tr>
+        <tr><td>CSLib</td><td>33.26</td><td>41.52</td><td>61.68</td><td><strong>61.80</strong></td><td>58.90</td><td>54.43</td></tr>
+        <tr><td>PhysLib</td><td>33.37</td><td>37.31</td><td>53.82</td><td>53.85</td><td><strong>59.07</strong></td><td>53.73</td></tr>
+        <tr><td>LeanPool</td><td>33.13</td><td>42.97</td><td>50.89</td><td>52.49</td><td><strong>56.22</strong></td><td>49.15</td></tr>
+        <tr><td>ArkLib</td><td>33.27</td><td>40.99</td><td>67.28</td><td><strong>68.39</strong></td><td>62.72</td><td>60.95</td></tr>
+        <tr><td>PutnamBench</td><td>33.17</td><td>42.08</td><td>76.36</td><td>77.56</td><td>77.53</td><td><strong>87.17</strong></td></tr>
+        <tr><td><strong>18 题均分</strong></td><td>33.26</td><td>40.41</td><td>62.74</td><td>63.47</td><td><strong>63.53</strong></td><td>61.86</td></tr>
+        <tr><td>US$/题</td><td>0</td><td>0</td><td>2.45</td><td>2.45</td><td><strong>2.28</strong></td><td>2.49</td></tr>
+      </tbody>
+    </table>
+    <p>
+      四种配方整体均分只差 1.7 点，但单类均值最多差 10.8 点；按类别挑最优配方再平均得 66.6 点，比最好的单一配方 63.5 高 3.1 点。长度优先只在 PutnamBench 最好（领先 9.6 点），在其余五类都是四种里最差——它把长度项多抬 5.8 点、heartbeat 项压低 8.4 点。「模型后再跑搜索」几乎不花模型钱却多 0.73 点。作者也提醒这 18 题是选择样本，未经留题检验，而且提交时 CSLib 实际用的是「长度优先 + 定制 focus + 类别搜索」的组合，上表没有测这个组合。
+    </p>
+
+    <h3>⑥ box 小验证（纯 Python，非论文数据）</h3>
+    <pre><code># 缓存盈亏平衡点：(p_w-p_r)/(p_in-p_r) = 4.8/3.8 = 1.263（k=1 贵 25%，k=2 省 35%，k→∞ 省 95%）
+# Table 4 按 US$/M 复算（美分/次）
+旧: 5793×$4 + 1083×$5 + 9276×$0.20 -> 2.317 + 0.541 + 0.186 = 3.04
+新:  175×$4 + 4758×$5 + 15163×$0.20 -> 0.070 + 2.379 + 0.303 = 2.75
+未缓存输入 5793 -> 175，减少 97.0%；标准价 token 总和 16152 / 20096 与论文一致
+规则搜索 33.17 -> 39.76 = +6.59 分；44/47 = 93.6% 题被改进
+榜单 84.71% = mean(74.04, 80.08, 100) = 84.7067 ✓
+评分公式 L=L₀、H=H₀、全编译时 = 33.33 ✓</code></pre>
+    <p>
+      读法：(1) 缓存的账只看「同一段文本被用几次」，1.26 轮就回本，所以 agent 的回合数天然满足这个条件——问题从来不是「该不该缓存」，而是「前缀有没有被改写」；(2) 新 run 的未缓存输入砍掉 97%，总输入反而多了 24%，但成本降了 10%，说明在分层定价下<strong>token 数不是成本</strong>；(3) 规则搜索用编译器替代模型做判断，第一次调用前就拿到 6.59 分，这部分是零模型成本的纯收益。
+    </p>
+
+    <h2>实践建议</h2>
+    <ul>
+      <li><strong>把上下文做成 append-only</strong>：任何「当前状态」「最新摘要」都不要放在 prompt 开头，那会让每次更新都改前缀；把它们作为末尾的 Δ 追加。这和 <a href="daily-2026-10-30-harness-spine.html">Spine</a> 的「只改活动路径后缀」是同一条原则的两种实现。</li>
+      <li><strong>算清缓存的盈亏平衡点</strong>：用自己 provider 的 (p_in, p_w, p_r) 代进 k &gt; (p_w−p_r)/(p_in−p_r)。只要 agent 会多轮读同一份材料，缓存写入的溢价几乎必然被摊薄；反之单轮任务不要为了缓存而拆 prompt。</li>
+      <li><strong>先上零模型搜索，再上模型</strong>：能用编译器、测试、静态检查、确定性规则验证的候选，就不该消耗模型调用。UnderPar 的八族编辑 + Lean 闸门在第一次模型调用前拿到 6.59 分，而且 44/47 题受益；命中率按族差三个数量级，调度时要轮转而非统一按收益排序。</li>
+      <li><strong>把预算做成调用前的闸门</strong>：预留 + 结算的账本比事后统计多一个好处——临近上限时能主动收缩输出上限或停止，而不是得到截断回复。对固定单价的比赛、固定额度的 API key 都适用。</li>
+      <li><strong>按任务类别选配方，而不是全站统一 prompt</strong>：四种配方整体只差 1.7 点，单类差 10.8 点；长度优先在 PutnamBench 领先 9.6 点却在别处垫底。前提是有足够样本，本文的 3 题/类只是选择样本。</li>
+      <li><strong>读数别忽略混淆因素</strong>：delta conversation 的两次运行之间 thinking 设置与 effort 规则也变了，作者明确说对比不隔离；类别配方对比是在同一批 18 题上挑最优，没做留题验证。这些数字适合作为工程直觉，不适合当成因果效应。</li>
+      <li><strong>和训练侧鲁棒性互补</strong>：今天的一线文章 <a href="daily-2026-12-08-frontline-veilgrpo.html">VeilGRPO</a> 让模型学会扛住历史缺失；UnderPar 则从源头避免历史被改写。<a href="daily-2026-12-07-harness-sensitivity-audit.html">Harness 灵敏度审计</a> 提醒我们，工具与上下文呈现方式本身就能造成 5.8–9.1 点的差异。</li>
+    </ul>
+
+    <h2>思考题</h2>
+    <details>
+      <summary>1. 为什么 k=1 时 append-only 缓存反而更贵？什么条件下它一定划算？</summary>
+      <p>缓存写入单价 p_w 通常高于普通输入单价 p_in（本文 5 vs 4 US$/M）。只用一轮时，缓存方案付一次写入 p_w 却没有任何后续的廉价 read 来摊薄，所以 n·p_w &gt; n·p_in，贵 25%。从第二轮起才用得上 p_r=0.20 的读价，盈亏点是 k &gt; (p_w−p_r)/(p_in−p_r) = 4.8/3.8 ≈ 1.263，即至少用两轮就划算；轮数趋于无穷时均价趋于 p_r/p_in = 1/20。要注意这个结论的前提是前缀逐字节稳定，任何放在开头的动态字段都会重置计数。</p>
+    </details>
+    <details>
+      <summary>2. 新 run 的输入 token 多了 24%，成本却降了约 10%。把 token 结构与价格对应起来解释。</summary>
+      <p>旧 run 每次调用 16,152 输入 token 中 5,793 按标准价 $4/M 计费，占输入成本的 76%；新 run 输入 20,096 token，但标准价部分只剩 175，其余 4,758 是 cache write（$5/M）、15,163 是 cache read（$0.20/M）。按 US$/M 复算：2.317+0.541+0.186=3.04 美分 vs 0.070+2.379+0.303=2.75 美分。也就是说，token 总量增长主要来自廉价 read，昂贵部分被几乎清零。评价上下文管理时只看「平均输入长度」会得出完全相反的结论。</p>
+    </details>
+    <details>
+      <summary>3. 为什么规则搜索要让八个编辑族轮流，而不是把所有候选按「省多少 token」排序？</summary>
+      <p>因为命中率与候选产量严重不匹配。158,682 个编译候选里，type + form 只占 3% 的编译却贡献 44% 的改进，而 block 占 35% 编译只换来 18 个改进。若统一按省 token 排序，block 这类「看起来收益大但命中率低」的编辑会挤占编译预算，高命中率的便宜编辑饿死。轮转 + 每族内部按收益排序，兼顾了覆盖与效率；预处理阶段还让 block 最后跑、模型阶段之后的搜索干脆不用 block。</p>
+    </details>
+    <details>
+      <summary>4. 「模型只提补丁，不判断」这条边界为什么重要？如果让模型自己打分会怎样？</summary>
+      <p>Arena 的分数是明确可计算的：长度比、heartbeat 比、所有 toolchain 的编译通过率，而且 Lean 编译器是确定性的裁判。让模型自评会引入两类问题：一是模型可能把「看起来更短」误当成「能编译」，从而把补丁推荐进死路；二是自评会额外消耗本来就紧的 US$3 预算，还无法保证与榜单公式同口径。把判断权交给编译器后，promotion 是二值的、可复现的，三个 agent 也能共享同一个 notes 池而不必互相信任。</p>
+    </details>
+    <details>
+      <summary>5. （开放题）要把 UnderPar 的 harness 迁移到一个「没有确定性裁判」的任务（比如写研究报告），哪些部件能直接搬，哪些必须重做？</summary>
+      <p>能直接搬的：append-only 对话与预算账本，它们只依赖 provider 计价和多轮结构，与任务无关；「轮转编辑族 + 便宜验证优先」的调度思想也能搬，只是验证器要换成单元测试、schema 检查、引用可达性等便宜代理。必须重做的：规则搜索的八族编辑是 Lean 语法专属的，评分公式里的 heartbeat 与 toolchain 编译率在开放任务里没有对应物；「模型只提不判」的边界也会被打破——没有确定性裁判时总要有某种评估器，风险是评估器自身被优化利用（reward hacking），需要引入独立评估者、盲评或 rubric 交叉验证。另外，缓存经济性取决于同一份上下文被读几轮；研究任务若每轮都换检索材料，append-only 的收益会明显小于本文的证明优化场景。</p>
+    </details>
+
+    <h2>参考链接</h2>
+    <ul>
+      <li><a href="https://arxiv.org/abs/2612.07926" target="_blank" rel="noopener">arXiv:2612.07926 · UnderPar: A Budget-Capped LLM Agent Harness for Lean Proof Optimization（Guo, Zhao, Mitchell, Chen；Georgia Institute of Technology）</a> · 代码：<a href="https://github.com/Xinyu-XC/underpar" target="_blank" rel="noopener">github.com/Xinyu-XC/underpar</a></li>
+      <li>相关：<a href="daily-2026-10-22-harness-cache-engineering.html">站内：Cache Engineering</a> · <a href="daily-2026-09-01-kv-cache.html">KV Cache 基础</a> · <a href="daily-2026-10-30-harness-spine.html">Spine</a> · <a href="daily-2026-12-07-harness-sensitivity-audit.html">Harness Sensitivity Audit</a></li>
+      <li>站内：
+        <a href="daily-2026-12-08-frontline-veilgrpo.html">今日一线：VeilGRPO</a> ·
+        <a href="daily-2026-12-08-algo-alibi.html">今日算法：ALiBi</a> ·
+        <a href="daily-2026-10-22-harness-cache-engineering.html">Cache Engineering</a> ·
+        <a href="daily-2026-12-01-harness-model-driven-context.html">模型自管上下文</a> ·
+        <a href="daily-2026-12-07-harness-sensitivity-audit.html">Harness 灵敏度审计</a> ·
+        <a href="daily-2026-12-04-harness-longmemos.html">LongMemOS</a> ·
+        <a href="daily-2026-10-30-harness-spine.html">Spine</a> ·
+        <a href="daily-2026-09-01-kv-cache.html">KV Cache 基础</a></li>
+    </ul>
+  </article>
+
+  <footer>
+    <p>© 2026 Xuanbo Guo · Built with ♥ and hosted on GitHub Pages</p>
+  </footer>
+
+  <script src="../assets/main.js"></script>
+</body>
+</html>

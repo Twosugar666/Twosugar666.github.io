@@ -1217,6 +1217,27 @@
     "source": "algo",
     "topic": "Lie Generation and Optimal-Depth Representation for Unnormalized Linear Attention 经典注意力变体深度讲解（Kuo Gai 上海数学与交叉学科研究院 SIMIS、Xiayang Li / Shihua Zhang 中科院数学与系统科学研究院 + 国科大，arXiv:2612.06913 v1 2026-12-04，cs.LG）：非归一化线性注意力一个 head 即 F_{A,B}(X)=X A (XᵀX) B，X↦X+hF 是残差更新；Gram 次数 r 的系数空间 E_r≃W_d⊗Sym^r(V_d*)，dim=q·C(m+r−1,r)，实/复 m=d(d+1)/2 或 d²、q=d² 或 2d²；Table1 d=2 实 E1/E2/E3=12/24/40、复 32/80/160，d=3 实 54/189/504、复 162/810/2970。F_P(tX)=t^(2r+1)F_P(X)：一个 head 是三次型；层序交换子 h²[U,V]+O(h³)，[F_P,F_Q](X)=X·B(P,Q)(G)，B=PQ−QP+DQ[PᵀG+GP]−DP[QᵀG+GQ]，B(E_r,E_s)⊆E_{r+s}，两个 head 的括号是五次型且不只是矩阵交换子。三结果：d≥2 实/复形式 Lie 代数恰为所有正次数 Gram 系数（A、B 限 rank-one 仍成立）；径向 Lie 分解可精确构造 X P(XᵀX)，Theorem14 给 L≤⌈log₃(2R*+1)⌉、D=d(1+2S)、总头数≤d²(3S−2J)、参数与 N 无关；Proposition15 状态次数上限 3^L 对目标 2R+1 给最优深度 ⌈log₃(2R+1)⌉（R=1→1，R=2/3/4→2，R=5→3）。构造实验：结构化目标 d=10/100、N=d、D=4d、H1=3d/H2=2d、20 个独立输入，NMSE 4.14e−31/8.59e−31、最大逐元素误差 4.44e−16/1.94e−16；d=2 随机多项式 R=1..5 各 20 目标、100 个分解系数残差全零、1,800 次评估相对误差<1e−14，Table3 R=5 时 L=3/Dmax=3274/头数 5076。训练 Table4（8192 矩阵、8000 Adam、batch64、5 初始化）：d=10 rank-one 40 头 13.2k 参数 train 0.00614/ID 0.00591，vs 无限制 2 头同参数 0.520/0.541；d=100 三层 rank-one 0.125/0.888 vs 无限制 2 头 0.679/0.835，作者声明不代表 rank-one 普遍更优。模型排除 softmax/行归一/mask/位置项/非单位核/FFN。box 纯 Python 解析导数复算 F(tX)=t³、[U,V](tX)=t⁵、层序差余项 O(h³)；非论文实测。",
     "file": "posts/daily-2026-12-07-algo-linear-attention-lie.html"
+    },
+    {
+      "date": "2026-12-08",
+      "domain": "rl agent",
+      "source": "frontline",
+      "topic": "VeilGRPO（Sun/Xie/Yang/Luo/He/Ji/Zhang/Wei，Anker Innovations 北京，arXiv:2612.05497 v1 12-03/v2 12-04，cs.AI）：全观测 rollout + 更新阶段观测遮罩（role=tool 且 t≥1，Bernoulli p 替换为 [content omitted]，整条轨迹固定同一遮罩）+ next-response filtering（s=b(1−m)，紧跟被遮观测的回复退出 loss）。Qwen3.5-4B/9B，8 rollouts/任务、16 任务/batch、100 updates、lr 1e−6、temp 0、32K 上下文。跨视图梯度余弦 0.17–0.28（暴露 token 6.5–60.5%，梯度相对变化 0.43–1.58）。WebShop T1 4.60%→43.87%（区间 36.00–42.53，三种子 +39.8/+42.2/+35.8），ALFWorld W1 16.42%→63.43%，WebShop S1 13.00%→44.47%，9B T1 0.00%→44.80%；全观测 WebShop +1.40/ScienceWorld +2.33/DeepSearch +0.22 点，9B 45.20%→52.40%，ALFWorld 触顶少 4 题。105 条件中基线降幅≥10 点的 40 个条件 C10 降幅全更小，平均 22.3→9.2 点。消融：M10 只遮不滤在 ScienceWorld 八条件全低于基线，C10 比 M10 高 41.66–42.33 点，WebShop Clean 47.40/45.60/48.80；p=0.05/0.1/0.2 的 T1 为 12.4/44.4/20.8；暴露概率 (1−p)^e[1−(1−p)^N]，p=0.1、N=5/10 得 36.9%/58.6%，暴露 target 27.20–29.01%、过滤删 8.50–9.66%、62.71–68.41% 轨迹无遮罩；环境动作 72.7k vs 87.8k、时间 99.4 vs 103.0 分钟（不宣称加速）；T1 耗尽轮数 86.87%→15.47%、相邻重复调用 59.40%→13.20%。box 纯 Python 复现暴露概率、三项分解恒等式（误差 5.6e−17）与三子均值 43.87；非论文实测。",
+      "file": "posts/daily-2026-12-08-frontline-veilgrpo.html"
+    },
+    {
+      "date": "2026-12-08",
+      "domain": "harness agent",
+      "source": "harness",
+      "topic": "UnderPar（Guo/Zhao/Mitchell/Chen，Georgia Tech，arXiv:2612.07926 v1 2026-12-04，cs.AI；代码 github.com/Xinyu-XC/underpar）Lean Refactor Arena 闭源赛道 harness：评分 s=(100/3)[(1−L/L0)+(1−H/H0)+全 toolchain 编译通过率]，榜单 84.71%=长度减 74.04%/heartbeat 减 80.08%/zero-shot 100%；三 agent 共用 Claude Opus 5.5，每题 US$3 上限，模型只提补丁、Lean 编译器当裁判。delta conversation 追加式前缀（缓存价 (p_in,p_w,p_r)=(4,5,0.20) US$/M，盈亏点 k>(5−0.2)/(4−0.2)=1.263）：同 47 题输入 16,152→20,096 token/次（+24%）但输入成本 3.04→2.75 美分（−10%），标准价输入 5,793→175、cache write 1,083→4,758、cache read 9,276→15,163，总成本 10.13→9.36 美分，234 session/438 对话/2.6 turn；两次运行间 thinking 与 effort 也变，非隔离实验。预算账本调用前预留 r=max(p_in,p_w)b+p_out·m（5 与 20 US$/M、m∈[6000,16000]），S+R+r≤3 才发调用。零模型规则搜索 8 族（list/type/line/block/arms/form/term/token）五步 propose/filter/schedule/compile/merge，编译预算 215–2880 次/题：清理去 3.4% 文本，搜索再砍 12.1% token 与 7.6% heartbeat，均分 33.17→39.76，44/47 题在首次模型调用前改进；158,682 候选中 type+form 占 3% 编译贡献 44% 改进，block 占 35% 编译仅 18 改进。六语料分类专用 agent，18 题四配方整体均分 62.74/63.47/63.53/61.86（差 1.7 点），分类最优再平均 66.6 vs 最好单一 63.5，单类最多差 10.8 点，length-first 只在 PutnamBench 87.17 领先 9.6 点；提交 47+13 条证明。box 纯 Python 复算缓存盈亏、Table4 价位、榜单 84.71 与评分基线 33.33；非论文实测。",
+      "file": "posts/daily-2026-12-08-harness-underpar.html"
+    },
+    {
+      "date": "2026-12-08",
+      "domain": "algo",
+      "source": "algo",
+      "topic": "ALiBi / Attention with Linear Biases 经典注意力变体深度讲解（Press/Smith/Lewis，UW + FAIR + AI2，arXiv:2108.12409 v1 2021-08-27/v2 2022-04-22）：不加任何位置嵌入，只在 q_i K^T 后加固定斜率 m 的线性距离偏置 softmax(qK^T+m[−(i−1),…,0])，偏置不乘 1/√d_k，仅改 mask 矩阵、无新增运行时运算，mask 从 L×L 变 n×L×L（最多多 100MB）；8 头斜率 1/2^1..1/2^8，16 头 1/2^0.5..1/2^8（公比 1/√2），一般 n 头首项与公比均 2^(−8/n)，跨语料不调参。WikiText-103：ALiBi L=3072 得 17.60 vs 正弦 18.67±0.24；L=512 训练、评测 512 得 19.73，外推评测 3072 得 18.40（领先正弦 L=3072 约 0.27 ppl≈1.13 std），训练快 1.84×，正弦需 >16GB 显存；L=512..2048 外推 3072 全胜正弦 L=3072，L=1024/3072 不外推也优于 RoPE 与 T5 bias。1.3B：CC100+RoBERTa 461GB，25 层/16 头/d=2048/FFN 8192，128×V100 训 50k updates/1 epoch，验证 649K token；L=1024 比正弦 L=2048 好 0.09 ppl、少 3.1GB、五点均值快 11%（摘要口径 11% 更快/11% 更省），L=512 vs 正弦 1024 快 7%、少 1.6GB、差 0.06 ppl；约 2× 训练长度最佳、到 10,000 token 仍强；附录区分 early token curse 与滑动窗口评测。box 纯 Python 复现斜率序列、L=4 偏置 [−1.5,−1,−0.5,0]、softmax 远近比 1.822→0.407、0.27/0.24=1.13 std；非论文实测。",
+      "file": "posts/daily-2026-12-08-algo-alibi.html"
     }
   ]
 }

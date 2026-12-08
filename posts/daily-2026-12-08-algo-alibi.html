@@ -1,0 +1,184 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>学习笔记｜ALiBi：不加位置嵌入，只给注意力分数加一条与距离成正比的固定斜率——8 头 1/2~1/256 几何斜率；1.3B 模型 1024 token 训练外推到 2048 追平 2048 训练的正弦基线，训练快 11%、省 11% 显存 · Xuanbo Guo</title>
+  <link rel="stylesheet" href="../assets/style.css" />
+</head>
+<body>
+  <nav class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="../index.html">Xuanbo&nbsp;Guo</a>
+      <div class="nav-links">
+        <a href="../index.html#blog">Blog</a>
+        <button id="theme-toggle" aria-label="切换主题">◐</button>
+      </div>
+    </div>
+  </nav>
+
+  <article class="post-body">
+    <a class="back-link" href="../index.html#blog">← 返回博客列表</a>
+    <h1>学习笔记｜ALiBi：不加位置嵌入，只给注意力分数加一条与距离成正比的固定斜率——8 头 1/2~1/256 几何斜率；1.3B 模型 1024 token 训练外推到 2048 追平 2048 训练的正弦基线，训练快 11%、省 11% 显存</h1>
+    <p class="post-meta">2026-12-08 · 收藏夹：算法 · 学习笔记<br />
+      来源：Ofir Press（University of Washington + Facebook AI Research）、Noah A. Smith（UW + Allen Institute for AI）、Mike Lewis（Facebook AI Research）· <em>Train Short, Test Long: Attention with Linear Biases Enables Input Length Extrapolation</em>（<a href="https://arxiv.org/abs/2108.12409" target="_blank" rel="noopener">arXiv:2108.12409</a>，v1 2021-08-27，v2 2022-04-22）。
+      数字均为论文自报：WikiText-103 / Toronto BookCorpus 小模型，以及 CC100+RoBERTa 461 GB 上的 1.3B 模型（25 层、16 头、hidden 2048、FFN 8192、128 张 V100 训 1 epoch / 50k updates，验证集 649K token）。「box 小验证」为本文纯 Python 实算，非论文数据。
+      交叉：
+      <a href="daily-2026-10-13-algo-rope.html">RoPE</a>、
+      <a href="daily-2026-11-30-algo-streaming-llm.html">StreamingLLM / attention sink</a>、
+      <a href="daily-2026-12-02-algo-nsa.html">NSA</a>、
+      <a href="daily-2026-10-08-algo-flashattention.html">FlashAttention</a>、
+      <a href="daily-2026-12-07-algo-linear-attention-lie.html">线性注意力 Lie 代数</a>、
+      <a href="daily-2026-12-08-frontline-veilgrpo.html">今日一线：VeilGRPO</a>。</p>
+
+    <h2>背景与动机</h2>
+    <p>
+      Transformer 的层本身不绑定序列长度：embedding、FFN、softmax 都逐位置作用，attention 也只是 causal mask 下的变长运算。真正卡住长度的是<strong>位置表示</strong>。论文先验证了一件反直觉的事：正弦位置编码在形式上似乎可以外推，实测能力却非常有限；RoPE（<a href="daily-2026-10-13-algo-rope.html">本站详解</a>）比正弦好，但仍不令人满意；T5 bias 的外推更强，代价是计算开销大。
+    </p>
+    <p>
+      ALiBi（Attention with Linear Biases）的答案是把位置信息从「加到词向量上」改成「加到注意力分数上」：不给网络任何位置嵌入，只在 q·k<sup>⊤</sup> 之后加一条与 key-query 距离成正比的<strong>负偏置</strong>，斜率按头固定、训练中从不更新。整个改动只是修改 mask 矩阵，<strong>网络里没有任何新增运算</strong>。
+    </p>
+
+    <h2>机制拆解</h2>
+    <h3>① 外推的定义与「早期 token 诅咒」</h3>
+    <p>
+      训练时输入子序列长度为 L，评测时用 L_valid &gt; L，就叫外推。常规做法是把长文本切成不重叠的 L 长片段逐段算困惑度；代价是每段开头的 token 看不到上一段末尾的上下文，论文称之 early token curse。滑动窗口（stride S）可以缓解，但窗口内 token 会被重复编码，S=1 时每次前向只产出一个 token，慢到几乎不可用。ALiBi 的外推带来的困惑度改善，一部分正是来自缓解这个诅咒——论文附录专门做了区分（见 §B.2）。
+    </p>
+    <table>
+      <thead><tr><th>位置方法</th><th>外推能力</th><th>代价</th></tr></thead>
+      <tbody>
+        <tr><td>正弦位置嵌入</td><td>形式可外推，实测很弱</td><td>无额外开销</td></tr>
+        <tr><td>RoPE</td><td>优于正弦，仍不理想</td><td>旋转运算</td></tr>
+        <tr><td>T5 bias</td><td>三者中外推最好</td><td>计算开销大</td></tr>
+        <tr><td><strong>ALiBi</strong></td><td>训练 512 可评 3072、最高约 2× 训练长度性能最佳、到 10,000 仍强</td><td><strong>无运行时新增运算</strong>；mask 从 L×L 变 n×L×L</td></tr>
+      </tbody>
+    </table>
+
+    <h3>② 公式：softmax(qᵢK<sup>⊤</sup> + m·[−(i−1), …, −2, −1, 0])</h3>
+    <pre><code># 每个 head 有自己的固定斜率 m，训练中不更新；网络任何位置都不加位置嵌入
+# 对第 i 个 query（1-indexed），它只能看前 i 个 key：
+attention_i = softmax( q_i K_{1:i}ᵀ + m · [-(i-1), ..., -2, -1, 0] ) · V_{1:i}
+
+# 注意：这个偏置不乘 1/sqrt(d_k) 缩放因子（论文脚注 10）
+# 实现：直接加进 causal mask 矩阵，softmax 之前完成 → 不增加网络运算
+# mask 从 L×L 变为 n×L×L（n=头数），某些实验里多占最多 100MB；
+#   但能在短序列上训练，省下的是数 GB 级显存</code></pre>
+    <p>
+      直觉上，偏置让每个头带一种「近因偏好」：斜率绝对值越大，越强烈地把远处 token 的注意力压低。因为 m 不学习，模型不会把位置信息塞进它，只能通过「在不同距离上如何取信息」来自适应；论文称之为 inductive bias towards recency。
+    </p>
+
+    <h3>③ 斜率怎么定：一条几何序列，不需要调</h3>
+    <p>
+      8 个头时取 <code>1/2¹, 1/2², …, 1/2⁸</code>；16 个头时在相邻两项间做几何插值，得到 <code>1/2^0.5, 1/2¹, 1/2^1.5, …, 1/2⁸</code>，公比 <code>1/√2</code>。一般地，n 个头用首项与公比都为 <code>2^(−8/n)</code> 的几何序列。作者在 WikiText-103、BookCorpus、CC100+RoBERTa 三个领域、不同模型规模与算力预算下都沿用同一组斜率，没有重新调参——和正弦编码一样，超参数由公式给出，而不是学习得到。
+    </p>
+
+    <h3>④ WikiText-103：训练 512，评测 3072</h3>
+    <table>
+      <thead><tr><th>模型 / 设置</th><th>训练长度 L</th><th>评测长度</th><th>困惑度</th></tr></thead>
+      <tbody>
+        <tr><td>正弦基线（Baevski &amp; Auli）</td><td>3,072</td><td>3,072</td><td>18.67 ± 0.24</td></tr>
+        <tr><td>ALiBi</td><td>3,072</td><td>3,072</td><td><strong>17.60</strong></td></tr>
+        <tr><td>ALiBi 外推</td><td>512</td><td>512</td><td>19.73</td></tr>
+        <tr><td><strong>ALiBi 外推</strong></td><td><strong>512</strong></td><td><strong>3,072</strong></td><td><strong>18.40</strong>（优于 3,072 训练的基线 0.27，约 1.13 个标准差）</td></tr>
+      </tbody>
+    </table>
+    <p>
+      所有 L=512 到 2,048 的 ALiBi 模型，在评测 3,072 时都胜过 L=3,072 的正弦基线，尽管训练长度更短。L=512 的模型训练速度是 1.84×，而且能塞进远小于 16 GB 的 GPU——那条正弦基线需要超过 16 GB 才能放下大 attention 矩阵。附录 Table 5 还显示：在 L=1024 与 3072 上，即使不外推，ALiBi 也优于 RoPE 与 T5 bias。
+    </p>
+
+    <h3>⑤ 1.3B 规模：11% 更快、11% 更省</h3>
+    <p>
+      大数据集设置：CC100 英文 300 GB + RoBERTa 语料 161 GB = 461 GB，1.3B 参数，25 层 / 16 头 / d=2048 / FFN 8192，128 张 V100 训 50k updates（1 epoch），验证集 649K token。论文在训练过程中均匀取五点算「到达同一困惑度所需时间」：
+    </p>
+    <table>
+      <thead><tr><th>对比</th><th>ALiBi 训练长度</th><th>正弦训练长度</th><th>评测长度</th><th>结果</th></tr></thead>
+      <tbody>
+        <tr><td>左图</td><td>512</td><td>1,024</td><td>1,024</td><td>快 7%、少 1.6 GB 显存；训练结束时困惑度只差 0.06</td></tr>
+        <tr><td><strong>右图</strong></td><td><strong>1,024</strong></td><td><strong>2,048</strong></td><td>2,048</td><td><strong>ALiBi 好 0.09 困惑度、少 3.1 GB 显存、平均快 11%</strong></td></tr>
+      </tbody>
+    </table>
+    <p>
+      摘要里的表述是「1.3B 模型在 1024 上训练、外推到 2048，达到与 2048 训练的正弦模型相同困惑度，但训练快 11%、显存少 11%」。正文右图给出更细的口径：ALiBi 其实还领先 0.09 困惑度，显存绝对差是 3.1 GB。这里的省显存<strong>不是因为 mask 变小</strong>（mask 反而从 L² 变 n·L²），而是因为能只用一半训练长度就达到同等效果。
+    </p>
+
+    <h3>⑥ 与后续注意力变体的关系</h3>
+    <p>
+      ALiBi 处理的是「训练短、推理长」中的位置外推；<a href="daily-2026-11-30-algo-streaming-llm.html">StreamingLLM</a> 处理的是「永远流式、窗口固定」时四个 attention sink 保住softmax 不塌；<a href="daily-2026-12-02-algo-nsa.html">NSA</a> 和稀疏注意力处理的是「长上下文的计算量」；<a href="daily-2026-10-08-algo-flashattention.html">FlashAttention</a> 处理的是「精确注意力的访存」。它们彼此正交：ALiBi 的偏置可以直接加进 FlashAttention 的分数里，也可以叠加在稀疏选择之后。<a href="daily-2026-12-07-algo-linear-attention-lie.html">线性注意力</a> 那类方法则连 softmax 都换掉了，位置偏置的设计空间完全不同。
+    </p>
+    <p>
+      局限也要说清：这不是「真正理解 10K 长度上下文」——它保证的是困惑度不外爆，对长距离精确检索的能力仍有限；斜率固定带来强近因偏置，适合语言建模，未必适合需要均匀 attention 的任务；mask 扩到 n 倍会吃显存，头数越多越明显。今天的 <a href="daily-2026-12-08-harness-underpar.html">UnderPar</a> 和 <a href="daily-2026-12-08-frontline-veilgrpo.html">VeilGRPO</a> 分别从上下文组织和训练分布两侧处理长历史问题，ALiBi 是位置编码这一侧的经典答案。
+    </p>
+
+    <h3>⑦ box 小验证（纯 Python，非论文数据）</h3>
+    <pre><code># 8 头斜率：1/2, 1/4, ..., 1/256；16 头：1/sqrt(2), 1/2, ..., 1/256，公比 1.414214 的倒数
+8-head  : [0.5, 0.25, 0.125, 0.0625, 0.03125, 0.015625, 0.007812, 0.003906]
+16-head : first=0.707107  last=0.003906  ratio=0.707107
+
+# L=4、m=1/2 的最后一行偏置：[-1.5, -1.0, -0.5, 0.0]
+logits=[1.0, 0.8, 0.6, 0.4]（远 -> 近）
+softmax 原样        = [0.3292, 0.2695, 0.2207, 0.1807]   远/近 = 1.822
+softmax + ALiBi 偏置 = [0.1508, 0.2036, 0.2748, 0.3709]   远/近 = 0.407
+
+# 论文数字复算
+WikiText-103: 18.67 - 18.40 = 0.27 ppl = 1.13 × (报告标准差 0.24)
+1.3B: 1024 ALiBi 比 2048 正弦好 0.09 ppl，少 3.1 GB，快 11%（五点均值）</code></pre>
+    <p>
+      读法：(1) 斜率跨 8 个头差 128 倍，形成从「强烈近因」到「几乎均匀」的频谱，这是固定斜率能起作用的关键；(2) 即便内部 logits 偏爱远处 token，只要加一条线性偏置，注意力分布就翻转为近因主导——这就是 ALiBi 的全部机制；(3) 512→3072 的 0.27 困惑度优势只是 1.13 个报告标准差，属于「显著但不巨大」，真正的大头是训练快 1.84 倍与小显存。
+    </p>
+
+    <h2>实践建议</h2>
+    <ul>
+      <li><strong>把「位置」当成偏置设计问题</strong>：位置不一定非要写进 token 表示。加在 score 上的静态偏置同样携带顺序信息，而且天然兼容变长。ALiBi 用几行 mask 修改换来了外推能力，这种性价比很难靠堆数据复现。</li>
+      <li><strong>斜率按头数用公式生成，别手调</strong>：<code>2^(−8/n)</code> 作为首项与公比，8 / 16 头已有验证；跨语料、跨规模都没重新调参。要改的是头数或斜率族的形状，而不是每个任务试一组 magic number。</li>
+      <li><strong>区分「困惑度外推」与「长上下文能力」</strong>：论文自己指出性能在约 2× 训练长度处最好、到 10,000 token 仍强，但这不等于精确检索 10K 前的某个事实。做长文档问答仍要配合检索、sink token 或稀疏选择。</li>
+      <li><strong>评估外推时固定口径</strong>：非重叠推理快但受 early token curse 影响；滑动窗口慢却给每个 token 更多上下文。比较位置编码时若混用两种评测，结论会颠倒。论文的附录 B 值得照着复现。</li>
+      <li><strong>算显存账要算总账</strong>：ALiBi 的 mask 从 L² 变成 n·L²，某些配置多 100 MB；但因为训练长度减半，省下的是数 GB。这和训练系统里很多「局部增加、全局减少」的取舍一样，别只看单行指标。</li>
+      <li><strong>和 KV cache 类优化正交</strong>：ALiBi 不改 K/V 结构，<a href="daily-2026-09-01-kv-cache.html">KV cache</a>、<a href="daily-2026-11-30-algo-streaming-llm.html">attention sink</a>、<a href="daily-2026-12-02-algo-nsa.html">稀疏选择</a> 都可以叠加；但 mask 要随头数扩展，实现 fused kernel 时要确认偏置不会被 <code>√d_k</code> 缩放（论文脚注明确说不乘）。</li>
+      <li><strong>读数注意</strong>：1.3B 实验是单 epoch / 50k updates、128 张 V100；小模型困惑度多为单次运行（基线有 ±0.24 的标准差）；论文发表时的主流基线是正弦 / RoPE / T5 bias，不代表与当代训练配方下的所有位置方案对比。</li>
+    </ul>
+
+    <h2>思考题</h2>
+    <details>
+      <summary>1. 为什么论文强调 ALiBi 的偏置不乘 1/√d_k？乘了会怎样？</summary>
+      <p>经典缩放点积注意力把 q·k<sup>⊤</sup> 除以 √d_k，是为了让分数方差稳定，softmax 不过早饱和。ALiBi 的线性偏置 m·[−(i−1),…,0] 是按「距离」定义的量表，作者把 m 设计成与 d_k 无关的固定斜率（1/2, 1/4, …），并在脚注 10 明确该偏置不参与缩放。如果也除以 √d_k，偏置的绝对幅度会随头维度缩小（d_k=128 时缩到 1/11.3），近因偏好被稀释，而且换头维度时斜率语义跟着变，2^(−8/n) 这套跨模型通用的设计就不再成立。</p>
+    </details>
+    <details>
+      <summary>2. 8 头与 16 头的斜率序列为什么分别是 1/2^k 与 1/2^(k/2)？这体现了什么设计原则？</summary>
+      <p>作者希望无论多少头，斜率集合都覆盖大致相同的动态范围——从最陡的 1/2 到最缓的 1/256，跨度 128 倍。8 头时直接用公比 1/2 的几何序列即可；16 头时若要保持首尾不变，只能在中间插值，几何平均给出公比 1/√2。一般化就是首项与公比都取 2^(−8/n)：n 步后正好到 2^(−8)。这体现的原则是「超参数由头数决定、跨任务不调」，让方法在新数据域、新规模上开箱即用。</p>
+    </details>
+    <details>
+      <summary>3. ALiBi 模型在 L=512 训练、L_valid=3072 评测时困惑度反而比 L_valid=512 更好。除了「用了更长上下文」，还有什么解释？</summary>
+      <p>附录 B 指出另一个来源是 early token curse：非重叠评测把文本切成 512 长片段时，每段开头的 token 看不到上一段结尾，困惑度被人为抬高；当评测窗口扩到 3072，这类「少数倒霉 token」的比例大幅下降，整体困惑度自然变好。论文专门用滑动窗口评测拆分了两种效应，结论是外推确实让模型利用了更长上下文，但困惑度改善里也包含评测伪影的减少。这提醒我们：看到「越长越好」的曲线时，先问是不是切分方式变了。</p>
+    </details>
+    <details>
+      <summary>4. ALiBi 的 mask 是 n×L×L、比正弦的 L×L 大，为什么论文还说它省显存？</summary>
+      <p>因为总显存由训练长度主导。attention 矩阵随 L² 增长，而 mask 只在原基础上乘头数 n：某些实验里这项绝对增量最多 100 MB；但 ALiBi 允许把训练长度从 2048 降到 1024（或 3072 降到 512），attention 与激活显存成倍下降。1.3B 实验里右图配置省 3.1 GB，左图省 1.6 GB。摘要说的「11% less memory」就是这个量级。所以判断一个方法省不省，要把所有随 L 变化的项一起算，而不是盯着某一项。</p>
+    </details>
+    <details>
+      <summary>5. （开放题）ALiBi 的强近因偏置在哪些任务上可能反而是坏事？如何诊断？</summary>
+      <p>需要均匀利用全文证据的任务最吃亏：长文档里答案出现在开头而问题在结尾、跨段事实绑定、程序里后文定义改写前文语义等。诊断方法：(1) 做位置消融——把关键证据放到序列不同深度，比较 ALiBi 与 RoPE 的准确率曲线，看是否存在随深度单调下降；(2) 画各头注意力质量对距离的分布，检查最陡斜率的那几个头是否几乎不看远处；(3) 在保持训练长度不变的前提下改用更缓的斜率族做小网格，看外推能力与长距离检索是否此消彼长。若确认是偏置过强，可以缩小斜率跨度（例如只用 1/2⁴~1/2⁸）、把一部分头改成全局可注意，或改用检索先把证据搬到近处。</p>
+    </details>
+
+    <h2>参考链接</h2>
+    <ul>
+      <li><a href="https://arxiv.org/abs/2108.12409" target="_blank" rel="noopener">arXiv:2108.12409 · Train Short, Test Long: Attention with Linear Biases Enables Input Length Extrapolation（Press, Smith, Lewis；UW / FAIR / AI2）</a></li>
+      <li>相关：<a href="https://arxiv.org/abs/2104.09864" target="_blank" rel="noopener">RoPE / RoFormer（arXiv:2104.09864）</a> · <a href="https://arxiv.org/abs/1901.02860" target="_blank" rel="noopener">Transformer-XL（arXiv:1901.02860）</a> · <a href="https://arxiv.org/abs/2004.05150" target="_blank" rel="noopener">Longformer（arXiv:2004.05150）</a> · <a href="https://arxiv.org/abs/1910.10683" target="_blank" rel="noopener">T5 bias 出处（arXiv:1910.10683）</a></li>
+      <li>站内：
+        <a href="daily-2026-12-08-frontline-veilgrpo.html">今日一线：VeilGRPO</a> ·
+        <a href="daily-2026-12-08-harness-underpar.html">今日 Harness：UnderPar</a> ·
+        <a href="daily-2026-10-13-algo-rope.html">RoPE</a> ·
+        <a href="daily-2026-11-30-algo-streaming-llm.html">StreamingLLM</a> ·
+        <a href="daily-2026-12-02-algo-nsa.html">NSA</a> ·
+        <a href="daily-2026-10-08-algo-flashattention.html">FlashAttention</a> ·
+        <a href="daily-2026-12-07-algo-linear-attention-lie.html">线性注意力 Lie 代数</a> ·
+        <a href="daily-2026-09-01-kv-cache.html">KV Cache</a></li>
+    </ul>
+  </article>
+
+  <footer>
+    <p>© 2026 Xuanbo Guo · Built with ♥ and hosted on GitHub Pages</p>
+  </footer>
+
+  <script src="../assets/main.js"></script>
+</body>
+</html>

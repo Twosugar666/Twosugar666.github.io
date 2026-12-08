@@ -1,0 +1,184 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>一线追踪｜观测历史一被截断 agent 就「失忆」：VeilGRPO 在更新阶段随机遮掉工具观测并过滤紧随回复——WebShop T1 4.60%→43.87%、ALFWorld W1 16.42%→63.43%，40 个大幅退化条件降幅全部更小 · Xuanbo Guo</title>
+  <link rel="stylesheet" href="../assets/style.css" />
+</head>
+<body>
+  <nav class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="../index.html">Xuanbo&nbsp;Guo</a>
+      <div class="nav-links">
+        <a href="../index.html#blog">Blog</a>
+        <button id="theme-toggle" aria-label="切换主题">◐</button>
+      </div>
+    </div>
+  </nav>
+
+  <article class="post-body">
+    <a class="back-link" href="../index.html#blog">← 返回博客列表</a>
+    <h1>一线追踪｜观测历史一被截断 agent 就「失忆」：VeilGRPO 在更新阶段随机遮掉工具观测并过滤紧随回复——WebShop T1 4.60%→43.87%、ALFWorld W1 16.42%→63.43%，40 个大幅退化条件降幅全部更小</h1>
+    <p class="post-meta">2026-12-08 · 收藏夹：RL / Agent · 一线追踪<br />
+      来源：Jianwei Sun、Jiaxuan Xie、Shichen Yang、Wenhui Luo、Yifeng He、Xuan Ji、Blaze Zhang、Jianqiang Wei（Anker Innovations, Beijing, China；通讯作者 Jianqiang Wei）· <em>VeilGRPO: Observation-Masked GRPO for Robust Multi-Turn LLM Agents</em>（<a href="https://arxiv.org/abs/2612.05497" target="_blank" rel="noopener">arXiv:2612.05497</a>，cs.AI，v1 页眉日期 2026-12-03，v2 2026-12-04）。
+      数字均为论文自报：Qwen3.5-4B（WebShop 三个训练种子取均值，其余环境为单种子）与 Qwen3.5-9B（WebShop），每任务 8 条轨迹、每 batch 16 任务、100 次更新、lr 10⁻⁶、评估温度 0、上下文 32,768 token；置信区间为论文给出的配对区间。「box 小验证」为本文纯 Python 实算，非论文数据。
+      交叉：
+      <a href="daily-2026-12-07-frontline-grpo-critical-batch-size.html">GRPO 临界批量</a>、
+      <a href="daily-2026-12-03-frontline-moe-rl-silencing.html">MoE RL 路由翻转</a>、
+      <a href="daily-2026-12-04-frontline-tmin-reward-hacking.html">TMin 与 reward hacking</a>、
+      <a href="daily-2026-10-27-harness-compact-bench.html">Compact-Bench</a>、
+      <a href="daily-2026-12-01-harness-model-driven-context.html">模型自管上下文</a>、
+      <a href="daily-2026-12-07-harness-sensitivity-audit.html">Harness 灵敏度审计</a>、
+      <a href="daily-2026-09-04-algo-dapo.html">DAPO</a>。</p>
+
+    <h2>背景与动机</h2>
+    <p>
+      多轮 LLM agent 的训练有个默认前提：模型在 rollout 时看到的历史，和它在部署时看到的历史，是同一种东西。这个前提在真实系统里几乎必然失效——长历史会被截断、压缩成摘要、按 token 预算裁剪，工具结果也可能直接丢失。本站的 <a href="daily-2026-10-27-harness-compact-bench.html">Compact-Bench</a> 测过压缩后的重复探索，<a href="daily-2026-12-07-harness-sensitivity-audit.html">Harness Sensitivity Audit</a> 则表明「静默空结果」会让 agent 在缺证据的情况下继续作答。
+    </p>
+    <p>
+      VeilGRPO 把这个观察变成训练目标：<strong>不改环境、不重新采样，只在策略更新时把历史工具观测随机遮掉，构造一个降级视图，并在这个视图上算重要性比、做 PPO/GRPO 裁剪更新</strong>。关键是配套的第二步——把紧跟着被遮观测的那一条回复从 loss 里剔除，否则模型会因为「看着不存在的证据说对了话」而被错误强化。
+    </p>
+    <p>
+      这和 <a href="daily-2026-12-01-harness-model-driven-context.html">推理时让模型自管上下文</a> 是两条互补的路线：那条改的是上下文管理策略，这条改的是训练时见到的上下文分布。和 <a href="daily-2026-12-07-frontline-grpo-critical-batch-size.html">GRPO 批量研究</a> 也不同——后者优化的是同视图下的梯度噪声，本文处理的是跨视图的梯度方向错位。
+    </p>
+
+    <h2>机制拆解</h2>
+    <h3>① 覆盖缺口：全观测训练在降级视图上几乎不迁移</h3>
+    <p>
+      论文从梯度出发给出诊断。记全上下文条件 c、降级视图 c̃，同一个目标 token y 的 score 分别为 ψ_F=∇log π(y|c) 与 ψ_M=∇log π(y|c̃)。全观测 GRPO 走一步 θ′=θ+ηg_F 后，降级视图上的对数概率变化的一阶项是 η·ψ_M<sup>⊤</sup>g_F：能否迁移，取决于两个视图的<strong>跨视图内积</strong>，而 GRPO 的 clip 只约束同一上下文内的策略变化，并不约束这个内积。
+    </p>
+    <p>
+      实测（WebShop baseline A，seed 2，iter24/49/99 三个 checkpoint）：暴露 token（前缀含被遮观测）只占非零优势保留 token 的 6.5%–60.5%，却让梯度相对变化达到 0.43–1.58；在暴露 token 上，两视图梯度余弦只有 <strong>0.17–0.28（夹角约 74°–80°）</strong>，而同视图重复计算余弦至少 0.9998，排除数值噪声。行为上的对应更直白：取 A 与 C10 在全观测下都能解出的 WebShop 任务，在 T1 条件下三个种子里 A 只能继续解出 0.00% / 5.98% / 23.16%，C10 是 82.56% / 85.87% / 87.01%——全观测能力相同，降级能力天差地别。
+    </p>
+
+    <h3>② 更新时换视图：全观测 rollout + 观测遮罩</h3>
+    <p>
+      GRPO 的组内优势照旧从完整轨迹算：<code>A_i=(R_i−R̄)/(σ_R+ε)</code>，同一轨迹的所有生成 token 共享 A_i，环境观测只作输入不作预测目标。VeilGRPO 只在更新阶段对每个候选观测独立采样 <code>m_i,t ~ Bernoulli(p)</code>：
+    </p>
+    <ul>
+      <li><strong>候选集</strong>：role=tool 且位置 t ≥ 1 的观测；任务指令、初始观测、user role 下的 no-tool-call 提醒、模型自己的回复一律不遮。</li>
+      <li><strong>遮法</strong>：内容替换为字面量 <code>[content omitted]</code>；每条轨迹每轮更新抽一次遮罩模式，<strong>后续所有 turn 复用同一个模式</strong>（模拟历史上永久缺失）。</li>
+      <li><strong>零额外采样</strong>：不重生成回复、不重算 reward、不需要额外 reward model 或依赖识别模型；只复用 rollout 已产出的轨迹与优势。</li>
+    </ul>
+
+    <h3>③ 配套闸门：next-response filtering</h3>
+    <p>
+      保留标志定义为 <code>s_i,t,j = b_i,t,j · (1 − m_i,t)</code>：b 表示该 token 属于模型回复（而非观测），m 表示紧邻的前一条观测是否被遮。一句话，<strong>无论优势正负，紧跟被遮观测的那条回复整条退出 loss</strong>；但它仍作为后续历史保留，使后面的 turn 继续处在降级视图里。动机很具体：下一步回复常常直接复制上一条观测里的商品 ID，证据被遮掉后就不该再强化这个动作。
+    </p>
+    <p>
+      这一步不是「锦上添花」。消融里只遮不滤（M10）在 ScienceWorld 上八个退化条件全部低于基线；加上过滤（C10）后八个条件全部高于基线，并比 M10 高 41.66–42.33 点。WebShop Clean 条件基线 47.40%、M10 掉到 45.60%、C10 回到 48.80%。机制上，被过滤的回复正是对遮罩最敏感的那些：遮罩重打分时它们的 log-prob 每 token 掉 0.17–0.34 nat，其它暴露目标只掉 0.011–0.035 nat。
+    </p>
+
+    <h3>④ 更新目标与三项分解</h3>
+    <pre><code>̃r_i,t,j(θ;M) = π_θ(y_i,t,j | ̃c_i,t,j) / π_θold(y_i,t,j | ̃c_i,t,j)   # 重要性比在降级视图上算
+K_i(M) = Σ_t,j s_i,t,j(M)
+Ĵ_Veil = (1/B) Σ_i [ Σ_t,j s_i,t,j · φ(̃r_i,t,j, A_i) / max(K_i, 1) ]  # K_i=0 时贡献 0，分母仍是 B
+
+g_M − g_F = Δg_del + Δg_norm + Δg_ctx
+  Δg_del  = −Σ_{u∈D} λ_u^0 A_u v_u                  # 被过滤目标的梯度被删掉
+  Δg_norm =  Σ_{u∈K} (λ_u^M − λ_u^0) A_u v_u        # 保留目标数 L_i→K_i，归一化系数放大
+  Δg_ctx  =  Σ_{u∈K} λ_u^M A_u δv_u                 # 保留目标在降级上下文里的 score 变化</code></pre>
+    <p>
+      三个消融正好对应三项：S10（只滤不遮）拿到 Δg_del + Δg_norm，M10（只遮不滤）拿到 Δg_ctx，C10 三者全有。在 WebShop 上 C10 相对 S10 在 T1 / B05K / S1 分别高 27.60 / 23.13 / 24.14 点，这说明<strong>遮罩提供学习信号，过滤只让这个信号变得安全</strong>。论文还强调 Δg_ctx 在数学上更接近「带符号的蒸馏」而非固定正系数的 consistency regularizer。
+    </p>
+
+    <h3>⑤ 主结果：缺历史时差距最大</h3>
+    <table>
+      <thead><tr><th>设置 / 条件</th><th>基线 A（全观测 GRPO）</th><th>C10（VeilGRPO，p=0.1）</th><th>差值 / 区间</th></tr></thead>
+      <tbody>
+        <tr><td>WebShop，全观测</td><td>47.40%</td><td>48.80%</td><td>+1.40 点</td></tr>
+        <tr><td><strong>WebShop T1（只留最新 turn 观测）</strong></td><td><strong>4.60%</strong></td><td><strong>43.87%</strong></td><td>[36.00, 42.53]，三种子分别 +39.8 / +42.2 / +35.8</td></tr>
+        <tr><td><strong>ALFWorld W1（只留最新回复–反馈对）</strong></td><td><strong>16.42%</strong></td><td><strong>63.43%</strong></td><td>[38.06, 55.97]</td></tr>
+        <tr><td>WebShop S1（旧观测换摘要，训练中未见形式）</td><td>13.00%</td><td>44.47%</td><td>摘要里没有训练时的占位符，仍迁移</td></tr>
+        <tr><td>DeepSearch-MH E30A（30% 新反馈消失，两种子）</td><td>32.72%</td><td>37.72%</td><td>[3.06, 7.00]</td></tr>
+        <tr><td>ScienceWorld S1 / E30A</td><td>—</td><td>—</td><td>+5.67 [0.67, 10.67] / +6.67 [1.33, 12.33]</td></tr>
+        <tr><td>WebShop 9B，全观测 / T1</td><td>45.20% / 0.00%</td><td>52.40% / 44.80%</td><td>全观测区间 [3.6, 10.8] 不含 0；T1 八条件全升</td></tr>
+      </tbody>
+    </table>
+    <p>
+      唯一的例外是 ALFWorld 全观测：基线已触顶，C10 少完成 4 题，且配对样本太少、区间不稳定。把 105 个（环境 × 扰动）条件都按「各自相对自己全观测的下降」重算，基线下降 ≥10 点的 40 个条件里，C10 的降幅<strong>全部更小</strong>，平均从 22.3 点降到 9.2 点；105 个条件里 C10 降幅更小的是 89 个，其余 16 个基线下降都不超过 5 点、差距最多 2.3 点。分环境看基线→C10：WebShop 16.5→4.1、ALFWorld 11.8→5.7、ScienceWorld 11.0→6.5、DeepSearch-MH 1.5→1.2 点。
+    </p>
+
+    <h3>⑥ 概率、覆盖与成本：为什么 p=0.1 就够</h3>
+    <p>
+      消融显示鲁棒性对 p 不单调：WebShop seed 2 的 T1 在 p=0.05 / 0.1 / 0.2 下分别是 12.4% / 44.4% / 20.8%——p 太小学不到降级信号，p 太大则删掉太多训练目标且上下文偏移过大。原因是遮罩在一条轨迹内<strong>持续累积</strong>：某个回复处在前缀含遮罩的概率是 <code>P=(1−p)^e·[1−(1−p)^N]</code>，p=0.1、已有 N=5 / 10 个候选观测时已达 36.9% / 58.6%。三个 C10 训练的 300 条更新记录里，27.20%–29.01% 的非零优势保留 target 处在降级上下文，过滤只删掉 8.50%–9.66%，62.71%–68.41% 的轨迹甚至一次遮罩都没抽到。
+    </p>
+    <p>
+      成本方面，C10 不需要额外 rollout：三个 WebShop 种子累计环境动作数 72.7k vs 基线 87.8k，平均训练时间 99.4 vs 103.0 分钟；因种子间时间差方向不一致，论文明确<strong>不宣称有稳定加速</strong>。行为上，WebShop T1 里基线 86.87% 的 episode 耗尽轮数上限、59.40% 出现相邻重复调用，C10 降到 15.47% 和 13.20%；在 601 个「只有 C10 成功」的配对里，基线 94.68% 耗尽轮数，平均动作数 19.22→4.73；只看等长前缀，重复率仍从 24.28% 降到 0.96%。
+    </p>
+
+    <h3>⑦ box 小验证（纯 Python，非论文数据）</h3>
+    <pre><code># 暴露概率 P=(1-p)^e[1-(1-p)^N]
+p=0.1, N=5  -> 36.9%        p=0.1, N=10 -> 58.6%
+N=5: p=0.05 -> 21.49%       p=0.1 -> 36.86%      p=0.2 -> 53.79%
+
+# 三项分解恒等式（B=1，L=10，K=1，A=2，v=0.30，δv=-0.12；一个 target 保留、一个被过滤）
+gF=0.120000  gM=0.360000  gM-gF=0.240000
+Δg_del=-0.060000  Δg_norm=+0.540000  Δg_ctx=-0.240000  sum=0.240000  误差 5.6e-17
+
+# WebShop T1 三个训练种子：4.60 + (39.8, 42.2, 35.8) -> (44.4, 46.8, 40.4)，均值 43.87
+# 平均降幅 22.3 -> 9.2 点，相对减少 58.7%</code></pre>
+    <p>
+      读法：(1) 单轮 10% 的遮罩概率在大历史下会被累积放大十倍量级，这解释了为什么 p=0.1 就能制造足够的降级训练信号；(2) 三项分解是恒等式，不是近似——用标量 toy 就能复现，S10/M10/C10 的差异纯粹来自哪些项存在；(3) 均值 43.87 与三个种子增益反推完全一致，说明论文 headline 数字不是挑种子挑出来的。
+    </p>
+
+    <h2>实践建议</h2>
+    <ul>
+      <li><strong>训练视图要覆盖部署视图</strong>：如果线上会做 compaction、按预算截断或摘要替换，训练时就该让模型见过这些形态；否则全观测再高的 TSR 也保不住。可用占位符遮罩作为统一代理，论文显示它能迁移到训练中未见的摘要 compression。</li>
+      <li><strong>遮输入时必须配一个 loss 闸门</strong>：只遮观测、不滤紧随回复，在 ScienceWorld 上反而全面掉分。最小实现是给每个 token 一个 retention flag <code>b·(1−m)</code>，比依赖识别模型便宜得多；代价是跨 turn 依赖会被误伤，论文自己也把它列为局限。</li>
+      <li><strong>遮罩概率不要贪大</strong>：p=0.2 在 WebShop T1 上比 p=0.1 低 23.6 点。遮罩在整个轨迹内持续生效，评估 p 时要按「历史深处某 token 的暴露概率」而不是「单条观测的遮罩概率」来算。</li>
+      <li><strong>离线数据增强也能做 RL 鲁棒性</strong>：本文不新增环境交互，只在更新阶段换条件。这对 rollout 昂贵、环境不可重置的 agent 场景特别有吸引力；但要注意它和真实在线失败（内容、时序、环境状态同时变化）仍有差距。</li>
+      <li><strong>评估要看「相对自身全观测的降幅」</strong>：只看绝对成功率会误判——DeepSearch-MH 上两者降幅只有 1.5 与 1.2 点，headroom 太小；ALFWorld 全观测触顶还会出现反例。论文用 105 个条件的配对降幅图，比逐表比较更有说服力。</li>
+      <li><strong>和上下文工程配合而非替代</strong>：训练侧让模型扛住缺历史，推理侧仍应做结构化 scope、缓存友好压缩（见 <a href="daily-2026-10-30-harness-spine.html">Spine</a>、<a href="daily-2026-10-22-harness-cache-engineering.html">Cache Engineering</a>）；今天 <a href="daily-2026-12-08-harness-underpar.html">UnderPar</a> 展示的是另一条「靠 append-only 前缀避免历史被改写」的思路。</li>
+      <li><strong>读数注意</strong>：除 WebShop 4B（三种子）与 DeepSearch-MH E30A（两种子）外都是单种子；9B 只跑了 WebShop；一次遮罩模式在整条轨迹内固定，不等于线上每次观测独立丢失。</li>
+    </ul>
+
+    <h2>思考题</h2>
+    <details>
+      <summary>1. 为什么 GRPO 的 clip 机制不能保证全观测学到的行为在降级上下文里保持？用跨视图内积说明。</summary>
+      <p>GRPO/PPO 的 clip 约束的是同一个上下文 c 下新旧策略的概率比 r=πθ(y|c)/πθold(y|c)，因此它控制的是「在同一视图里策略走了多远」。但降级视图上该目标的变化是 η·ψ_M<sup>⊤</sup>g_F + O(η²)：真正决定迁移的是全观测梯度 g_F 与降级视图 score ψ_M 的内积，clip 从不测这个量。论文实测暴露 token 上两视图梯度余弦只有 0.17–0.28（约 74°–80°），甚至给出共享参数下内积为负的构造性反例——此时全观测训练在降级视图上不进反退。VeilGRPO 用 Δg_ctx 直接补上这个方向。</p>
+    </details>
+    <details>
+      <summary>2. M10（只遮不滤）在 WebShop 大涨、在 ScienceWorld 八个条件全掉；C10 却两个环境都涨。解释这种环境差异。</summary>
+      <p>遮蔽制造了降级训练信号，但也把「紧跟被遮观测的回复」变成无证据的监督目标。WebShop 的任务结构里，很多后续动作只依赖当前页面/当前目标，旧观测被遮后仍有足够信息，所以纯遮罩带来的覆盖收益大于噪声；ScienceWorld 的多步实验中，动作与紧邻观测（反应结果、容器状态）强耦合，遮掉后继续强化对应回复等于奖励猜测，于是全面掉分。加上 next-response filtering 后，这一类高敏感目标被删掉（它们的 log-prob 掉 0.17–0.34 nat/token），信号保留、噪声去除，因此 C10 在 ScienceWorld 八个条件全部反超基线并比 M10 高 41.66–42.33 点。</p>
+    </details>
+    <details>
+      <summary>3. p=0.1 时每条观测只有 10% 概率被遮，为什么足够让长历史回复得到充分训练？</summary>
+      <p>因为遮罩模式在整条轨迹内固定、持续累积。某个 turn 的前缀里只要有一个更早的候选观测被遮，它就处在降级上下文：P=(1−p)^e[1−(1−p)^N]，p=0.1、N=5 时 36.9%，N=10 时 58.6%。三个 C10 训练运行里，27.20%–29.01% 的非零优势保留 target 实际落在降级上下文，而过滤只删掉 8.50%–9.66% 的 target。换句话说，10% 的「每观测概率」在高交互长度下自动放大成接近三分之一的「每 token 暴露率」，这就是 p=0.1 优于 0.05、也优于 0.2 的原因：后者删掉太多监督目标且上下文偏移过大。</p>
+    </details>
+    <details>
+      <summary>4. 论文说 Δg_ctx 更接近「带符号的蒸馏」而不是一致性正则。区别在哪？</summary>
+      <p>一致性正则通常写成固定正系数的 ‖π(y|c)−π(y|c̃)‖² 之类，它不管优势符号，一律把两个视图对齐，连负优势（坏动作）也要拉齐。这里 Δg_ctx=Σ_{K} λ_u^M A_u δv_u 里的 δv_u 是 score 差，权重是带符号的任务优势 A_u：正优势目标被推向在降级视图上更易出现，负优势目标被推得更难出现。它不是「两个视图要一样」，而是「用降级视图的表示执行同一个任务梯度」。这也解释了为什么它能保留任务信号而不是只做表示平滑。</p>
+    </details>
+    <details>
+      <summary>5. （开放题）如果要把它推广到线上真实的工具故障（内容、时序、环境状态同时变化），训练侧还需要补什么？</summary>
+      <p>论文的局限写得很清楚：更新时换视图用的是离线固定轨迹，线上故障会同时改变观测内容、返回时机和环境状态，而固定轨迹上的梯度分析不能替代在线交互评估。一个直接扩展是把遮罩从「占位符替换」升级为保真故障模型：延迟返回、乱序、部分字段损坏、幂等重试后的状态漂移，并在 rollout 时按一定比例真实注入，让优势本身反映故障下的回报；再保留一个更新阶段的视图增强分支覆盖罕见故障。另一个方向是把 next-response filtering 的「紧邻」近似换成显式的证据依赖（例如记录回复引用了哪几条观测的 span），避免误删跨 turn 依赖或漏掉跨 turn 的无证据回答。评估上应当同时报告全观测 TSR、降级 TSR 和配对差异，并明确种子数与区间。</p>
+    </details>
+
+    <h2>参考链接</h2>
+    <ul>
+      <li><a href="https://arxiv.org/abs/2612.05497" target="_blank" rel="noopener">arXiv:2612.05497 · VeilGRPO: Observation-Masked GRPO for Robust Multi-Turn LLM Agents（Sun, Xie, Yang, Luo, He, Ji, Zhang, Wei；Anker Innovations, Beijing）</a></li>
+      <li>相关：<a href="https://arxiv.org/abs/2402.03300" target="_blank" rel="noopener">GRPO / DeepSeekMath（arXiv:2402.03300）</a> · <a href="https://arxiv.org/abs/2207.01206" target="_blank" rel="noopener">WebShop（arXiv:2207.01206）</a> · <a href="https://arxiv.org/abs/2010.03768" target="_blank" rel="noopener">ALFWorld（arXiv:2010.03768）</a> · <a href="https://arxiv.org/abs/2203.07540" target="_blank" rel="noopener">ScienceWorld（arXiv:2203.07540）</a></li>
+      <li>站内：
+        <a href="daily-2026-12-08-harness-underpar.html">今日 Harness：UnderPar</a> ·
+        <a href="daily-2026-12-08-algo-alibi.html">今日算法：ALiBi</a> ·
+        <a href="daily-2026-12-07-frontline-grpo-critical-batch-size.html">GRPO 临界批量</a> ·
+        <a href="daily-2026-12-03-frontline-moe-rl-silencing.html">MoE RL 路由翻转</a> ·
+        <a href="daily-2026-12-04-frontline-tmin-reward-hacking.html">TMin 与 reward hacking</a> ·
+        <a href="daily-2026-10-27-harness-compact-bench.html">Compact-Bench</a> ·
+        <a href="daily-2026-12-01-harness-model-driven-context.html">模型自管上下文</a> ·
+        <a href="daily-2026-12-07-harness-sensitivity-audit.html">Harness 灵敏度审计</a> ·
+        <a href="daily-2026-09-04-algo-dapo.html">DAPO</a> ·
+        <a href="daily-2026-10-30-harness-spine.html">Spine</a> ·
+        <a href="daily-2026-10-22-harness-cache-engineering.html">Cache Engineering</a></li>
+    </ul>
+  </article>
+
+  <footer>
+    <p>© 2026 Xuanbo Guo · Built with ♥ and hosted on GitHub Pages</p>
+  </footer>
+
+  <script src="../assets/main.js"></script>
+</body>
+</html>
