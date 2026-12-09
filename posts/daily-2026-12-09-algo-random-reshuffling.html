@@ -1,0 +1,201 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>学习笔记｜Random Reshuffling 为什么比 SGD 快：把期望更新算子按置换的循环结构拆成配对收缩 H + 长环余项 C，步长 α≤1/(16√n+1) 时 ‖F‖≤‖Gⁿ‖，反例证明 Θ(n⁻¹ᐟ²) 是最优阶——把 COLT 2021 开问题的可用步长从 n⁻² 推到 n⁻¹ᐟ² · Xuanbo Guo</title>
+  <link rel="stylesheet" href="../assets/style.css" />
+</head>
+<body>
+  <nav class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="../index.html">Xuanbo&nbsp;Guo</a>
+      <div class="nav-links">
+        <a href="../index.html#blog">Blog</a>
+        <button id="theme-toggle" aria-label="切换主题">◐</button>
+      </div>
+    </div>
+  </nav>
+
+  <article class="post-body">
+    <a class="back-link" href="../index.html#blog">← 返回博客列表</a>
+    <h1>学习笔记｜Random Reshuffling 为什么比 SGD 快：把期望更新算子按置换的循环结构拆成配对收缩 H + 长环余项 C，步长 α≤1/(16√n+1) 时 ‖F‖≤‖Gⁿ‖，反例证明 Θ(n⁻¹ᐟ²) 是最优阶——把 COLT 2021 开问题的可用步长从 n⁻² 推到 n⁻¹ᐟ²</h1>
+    <p class="post-meta">2026-12-09 · 收藏夹：算法 · 学习笔记<br />
+      来源：Xingtu Liu（Department of Statistics and Data Science, University of California, Los Angeles）· <em>Why and When Does Random Reshuffling Beat SGD?</em>（<a href="https://arxiv.org/abs/2612.12053" target="_blank" rel="noopener">arXiv:2612.12053</a>，stat.ML，v1 2026-12-07）。
+      数字与定理均按原文；经典参照：Recht &amp; Ré（<a href="https://arxiv.org/abs/1202.4184" target="_blank" rel="noopener">arXiv:1202.4184</a>，非交换 AM–GM 猜想）、Yun/Sra/Jadbabaie（COLT 2021 开问题）、Peng 2026（<a href="https://arxiv.org/abs/2607.22620" target="_blank" rel="noopener">arXiv:2607.22620</a>，SS–RS–GD 不等式）、Gürbüzbalaban/Ozdaglar/Parrilo（Why RR beats SGD）、De Sa &amp; Shamir（Random reshuffling is not always better, NeurIPS 2020）。「box 小验证」为本文纯 Python 实算，非论文数据。
+      交叉：
+      <a href="daily-2026-10-07-algo-muon.html">Muon（SGD-momentum + Newton-Schulz）</a>、
+      <a href="daily-2026-12-07-frontline-grpo-critical-batch-size.html">GRPO 临界批量</a>、
+      <a href="daily-2026-12-09-frontline-close-the-loop.html">今日一线：单轮 RLVR 零结果</a>。</p>
+
+    <h2>背景与动机</h2>
+    <p>
+      有限和目标是机器学习的地基：<code>f(x)=1/n Σᵢ fᵢ(x)</code>。SGD 按<strong>有放回</strong>抽样；不带放回、每个 epoch 洗牌后每个样本恰好访问一次的做法叫 Random Reshuffling（RR）。经验上 RR 比 SGD 收敛快，但理论上它长期只是个 heuristic——凸平滑情形下的更快速率已被证明（Ahn et al.、Safran &amp; Shamir、Nagaraj et al.、Gürbüzbalaban et al. 等），而另一条线从<strong>非交换矩阵不等式</strong>切入，想解释更一般的机制。
+    </p>
+    <p>
+      本文从「比较期望更新算子的范数」入手：算子范数越小，收敛越快。它把 RR 的期望更新算子按<strong>置换的循环结构</strong>拆开，发现样本两两交互在所有阶上都贡献一个收缩项；这个收缩能否压过「长环」的余项，完全由步长决定。结果是把可用步长从 1/n² 提到 1/√n，并构造反例说明 1/√n 就是最优阶——顺带解决了 COLT 2021 开问题（Yun/Sra/Jadbabaie）里 RS–GD 不等式的最优步长尺度。
+    </p>
+
+    <h2>机制拆解</h2>
+    <h3>① 两个算子的定义与一个二阶恒等式</h3>
+    <p>
+      取 Aᵢ = I − αMᵢ（0⪯Mᵢ⪯I）。SGD 跑 n 步（与 RR 一个 epoch 的梯度次数相同）的期望更新是 Gⁿ，G = I − αM̄ = I − α/n·ΣᵢMᵢ；RR 一个 epoch 的期望更新是 F = 𝔼σ[Aσ(1)⋯Aσ(n)]。要证 RR 更快，就是在证 ‖F‖ ≤ ‖Gⁿ‖。
+    </p>
+    <p>
+      二阶分析先给出直觉。n=2 时，有放回给出 A²、AB、BA、B² 四个各 1/4 的乘积，无放回只有 AB、BA 各 1/2，于是
+    </p>
+    <pre><code>(A+B)²/4 − (AB+BA)/2 = (A−B)²/4 ⪰ 0     # 式 (1.1)：有放回的期望算子更大
+推广到 n 个矩阵：‖(1/n)Σ Aᵢ‖ⁿ  ?≥  ‖(1/n!)Σσ ∏ᵢ Aσ(i)‖   # 非交换 AM–GM 猜想 (1.2)
+n=2,3 成立；n≥5 一般失败；[Recht-Ré 2012] 的反例依赖奇异（秩亏）PSD 矩阵</code></pre>
+    <p>
+      定义矩阵方差 V<sub>M</sub> = Σᵢ(Mᵢ−M̄)² = Q−S²/n = 1/(2n) Σᵢⱼ(Mᵢ−Mⱼ)² ⪰ 0。对 α 在零处做泰勒展开，得到
+    </p>
+    <pre><code>F    = I − αS + (α²/2)(S²−Q) + O(α³)
+Gⁿ   = I − αS + α²(n−1)/(2n)·S² + O(α³)
+F−Gⁿ = −(α²/2)·V_M + O(α³)                  # 式 (1.6)</code></pre>
+    <p>
+      对一般光滑目标，同样的二阶结构表现为 Hessian–梯度交互：E[xₙ<sup>RR</sup>] − E[xₙ<sup>SGD</sup>] = −α²n/2·C<sub>Hg</sub>(x) + O(α³)，其中 C<sub>Hg</sub>=1/n Σᵢ(Hᵢ−H̄)(gᵢ−g)。二次目标下 C<sub>Hg</sub>=V<sub>M</sub>x/n，退化为式 (1.6)；一般目标下它是一个方向随 x 变化的向量，<strong>不保证指向下降方向</strong>——这正是只看二阶项不够的理由。
+    </p>
+    <p>
+      两条二阶线索来自同一个恒等式：对不同位置 r≠s，随机置换下 (σ(r),σ(s)) 在所有不同有序对上均匀分布，于是对任何双线性映射 ℬ 与零和序列 Uᵢ、Wᵢ，
+    </p>
+    <pre><code>Eσ ℬ(Uσ(r), Wσ(s)) = 1/[n(n−1)] Σᵢ≠ⱼ ℬ(Uᵢ,Wⱼ) = −1/[n(n−1)] Σᵢ ℬ(Uᵢ,Wᵢ)   # 式 (1.8)</code></pre>
+    <p>
+      它只用到双线性，所以对不交换的矩阵也成立。取 ℬ(U,W)=UW、Uᵢ=Wᵢ=Mᵢ−M̄ 得式 (1.6) 的 V<sub>M</sub>；取 Uᵢ=Hᵢ−H̄、Wᵢ=gᵢ−g 得式 (1.7) 的 C<sub>Hg</sub>。跨所有 (n 选 2) 个位置对求和、乘 α²，就恢复两个二阶差。
+    </p>
+
+    <h3>② 用筛法按置换循环重排，再拆成 H + C</h3>
+    <p>
+      本文的关键一步是不按阶截断，而是按<strong>交互模式</strong>重组整个级数。先把 F 写成对所有 k 个互异下标的有序乘积求和，再用筛法（sieve，Li &amp; Wan 2010）把「互异」指示函数写成置换 τ∈Sₖ 的符号和 1{互异}=Στ sgn(τ)∏ⱼ1{iⱼ=iτ(j)}，得到
+    </p>
+    <pre><code>F = Σ_{k≥0} (1/k!) Σ_{τ∈S_k} sgn(τ)·A_τ      # 式 (2.2)→(2.3)
+去掉 τ 的不动点后得到 derangement π ∈ D_m；把不动点重新插回的各个间隙求和定义为 cycle term J_π：
+J_π = Σ_{r₀,…,r_m≥0} W_π(r) / (m+r₀+…+r_m)!     # 式 (2.5)
+F = H + C
+H = e^S + Σ_{m≥2} Σ_{π∈P_m} sgn(π)·J_π          # P_m = 只含对换（2-环）的 derangement
+C = Σ_{m≥3} Σ_{π∈D_m\P_m} sgn(π)·J_π            # 至少一个长度≥3 的长环</code></pre>
+    <p>
+      直觉：<strong>H 收集了所有阶上的「纯配对」交互</strong>（位置 i 与 j 绑定到同一个样本、以各种阶次反复出现），C 是剩下的长环。3 阶的例子最清楚：S₃ 的六个置换给出 S³ − QS − SQ − ΣₐXₐSXₐ + 2ΣₐXₐ³，其中 sgn=(−1)<sup>k−c(τ)</sup>（c(τ) 是含不动点的环数）。
+    </p>
+
+    <h3>③ 收缩来自 Wick 公式：H 是高斯扰动的矩阵指数期望</h3>
+    <p>
+      Wick 公式（Isserlis 定理）说：中心高斯变量的 2r 阶矩等于所有配对上的协方差乘积之和——这正好和 H 里对换（pairing）的结构一一对应。令 ξ₁,…,ξₙ ~ N(0,1) 独立，Z<sub>ξ</sub>=ΣₐξₐXₐ，则
+    </p>
+    <pre><code>H = E_ξ[ e^{S + i Z_ξ} ] ,  ‖H‖ ≤ 1                     # 式 (2.4) 的高斯表示
+例：E[Z_ξ⁴] = Σ_{a,b}(X_a²X_b² + X_aX_bX_aX_b + X_aX_b²X_a)   # 四次矩 = 三种配对
+证明把高斯期望放进 Dyson 级数 (e^{S+iZ_ξ} 按 Δ_m 单纯形展开)，
+奇数项期望为 0，第 2r 项期望为 (−1)^r Σ_{π∈P_{2r}} J_π —— 恰好是 H 的定义。</code></pre>
+    <p>
+      这一步的意义是：不再被「高阶项随 n 增长」卡住，而是把各阶里能收缩的部分全收进 H，用一个与步长无关的范数界控制它。
+    </p>
+    <p>
+      标量例子把这一点讲透。取 n 为偶数，一半 xᵢ=c/√n、一半 xᵢ=−c/√n，则 S=0、Q=c²、Gⁿ=1，
+    </p>
+    <pre><code>F_n(c) = (1 − c²/n)^{n/2} → e^{−c²/2}  (n→∞, c fixed)
+二阶近似 1 − c²/2 在 c&gt;2 时绝对值 &gt; 1（c=4 时是 −7），但真值 0&lt;F_n(c)&lt;1
+H = E[e^{iZ_ξ}] = e^{−c²/2} = 1 − c²/2 + c⁴/8 − c⁶/48 + …
+C = F_n(c) − H = −c⁴/(4n)·e^{−c²/2} + O(n⁻²)   # 长环余项随 n 消失</code></pre>
+    <p>
+      也就是说，二阶截断丢掉了所有 ≥4 阶的项，而其中一部分在 n→∞ 时并不消失；按循环结构重排后，它们被 H 完整收集成 e<sup>−c²/2</sup> 的收缩，余项 C 才是真正的小量。
+    </p>
+
+    <h3>④ 什么时候 RR 赢：‖F‖≤‖Gⁿ‖ 的步长阈值</h3>
+    <p>
+      有收缩还不够：H 收缩得弱的方向上，C 必须足够小。论文用 Lemmas 3.2/3.3 量化这个平衡。归一化 ρ=‖G‖、X̃ᵢ=ρ⁻¹Aᵢ−I 后，S̃⪯0、δ=maxᵢ‖X̃ᵢ‖≤α/(1−α)、z=nδ²≤1/256，可得
+    </p>
+    <pre><code>vᵀ(I−F)v ≥ (1/16 − δz)·p + ( 1/[16(1+c)] − δ )·q ,   F ⪰ −I/255
+由于 c ≤ nδ，q 的系数在 δ(1+nδ) ≤ 1/16 时非负 → 步长需 ~1/√n
+Theorem 3.4: n≥2, (1−α)I ⪯ Aᵢ ⪯ I, 0 ≤ α ≤ 1/(16√n+1) ⟹ ‖F‖ ≤ ‖Gⁿ‖
+推论: ‖F^K‖ ≤ ‖G^{nK}‖ 对所有整数 K≥1 —— 充分步长不随 epoch 数缩小</code></pre>
+    <p>
+      这把 [21] 的 1/n² 一次性推进到 1/√n，而且对所有 K 成立（多 epoch 也不退化）。
+    </p>
+    <p>
+      <strong>1/√n 还能不能再大？不能。</strong>Theorem 3.5 构造反例：令 t<sub>n</sub>=√(n−1)·tan(π/n)、α<sub>n</sub><sup>fail</sup>=2t<sub>n</sub>/(1+t<sub>n</sub>)，存在 0⪯Mᵢ⪯I 使 Aᵢ=I−αMᵢ 正定、满足 (1−α)I⪯Aᵢ⪯I，但在 α=α<sub>n</sub><sup>fail</sup> 时 ‖F<sup>K</sup>‖&gt;‖G<sup>nK</sup>‖（对所有 K≥1）。失败来自一个负特征值方向：Re(1+i t<sub>n</sub>/√(n−1))ⁿ = −secⁿ(π/n) &lt; −1。这些 Mᵢ 是扰动的单纯形构造，条件数随 n 收敛到 1，回避了 Recht–Ré 反例依赖的奇异矩阵。
+    </p>
+    <table>
+      <thead><tr><th>界</th><th>表达式</th><th>含义</th></tr></thead>
+      <tbody>
+        <tr><td>充分步长（Thm 3.4）</td><td>α ≤ 1/(16√n+1)</td><td>此范围内 RR 的期望更新算子范数不大于 SGD</td></tr>
+        <tr><td>最优步长尺度（Thm 3.5）</td><td>1/(16√n+1) ≤ α*(n) ≤ (2π+o(1))/√n</td><td>α*(n)=Θ(n⁻¹ᐟ²)，阶不能再改进</td></tr>
+        <tr><td>反例步长</td><td>α<sub>n</sub><sup>fail</sup> = 2t<sub>n</sub>/(1+t<sub>n</sub>) ~ 2π/√n</td><td>t<sub>n</sub>=√(n−1)tan(π/n)，正定矩阵、条件数→1</td></tr>
+      </tbody>
+    </table>
+
+    <h3>⑤ 数值实验：交叉点趋近 p = 1/2</h3>
+    <p>
+      附录 B 在 ℝⁿ 上取有限和二次目标 f(x)=1/n Σᵢ½xᵀHᵢx，Hᵢ=ρI+(½−ρ)(eeᵀ+vᵢvᵢᵀ)−½(evᵢᵀ+vᵢeᵀ)、ρ=0.05、e=1/√n、vᵢ=(neᵢ−1)/√(n(n−1))。每个 Hᵢ 的特征值是 0、1、ρ（ρ 重数 n−2），共享最优 x*=0，条件数 (2μ)<sup>−1</sup>&lt;10。两法从 x₀=e 出发、跑 n 次分量梯度、无迭代平均，步长 α=0.9·n<sup>−p</sup>，p∈[0.2,1]、n∈{10²,10³,10⁴,10⁵,10⁶}。图 2 比较 E[f(x<sub>n</sub><sup>RR</sup>)−f*]/E[f(x<sub>n</sub><sup>SGD</sup>)−f*]：大步长时 RR 更差，步长减小后 RR 反超，交叉点随 n 增大趋近 p=1/2。作者明确说明：这个实验比的是期望损失，定理比的是期望迭代算子的最坏情况范数，两者相关但不等价。
+    </p>
+
+    <h3>⑥ box 小验证：在 box 上复算三个关键恒等式</h3>
+    <pre><code># 纯 Python，seed 20261209，无 numpy；输出为本文实算，非论文数据
+C1 n=2 恒等式 (A+B)²/4 − (AB+BA)/2 = (A−B)²/4：
+   A=0.3,B=0.7 -> lhs=0.040000, rhs=0.040000, |diff|=1.39e-17
+C2 矩阵方差 V_M = Q − S²/n = Σ(xᵢ−mean)²：
+   x=[0.1,0.4,0.2,0.9,0.05] -> 0.478000 vs 0.478000, diff=0
+C3 标量例 n=10000, F_n(c)=(1−c²/n)^{n/2} 与 e^{−c²/2}、二阶近似：
+   c=1: F=0.606515, e^{−0.5}=0.606531, 1−c²/2=0.500
+   c=2: F=0.135281, e^{−2}=0.135335, 1−c²/2=−1.000   ← 二阶近似已翻负
+   c=3: F=0.011087, e^{−4.5}=0.011109, 1−c²/2=−3.500
+   c=4: F=0.000333, e^{−8}=0.000335, 1−c²/2=−7.000
+C4 α* 上下界随 n 的比值（上界/下界）：
+   n=100: lo=6.211e-03, hi=6.283e-01, ratio=101.2
+   n=10000: lo=6.246e-04, hi=6.283e-02, ratio=100.6
+   n=1e6: lo=6.250e-05, hi=6.283e-03, ratio=100.5
+C5 α_lo·√n -> 1/16：0.0621 / 0.0625 / 0.0625（n=100/1e4/1e6）</code></pre>
+    <p>
+      读法：(1) C1/C2 直接核对式 (1.1) 与式 (1.5)，前者是「无放回期望算子更小」的起点，后者是它推广到 n 个矩阵时的二阶差；(2) C3 是整篇文章最直观的一张表——二阶近似在 c≥2 时符号都翻了，而真值与高斯收缩 e<sup>−c²/2</sup> 严丝合缝，说明「按阶截断」会丢掉在大 n 下不消失的收缩；(3) C4 说明上下界只差一个约 100 的常数倍（1/(16√n) vs 2π/√n，比值≈32π），所以 Θ(n⁻¹ᐟ²) 的「阶」是紧的、常数不是；(4) C5 核对下界确实是 1/16·n⁻¹ᐟ²。box 只验证代数与量级，不是对定理的证明或数值实验复现。
+    </p>
+
+    <h2>实践建议</h2>
+    <ul>
+      <li><strong>默认洗牌，别有放回抽样</strong>：在同样 n 次梯度评估下，RR 的期望更新算子在 α≤1/(16√n+1) 时不大於 SGD；这不是只在凸二次 toy 上成立，而是算子范数的比较，对多 epoch 也保持。</li>
+      <li><strong>但别把步长开太大</strong>：α~2π/√n 时存在正定、条件数接近 1 的反例让 RR 反劣。大步长 + 高度异质（V<sub>M</sub> 大）的分量是危险区；小步长下 V<sub>M</sub> 带来的收缩才稳定占优。</li>
+      <li><strong>看方差，不只是看「随机性」</strong>：式 (1.6) 说 RR 的收益来自 −α²/2·V<sub>M</sub>，即分量之间的异质性。所有分量梯度几乎一样时，RR 和 SGD 本就差不多；异质性越强、步长落在安全区，RR 的收缩越明显。</li>
+      <li><strong>与训练大规模模型的现实对照</strong>：真实训练常是「大 batch + 少量 epoch + 学习率 warmup/decay」，与这里的固定步长、有限和设定不同；理论给的是方向与最优阶，不是直接照抄的 α 数值。把 n 理解成「每个 epoch 的样本数」而不是「总样本数」更贴近实践。</li>
+      <li><strong>配合 moiré 系列</strong>：<a href="daily-2026-10-07-algo-muon.html">Muon</a> 讨论的是更新的方向与正交化，本文讨论的是样本的访问顺序；两者正交，可以叠加——先决定「按什么顺序看样本」，再决定「梯度怎么变换」。</li>
+    </ul>
+
+    <h2>思考题</h2>
+    <details>
+      <summary>1. 为什么 n=2 的恒等式 (A+B)²/4 − (AB+BA)/2 = (A−B)²/4 ⪰ 0 不能推广到所有 n？缺口的本质是什么？</summary>
+      <p>n=2 时无放回只有 AB、BA 两个乘积，差恰好是一个平方。推广到 n 需要矩阵 AM–GM 不等式 ‖(1/n)ΣAᵢ‖ⁿ ≥ ‖(1/n!)Σσ∏Aσ(i)‖——它对 n=2,3 成立，但 n≥5 一般失败（Lai &amp; Lim 2010）。反例依赖秩亏的 PSD 矩阵，说明「配对收缩」不等于「任意矩阵都收缩」。本文的本质推进是：不把差当成单一的高阶余项，而是按置换的循环类型分解——配对项（2-环）在所有阶上通过 Wick 公式合成一个收缩 H=e^{S+iZ_ξ} 的期望，长环项 C 单独控制；收缩与余项的平衡给出步长条件。换句话说，缺口来自把低阶直觉硬套到高阶，而循环结构才是贯穿所有阶的正确组织方式。</p>
+    </details>
+    <details>
+      <summary>2. H = E_ξ[e^{S+iZ_ξ}] 为什么与「配对」结构对应？Wick 公式在这里扮演什么角色？</summary>
+      <p>H 的定义（式 2.4）是对所有阶里「只含对换（+不动点）」的置换项 J_π 求和。Wick 公式把中心高斯的 2r 阶矩写成所有配对上的协方差乘积之和，而每个配对恰好约束两个位置取同一个样本标签——这正是 2-环 π=(ab) 的约束。取 Z_ξ=ΣξᵢXᵢ，E[Z_ξ^{2r}] 展开后就是 Σ_{a,b}(...)=Σ_{π∈P_{2r}}J_π 的形式；奇数阶矩为 0，所以 E[e^{iZ_ξ}] 只留下偶数项，和 H 的配对和一一对应。放进 Dyson 级数后，H 成为 e^{S+iZ_ξ} 的高斯期望，从而可以用半群/能量估计证明 ‖H‖≤1，且不依赖把级数截断到低阶。</p>
+    </details>
+    <details>
+      <summary>3. 标量例子里 c=4 时二阶近似 1−c²/2=−7，但真值 F_n≈3.3e−4。这个反差说明什么？</summary>
+      <p>说明「按阶截断」在高阶项累积时会给出完全错误的结论。xᵢ=±c/√n 时每个 xᵢ→0，但 n 个相乘后二阶以上的项并不消失：(1−c²/n)^{n/2}→e^{−c²/2}，一个严格小于 1 的正数。二阶近似 1−c²/2 在 c&gt;2 时翻负、绝对值超过 1，会让人误判 RR 的更新算子「爆炸」。按循环结构重排后，所有这些高阶配对项被 H=e^{−c²/2} 完整收集，余项 C=F_n−H=−c⁴/(4n)e^{−c²/2}+O(n⁻²) 随 n 消失。这正是本文方法论的核心：不是把高阶项丢掉，而是找到它们在结构上归属的那一类。</p>
+    </details>
+    <details>
+      <summary>4. Theorem 3.4 的充分步长 α≤1/(16√n+1) 与 Theorem 3.5 的反例 α~2π/√n 相差约 32π 倍。「阶最优」和「常数最优」的区别在这里意味着什么？</summary>
+      <p>两个界都是 Θ(n⁻¹ᐟ²)：充分条件说「小于 c₁/√n 一定赢」，反例说「大于 c₂/√n 可能输」，c₁=1/16、c₂≈2π，中间 [c₁,c₂] 这段是完全可能出现的灰色地带——本文没有声称它精确。box 里算出的比值约 100（因为上界含 2π 而非 2），说明常数还有很大收紧空间；但「阶」已经无法改进：不可能把充分步长推到 1/n（比 n⁻¹ᐟ² 更小）还声称最优，因为 n⁻² 已经是旧结果，而反例明确长度为 n⁻¹ᐟ²。实务上这意味着：理论的实用价值在于告诉你「步长随样本数应按 n⁻¹ᐟ² 缩放，而不是 1/n 或常数」，具体常数要靠实验标定。</p>
+    </details>
+    <details>
+      <summary>5. 实验比的是期望损失比，定理比的是算子范数比。为什么作者要强调两者不等价？这对我们读理论论文有什么提醒？</summary>
+      <p>算子范数比较是 worst-case、对任意初始向量都成立（且对所有 K 个 epoch 保持），是更强的保证；期望损失比是在特定二次目标族、特定初始化 x₀=e、特定步长 α=0.9n⁻ᵖ 上的平均表现。两者在图 2 里呈现相同的 p→1/2 交叉趋势，但一个不能用另一个代替——比如损失比可能因为目标谱结构而更早或更晚交叉。作者主动声明这一点，避免把数值实验包装成「直接验证定理」。读理论论文时的提醒：看清楚定理的量词（哪个空间、什么范数、对谁取期望、是否 worst-case），再看实验是否在同一量词下；趋势相似不等于验证，尤其是当定理的结论比实验强得多时。</p>
+    </details>
+
+    <h2>参考链接</h2>
+    <ul>
+      <li><a href="https://arxiv.org/abs/2612.12053" target="_blank" rel="noopener">arXiv:2612.12053 · Why and When Does Random Reshuffling Beat SGD?（Xingtu Liu, UCLA）</a></li>
+      <li><a href="https://arxiv.org/abs/1202.4184" target="_blank" rel="noopener">arXiv:1202.4184 · Recht &amp; Ré：非交换 AM–GM 不等式（猜想、案例与后果）</a> · <a href="https://arxiv.org/abs/2607.22620" target="_blank" rel="noopener">arXiv:2607.22620 · A Resolution of the SS–RS–GD Inequalities（Peng 2026）</a></li>
+      <li><a href="https://arxiv.org/abs/2101.12176" target="_blank" rel="noopener">arXiv:2101.12176 · On the Origin of Implicit Regularization in SGD</a> · <a href="https://arxiv.org/abs/2301.11235" target="_blank" rel="noopener">arXiv:2301.11235 · Handbook of Convergence Theorems for (Stochastic) Gradient Methods</a></li>
+      <li>站内：
+        <a href="daily-2026-10-07-algo-muon.html">Muon</a> ·
+        <a href="daily-2026-12-07-frontline-grpo-critical-batch-size.html">GRPO 临界批量</a> ·
+        <a href="daily-2026-12-09-frontline-close-the-loop.html">今日一线：When the Loop Closes</a> ·
+        <a href="daily-2026-12-09-harness-delegation-livelock.html">今日 Harness：delegation livelock</a></li>
+    </ul>
+  </article>
+
+  <footer>
+    <p>© 2026 Xuanbo Guo · Built with ♥ and hosted on GitHub Pages</p>
+  </footer>
+
+  <script src="../assets/main.js"></script>
+</body>
+</html>

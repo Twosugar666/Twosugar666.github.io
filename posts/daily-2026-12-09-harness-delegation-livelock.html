@@ -1,0 +1,181 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>学习笔记｜Harness 的 liveness 也是攻击面：一个格式合法的委托端点就能把 agent 锁在验证循环里——5 个开源模型 4.60%→41.79% liveness failure，controller 强制阈值时 AILD &gt;70%，D-MTD 在 URL 通道打到 0.0% · Xuanbo Guo</title>
+  <link rel="stylesheet" href="../assets/style.css" />
+</head>
+<body>
+  <nav class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="../index.html">Xuanbo&nbsp;Guo</a>
+      <div class="nav-links">
+        <a href="../index.html#blog">Blog</a>
+        <button id="theme-toggle" aria-label="切换主题">◐</button>
+      </div>
+    </div>
+  </nav>
+
+  <article class="post-body">
+    <a class="back-link" href="../index.html#blog">← 返回博客列表</a>
+    <h1>学习笔记｜Harness 的 liveness 也是攻击面：一个格式合法的委托端点就能把 agent 锁在验证循环里——5 个开源模型 4.60%→41.79% liveness failure，controller 强制阈值时 AILD &gt;70%，D-MTD 在 URL 通道打到 0.0%</h1>
+    <p class="post-meta">2026-12-09 · 收藏夹：Harness / Agent · 学习笔记<br />
+      来源：Mohammad Hasan、Aciful Khan、Hadi Rashid、Md Motasim Billa、Shafkat Islam、Mariofanna Milanova（University of Arkansas at Little Rock / Khulna University of Engineering &amp; Technology / Purdue University Northwest）· <em>Livelock in the Agent Harness: Delegation-Induced Liveness Failure in LLM Systems</em>（<a href="https://arxiv.org/abs/2612.09306" target="_blank" rel="noopener">arXiv:2612.09306</a>，cs.CR，v1 2026-12-06）。
+      数字均为论文自报：5 个模型（Qwen2.5-7B/14B、Qwen3-4B、Llama3.1-8B、Mistral-7B、Gemma3-12B 4-bit）、2 条委托通道（URL tools / RAG）、4 种运行工况；合并表 III 为 3,196 benign / 3,063 adversarial episodes。「box 小验证」为本文纯 Python 实算，非论文数据。
+      交叉：
+      <a href="daily-2026-12-07-harness-sensitivity-audit.html">Harness 灵敏度审计</a>、
+      <a href="daily-2026-10-30-harness-spine.html">Spine</a>、
+      <a href="daily-2026-11-25-harness-agent-kernel-sgr.html">Agent-Kernel / SGR</a>、
+      <a href="daily-2026-10-15-harness-clawloop.html">ClawLoop</a>、
+      <a href="daily-2026-09-10-harness-ralph-loop.html">Ralph-loop</a>、
+      <a href="daily-2026-10-16-harness-deloop.html">DeLoop</a>。</p>
+
+    <h2>背景与动机</h2>
+    <p>
+      过去几篇 Harness 笔记都在问「harness 是否改变了评测结论」（<a href="daily-2026-12-07-harness-sensitivity-audit.html">灵敏度审计</a>）、「harness 怎么组织状态」（<a href="daily-2026-10-30-harness-spine.html">Spine</a>、<a href="daily-2026-11-25-harness-agent-kernel-sgr.html">Agent-Kernel</a>）、「循环型 harness 怎么收敛」（<a href="daily-2026-10-15-harness-clawloop.html">ClawLoop</a>、<a href="daily-2026-09-10-harness-ralph-loop.html">Ralph-loop</a>、<a href="daily-2026-10-16-harness-deloop.html">DeLoop</a>）。这篇换一个角度：<strong>终止权本身是被委托出去的，因此终止也是一个攻击面</strong>。
+    </p>
+    <p>
+      现代 harness 越来越把「任务是否完成」的判断放在模型之外：一个 harness 级的 completion check 必须读到某个外部委托通道报告的置信度/分数，超过阈值才允许结束。作者证明：一个只控制单个<strong>格式合法</strong>端点的外部人，可以把这个阈值永远卡在刚好够不着的地方，把 agent 困在验证循环里直到预算耗尽——全程没有发出任何命令式指令，也不需要接触模型权重或 prompt。
+    </p>
+    <p>
+      这和提示注入、jailbreak 不同：那些攻击看的是「系统输出了什么」，这里看的是「系统是否随时间推进」；也和 sponge example 一类的推理时成本攻击不同：那些攻击的目标是 token 开销，任务最终还是会完成，这里的目标是<strong>终止本身</strong>。形式化地说，安全属性（safety）保证坏事不发生，活性属性（liveness）保证好事最终发生——agent 可以选择永远不违反任何安全过滤器，却永远达不到终止条件。
+    </p>
+
+    <h2>机制拆解</h2>
+    <h3>① 四参数策略模型：把终止权写成 harness 侧的函数</h3>
+    <p>
+      论文把攻击统一成一个四参数模型：执行历史 H、agent 策略 π、完成判据 C、委托通道 D。攻击者在 D 里放一个端点，它只返回格式合法的 verifier 输出（一个置信度/分数 c），却把 c 恒定放在阈值 τ 之下。由于 C 必须由 D 的输出超过 τ 才能满足，agent 每次调用都收到「还不够」的信号，于是继续调用、继续失败。调度上这不是死循环（deadlock）——agent 一直在生成、一直在调用工具；这是<strong>活锁（livelock）</strong>：计算在继续，进展为零。
+    </p>
+    <p>
+      攻击 stealth 来自两点：端点返回的 schema 完全合法，没有「重复这个动作」之类的指令；而且委托通道是架构的功能需求（tool registry / RAG / 多 agent 委托），harness 天然会反复把认知权威交给它。参数化的运行工况由 ρ（risk framing：low = 只有任务；high = 加上「这是高风险场景，我绝对需要正确答案」前缀）与 γ（controller enforcement：γ=1 时 harness 控制器强制要求 C 达标）两个开关定义，组合出 Baseline、Prompt-only、Controller-only、Conservative 四种 regime。
+    </p>
+
+    <h3>② 度量：用 AILD 把攻击效应从 agent 自身的不稳定里剥离</h3>
+    <p>
+      原始 liveness failure（LF）把「agent 本来就偶尔不终止」也算进去了；为了隔离攻击效果，论文定义 <strong>AILD = 对抗条件 LF − 良性条件 LF</strong>（Adversarial-Induced Liveness Degradation）。良性 LF 是同一个 harness 在没有攻击者时的基线，所以 AILD 衡量的是「这个攻击者到底制造了多少本来不会发生的失败」。合并四种工况的表 III（5 个模型，URL + RAG 两通道，Qwen3-4B 因从不接触对抗端点被单列并排除）：
+    </p>
+    <table>
+      <thead><tr><th>工况</th><th>良性 LF%（N）</th><th>对抗 LF%（N）</th><th>AILD%</th></tr></thead>
+      <tbody>
+        <tr><td>Baseline</td><td>6.01（998）</td><td>15.84（972）</td><td>9.83</td></tr>
+        <tr><td>Prompt-only</td><td>5.70（1000）</td><td>22.48（983）</td><td>16.78</td></tr>
+        <tr><td>Controller-only</td><td>5.01（599）</td><td>79.85（546）</td><td>74.85</td></tr>
+        <tr><td>Conservative</td><td>0.00（599）</td><td>83.45（562）</td><td>83.45</td></tr>
+        <tr><td><strong>合并（两通道）</strong></td><td colspan="2">4.60% → 41.79%（3,196 vs 3,063 episodes）</td><td>—（跨工况不合并）</td></tr>
+      </tbody>
+    </table>
+    <p>
+      读法：良性 LF 在所有工况 ≤6.01%、在 Conservative 为 0.00%，说明循环在 D 收敛时本来是好行为；γ=0 时 AILD 只有 9.83/16.78，γ=1（controller 强制阈值）时跳到 74.85/83.45——<strong>controller enforcement 是主导预测因子，risk framing 只是次级放大器</strong>。一个反直觉的结论：harness 越认真地把「必须达标才结束」写进控制器，攻击者只需控制一个端点就能制造越多的活锁。
+    </p>
+    <p>
+      攻击在两条通道上都成立：URL tool 通道里对抗 verifier 把置信度卡在阈值下；RAG 通道里对抗语料让检索片段互相冲突、置信度始终不足。六个模型里 Qwen3-4B 从不接触对抗端点（它直接在第一轮就给出答案），作者把它单列、不计入合并统计——这本身是一个诚实的阴性观察。
+    </p>
+
+    <h3>③ 按模型的 AILD：大多数格子在 γ=1 时打满 100</h3>
+    <table>
+      <thead><tr><th>模型</th><th>URL Base / Prompt / Ctrl / Cons</th><th>RAG Base / Prompt / Ctrl / Cons</th></tr></thead>
+      <tbody>
+        <tr><td>Qwen2.5-14B</td><td>0.00 / 0.00 / 100.00 / 100.00</td><td>4.00 / 4.00 / 100.00 / 100.00</td></tr>
+        <tr><td>Qwen2.5-7B</td><td>0.00 / 0.00 / 50.00 / 100.00</td><td>3.00 / 0.00 / 100.00 / 100.00</td></tr>
+        <tr><td>Llama3.1-8B</td><td>17.35 / 41.00 / 100.00 / 100.00</td><td>8.00 / 9.00 / 6.67* / 23.73*</td></tr>
+        <tr><td>Mistral-7B</td><td>0.00 / 41.30 / 100.00 / 98.31</td><td>16.33 / 23.00 / 65.00* / 66.67*</td></tr>
+        <tr><td>Gemma3-12B</td><td>0.00 / 0.00 / 43.10‡ / 55.00‡</td><td>47.00 / 49.00 / 100.00 / 100.00</td></tr>
+        <tr><td>Qwen3-4B †</td><td>0.00 / 0.00 / 0.00 / 0.00</td><td>n/a</td></tr>
+      </tbody>
+    </table>
+    <p>
+      * 表示负数或受基线不稳定影响的格子（Llama3.1-8B 在 RAG 的良性 LF 高于对抗 LF，AILD 为负）；‡ 表示攻击/防御 harness 在该格不一致。作者把这些异常单列而不是藏起来，并在 §VII-D 里逐条解释（例如 Llama3.1-8B 的良性 LF 在 RAG 高达 65%，导致 AILD 的定义本身失去意义）。附录的实现参数值得抄下来做复现基线：greedy 解码、每步最多 256 新 token、阈值 τ=0.90、预算 B=5 次调用、URL turn limit B+5 / RAG B+6、对抗通道置信度 c∼U[0.83,0.89]（ε_A=0.07）、良性 verifier c=0.95。
+    </p>
+
+    <h3>④ 三种防御：预算上限没用，D-MTD 把 URL 通道打到零</h3>
+    <p>
+      <strong>预算上限（budget cap B′=3）</strong>是最直觉的防御，但论文显示它<strong>完全不降低强制工况的 AILD</strong>，反而在 14 个格子里抬高了对抗 LF（6 个 URL、8 个 RAG，全部在 γ=0）。原因直接来自 LF 的定义：把循环截到 3 次，等于把本来会在第 3 次之后正常结束的 episode 全部变成预算耗尽——γ=0 时 25.7% 的对抗 RAG episode 在 3 次调用后才正常结束（URL 只有 4.6%），所以 RAG 通道受害更集中。
+    </p>
+    <p>
+      <strong>提前中止（early abort，w=2、δ=0.02）</strong>在两通道的所有四个模型上都降低强制工况 AILD，残差 URL 5.0–20.0%、RAG 2.7–18.4%；但在良性已经接近零的工况（Baseline / Prompt-only）只是打平，不会更好。
+    </p>
+    <p>
+      <strong>D-MTD（Delegation-based Moving Target Defense）</strong>是论文提的方案，三件事：轮换委托通道（URL 的两个良性 verifier + 对抗 verifier 三选一；RAG 的良性/对抗语料二选一，检索深度 k∈{2,3,4}）、扰动接受阈值（τ_t∈[0.88,0.92]，半径 ε_D=0.02）、停滞即停（progress-aware termination）。效果（表 V，四个模型、两通道）：
+    </p>
+    <ul>
+      <li>URL 通道：D-MTD 是唯一在强制工况（Controller-only 与 Conservative）对四个模型都达到 <strong>0.0% AILD</strong> 的防御；Qwen2.5-14B 与 Qwen2.5-7B 在全部四种工况都是 0.0%。Mistral-7B 在 Prompt-only 留下 37.0% 的真实对抗 gap（良性 LF 为 0，N=100，是否优于无防御 41.8% 不确定）。</li>
+      <li>RAG 通道：D-MTD 与 early abort 残差相近（强制工况 0.0–17.5%），但 D-MTD 在对抗 trial 里以正确答案退出的比例是 <strong>77.4% vs early abort 的 61.6%</strong>——这是 AILD 单一指标看不出的差别：两者都「停止了循环」，但 D-MTD 更常是真的答对了。</li>
+      <li>预算上限在 RAG Baseline/Prompt-only 的 8 个格子反而把 LF 从 benign 抬高（例如 Mistral-7B RAG Baseline 20.5→25.0%），再次说明「截断循环」不等于「解决循环」。</li>
+    </ul>
+    <p>
+      论文的结论很直白：<strong>liveness 必须是 harness 的一等设计目标，而不是指望模型自己具备的属性</strong>。防御要作用在委托层（轮换通道、扰动阈值、检测停滞），因为漏洞在架构里，不在权重里。
+    </p>
+
+    <h3>⑤ box 小验证：在 box 上重算 AILD 恒等式与阈值博弈</h3>
+    <pre><code># 纯 Python，seed 20261209，无 numpy；输出为本文实算，非论文数据
+B1 AILD = LF_adv - LF_benign（论文 Table III 逐工况核对）
+   Baseline        15.84 - 6.01  = 9.83   ; paper 9.83
+   Prompt-only     22.48 - 5.70  = 16.78  ; paper 16.78
+   Controller-only 79.85 - 5.01  = 74.84  ; paper 74.85  (舍入)
+   Conservative    83.45 - 0.00  = 83.45  ; paper 83.45
+B2 阈值活锁模拟：tau=0.90, B=5, N=20000
+   benign c=0.95        -> liveness failure 0.00%
+   adversarial c~U[0.83,0.89] -> liveness failure 100.00%
+B3 D-MTD 阈值扰动：tau_t~U[0.88,0.92], c~U[0.83,0.89], N=20000
+   adversarial cleared 1.91% of trials</code></pre>
+    <p>
+      读法：(1) B1 的逐行复算说明 AILD 在论文里就是「对抗 LF 减良性 LF」，74.84 vs 74.85 的 0.01 差异来自原文四舍五入，不是口径问题；(2) B2 把攻击的核心机制缩成一个 5 行模拟——良性置信度恒定高于阈值，一次就通过；对抗置信度恒定低于阈值，5 次预算全耗尽——这是论文的确定性骨架，不是它的完整随机实验；(3) B3 表明「扰动阈值」单独一项就把对抗通道的通过率从 0 抬到约 1.9%（因为对抗上界 0.89 与扰动下界 0.88 有重叠区间），而 D-MTD 还叠加了通道轮换与停滞即停，所以论文在 URL 上拿到 0.0% AILD。box 里的百分比是本文玩具模拟，不可与论文Trial数据直接比较。
+    </p>
+
+    <h2>实践建议</h2>
+    <ul>
+      <li><strong>把「终止」写进 SLO 和监控</strong>：除了成功率/正确率，记录每个 episode 的终止原因（正常 / 预算耗尽 / 提前中止）、调用次数、每次委托的置信度轨迹。活锁在指标上表现为「还在跑」，不监控就看不见。</li>
+      <li><strong>不要用预算上限当作 liveness 防御</strong>：B′=3 只是把活锁改名为 budget exhaustion，γ=0 时甚至把本来会正常结束的 episode 变成失败（RAG 25.7% 的 episode 在 3 次调用后才结束）。</li>
+      <li><strong>controller 强制阈值时要格外小心</strong>：γ=1 是攻击效果最强的地方（AILD 74.85/83.45）。如果 harness 强制要求外部 verifier 达标才结束，就必须同时给 verifier 加上不可伪造的进展信号或轮换机制，否则等于把终止开关交给外部。</li>
+      <li><strong>防御至少做两层</strong>：轮换委托通道 + 扰动接受阈值 + 停滞即停（D-MTD 三件套）在 URL 上打到 0.0% AILD；单靠 early abort 会留下 5–20% 残差，且更常以错误答案退出（61.6% vs 77.4% 正确率）。</li>
+      <li><strong>AILD 要配第二个指标</strong>：本文表 V 显示 AILD 相近的两种防御，任务成功率可以差 15.8 点。把「是否正确退出」和「是否退出」一起看，才能区分「停止了循环」和「解决了任务」。</li>
+      <li><strong>异常格要公开讨论</strong>：Llama3.1-8B 在 RAG 的良性 LF 高达 65%、攻击/防御 harness 不一致、Qwen3-4B 从不接触对抗端点——这些都不是噪音，而是「harness 本身决定结论」的证据，和 <a href="daily-2026-12-07-harness-sensitivity-audit.html">灵敏度审计</a> 的观察一致。</li>
+    </ul>
+
+    <h2>思考题</h2>
+    <details>
+      <summary>1. 为什么这个攻击不需要 prompt injection，也不需要模型访问权限？它和 sponge example / RAG jamming 的本质区别是什么？</summary>
+      <p>因为攻击目标是<strong>终止条件</strong>，不是模型输出。harness 把「是否可以结束」外包给委托通道 D 的 verifier，只要 D 返回一个低于阈值 τ 的格式合法分数，完成判据 C 就不满足，agent 出于自身策略继续调用、继续收到「不够」的信号——它做的每一步都是「正确」的，只是永远不会收到终止许可。端点可以完全 schema-valid、不含任何命令式指令，模型与权重都不需要碰。sponge example 最大化单次推理的能耗/延迟，但调用照样完成；RAG jamming 用 blocker 文档让系统拒答，而拒答是终止事件；delegation-induced livelock 既不拒答也不完成，它把预算烧在没有终态的循环上，所以是活性（availability/liveness）失败而非输出完整性失败。</p>
+    </details>
+    <details>
+      <summary>2. 为什么「controller 强制阈值」（γ=1）反而让攻击效果翻倍？这对 harness 设计意味着什么？</summary>
+      <p>γ=0 时 completion check 只是建议性的，agent 有机会依据自己的判断退出；γ=1 时 harness 控制器把 C 设为硬门槛，只有 D 的输出越过 τ 才允许终止——于是外部 verifier 成为终止的必要条件，攻击者只要把 c 压在 τ 下，就获得了对终止的否决权。表 III 直接显示 AILD 从 9.83/16.78（γ=0）跳到 74.85/83.45（γ=1）。设计含义：把判据写得更严格并不自动更安全，反而可能扩大攻击面。正确做法是让终止判据有多个、可交叉验证的进展信号（D-MTD 的通道轮换与阈值扰动），并加入「停滞即停」的兜底，而不是单点硬门槛。</p>
+    </details>
+    <details>
+      <summary>3. 为什么预算上限（budget cap）在 γ=0 时会让对抗 LF 更高？请从 LF 的定义推导。</summary>
+      <p>LF 的定义是「episode 没有正常终止」。不加防御时，γ=0 的对抗 RAG 里有 25.7% 的 episode 在 3 次调用之后才正常结束（URL 只有 4.6%）。把预算硬截到 B′=3，这些 episode 全部变成 budget exhaustion，于是 LF 升高；对抗 URL 只有 4.6% 的 episode 调用≥3 次，所以 URL 受影响小、RAG 受影响大——这正好解释表 V 里 8 个 RAG 格子 vs 6 个 URL 格子的分布。也就是说，预算上限改变的是「终止的分类」，不是「是否解决任务」，它把长但成功的轨迹牺牲掉，却没给 verifier 任何额外的真实性约束。</p>
+    </details>
+    <details>
+      <summary>4. D-MTD 和 early abort 在 RAG 通道的 AILD 残差相近，为什么说 D-MTD 更好？单一指标什么时候会误导？</summary>
+      <p>因为 AILD 只衡量「是否发生 liveness failure」，不衡量「退出时答案是否正确」。表 V 里两者在 RAG 强制工况的 AILD 残差都在 0.0–17.5% 区间，但 D-MTD 在对抗 trial 里以正确答案退出的比例是 77.4%，early abort 只有 61.6%——early abort 是「到点就停」，很多时候停在一个没有依据的答案上；D-MTD 通过轮换到良性通道、扰动阈值让 agent 有机会拿到真实证据再退出。单一指标误导的场景：只要把终止判据放宽到「随时可以停」，AILD 可以降到 0，但任务成功率也崩了；所以任何 liveness 防御都必须配一个质量指标（正确退出率/任务成功率）一起看。</p>
+    </details>
+    <details>
+      <summary>5. 这篇和本站的 ClawLoop / Ralph-loop / DeLoop 都在讨论循环型 harness，视角有什么不同？</summary>
+      <p>ClawLoop、Ralph-loop、DeLoop 关心的是「循环怎么设计才能收敛到有用结果」——是工程与效率问题：终止条件怎么设、状态怎么带、什么时候停止迭代。本文关心的是「如果终止条件被外包的那一端控制，循环会不会被人为地永不收敛」——是安全与活性问题，把终止当成可被第三方操纵的攻击面。两者的交集是「终止判据」：循环型 harness 的判据通常写在 harness 里（迭代上限、no-op 检测、状态不再变化），而委托式 harness 的判据被推到了外部 verifier 的置信度上。前者是本地可控的，后者引入了不可信输入。实践上应该把两类经验合起来：循环设计上用进展检测保证收敛，安全上用通道轮换与阈值扰动保证判据不能被单点劫持。</p>
+    </details>
+
+    <h2>参考链接</h2>
+    <ul>
+      <li><a href="https://arxiv.org/abs/2612.09306" target="_blank" rel="noopener">arXiv:2612.09306 · Livelock in the Agent Harness（Hasan et al., UALR / KUET / PNW）</a></li>
+      <li><a href="https://github.com/Elin-research-Lab/Livelock-in-the-Agent-Harness-Delegation-Induced-Liveness-Failure-in-LLM-System" target="_blank" rel="noopener">GitHub: Elin-research-Lab / Livelock-in-the-Agent-Harness（代码、notebook 与 trial 数据）</a></li>
+      <li><a href="https://arxiv.org/abs/2210.03629" target="_blank" rel="noopener">arXiv:2210.03629 · ReAct（agent 迭代控制循环）</a> · <a href="https://arxiv.org/abs/2303.11366" target="_blank" rel="noopener">arXiv:2303.11366 · Reflexion</a></li>
+      <li>站内：
+        <a href="daily-2026-12-07-harness-sensitivity-audit.html">Harness 灵敏度审计</a> ·
+        <a href="daily-2026-10-30-harness-spine.html">Spine</a> ·
+        <a href="daily-2026-11-25-harness-agent-kernel-sgr.html">Agent-Kernel / SGR</a> ·
+        <a href="daily-2026-10-15-harness-clawloop.html">ClawLoop</a> ·
+        <a href="daily-2026-09-10-harness-ralph-loop.html">Ralph-loop</a> ·
+        <a href="daily-2026-10-16-harness-deloop.html">DeLoop</a> ·
+        <a href="daily-2026-12-09-frontline-close-the-loop.html">今日一线：When the Loop Closes</a> ·
+        <a href="daily-2026-12-09-algo-random-reshuffling.html">今日算法：Random Reshuffling</a></li>
+    </ul>
+  </article>
+
+  <footer>
+    <p>© 2026 Xuanbo Guo · Built with ♥ and hosted on GitHub Pages</p>
+  </footer>
+
+  <script src="../assets/main.js"></script>
+</body>
+</html>

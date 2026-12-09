@@ -1,0 +1,201 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>一线追踪｜单轮 RLVR 七种写法全军覆没，把工具循环搬进 rollout 才修好：2B 小 agent 4.3%→58.7%、grounded final 3.7%→56.0%，48/52 的点数在 step 25 前就拿到 · Xuanbo Guo</title>
+  <link rel="stylesheet" href="../assets/style.css" />
+</head>
+<body>
+  <nav class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="../index.html">Xuanbo&nbsp;Guo</a>
+      <div class="nav-links">
+        <a href="../index.html#blog">Blog</a>
+        <button id="theme-toggle" aria-label="切换主题">◐</button>
+      </div>
+    </div>
+  </nav>
+
+  <article class="post-body">
+    <a class="back-link" href="../index.html#blog">← 返回博客列表</a>
+    <h1>一线追踪｜单轮 RLVR 七种写法全军覆没，把工具循环搬进 rollout 才修好：2B 小 agent 4.3%→58.7%、grounded final 3.7%→56.0%，48/52 的点数在 step 25 前就拿到</h1>
+    <p class="post-meta">2026-12-09 · 收藏夹：RL / Agent · 一线追踪<br />
+      来源：Ajitabh Kumar（IntelCast，Mumbai, India）· <em>When the Loop Closes: Diagnosing and Repairing RLVR for Small Tool-Use Agents</em>（<a href="https://arxiv.org/abs/2612.11854" target="_blank" rel="noopener">arXiv:2612.11854</a>，cs.LG，v1 2026-12-07；SLMs for Agentic Systems Workshop，Paris 2026）。
+      数字均为论文自报：Qwen-3.5-2B/4B/9B + LoRA r=32，1,671 条 SFT 轨迹；FinAgent-Eval-100（n=100、四难度层、temp 0.2）；RLVR 六项可验证奖励、G=4、100 步、有效 batch 8、μ=1；每格 3 个评估种子， McNemar 为合并精确检验。「box 小验证」为本文在 box 上的纯 Python 实算，非论文数据。
+      交叉：
+      <a href="daily-2026-12-07-frontline-grpo-critical-batch-size.html">GRPO 临界批量</a>、
+      <a href="daily-2026-12-08-frontline-veilgrpo.html">VeilGRPO</a>、
+      <a href="daily-2026-12-04-frontline-tmin-reward-hacking.html">TMin 与 reward hacking</a>、
+      <a href="daily-2026-09-16-algo-grpo.html">GRPO 笔记</a>、
+      <a href="daily-2026-09-04-algo-dapo.html">DAPO</a>、
+      <a href="daily-2026-10-27-harness-compact-bench.html">Compact-Bench</a>、
+      <a href="daily-2026-11-30-harness-vsft.html">vSFT</a>。</p>
+
+    <h2>背景与动机</h2>
+    <p>
+      小模型正在被当作 agent 系统的执行层：便宜、能本地跑、足以完成流水线上那些范围很窄的工具调用子任务。主流后训练配方是从数学推理搬来的——先在蒸馏出的专家轨迹上做 SFT，再做可验证奖励强化学习（RLVR），GRPO 一族目标函数在数学场景里确实能磨出更利的 CoT，于是一堆变体被提出，声称在 token、序列、chunk、多目标等不同粒度上更好。
+    </p>
+    <p>
+      这篇论文在一个真实金融工具调用环境里把这个假设从头测了一遍，结论很不客气：<strong>在受控条件下，七种单轮 RLVR 目标，没有一种能把小 agent 的评测表现推过它的 SFT 初始化（超出种子噪声）</strong>。更关键的是，作者没有停在「无效」这个结论，而是用训练遥测给出了机制解释，并据此做出一个可证伪的修复：让 rollout 阶段真的执行工具循环。
+    </p>
+    <p>
+      这和本站的 <a href="daily-2026-12-07-frontline-grpo-critical-batch-size.html">GRPO 临界批量</a> 形成互补：那篇优化的是同视图下的梯度噪声（prompt 维 vs rollout 维），本文处理的是<strong>目标函数根本看不到评测里那些失败模式</strong>。和 <a href="daily-2026-12-08-frontline-veilgrpo.html">VeilGRPO</a> 也不同——那篇是训练时扰动上下文视图，本篇是改变 rollout 的时序结构。
+    </p>
+
+    <h2>机制拆解</h2>
+    <h3>① 实验系统：一个把「没调用工具就收尾」当成功的评分器</h3>
+    <p>
+      任务来自真实金融分析域：价格序列上的组合计算、技术指标、公司基本面、预测与网络检索。每个任务以多轮对话呈现，模型在 <code>&lt;think&gt;</code> 之后可以发出 XML 工具调用 <code>&lt;call:name&gt;{json}&lt;/call&gt;</code>，环境执行六个本地 skill 之一并返回观测，直到模型给出最终答案或交互终止。
+    </p>
+    <p>
+      主指标 <strong>TrueAnswer</strong> 有一个反直觉的定义：最终回复里<strong>不含工具调用起始标签</strong>的比例——也就是「循环是否闭合」，而不是答案对错。因此每个 headline 数字都另配一个冻结的<strong>数值 grounding</strong> 评分器：最终答案里断言的每个数都必须是对工具载荷中观测到的数的回显或简单算术（1% 容差）。作者特别说明：早一版 harness 把截断误计为完成，虚高了几十个点，所以这里所有数字都用从原始轨迹确定性重算的修正评分器。
+    </p>
+    <p>
+      SFT 阶段：Qwen-3.5-2B / 4B / 9B 三个底座，LoRA r=32，在 1,671 条清洗过的多教师轨迹上训练（中位数约 13.6K token，32K 上下文分块交叉熵，单张 96GB 卡）。RLVR 阶段在冻结的 SFT checkpoint 上做，奖励是六项可验证奖励的加权和：
+    </p>
+    <pre><code>R_total = R_fmt + 2·R_tool + R_num + 2·R_prm + 2·R_intg + 2·R_hyg
+  R_fmt  : think / call 结构
+  R_tool : 注册表成员与 payload schema
+  R_num  : 非有限 / 越界数值惩罚
+  R_prm  : 轻量步级过程启发式
+  R_intg : 未闭合工具调用、空轮惩罚
+  R_hyg  : 单条 rollout 内重复加载 skill 惩罚
+rollout temperature 0.7, group size G=4, 100 steps, effective batch 8, μ=1 (fully on-policy)</code></pre>
+    <p>
+      七个目标都是 TRL GRPOTrainer 上的一个配置开关：token 级 GRPO（含 DAPO 默认）、序列级几何平均比 GSPO（裁剪带 ε=3×10⁻⁴、ε_high=4×10⁻⁴）、length-unbiased 的 LUSPO、整段 completion chunk 的 Chunk-IS、group-expectation 重加权的 GEPO、order-statistic 前缀 min-gating 的 Ω-Pure、以及 GDPO 的解耦多目标归一化。所有 run 共享相同 prompt、奖励栈、checkpoint、优化器与硬件。
+    </p>
+
+    <h3>② 先做规模研究：2B 以下有硬性「流程地板」，4B 与 9B 持平</h3>
+    <table>
+      <thead><tr><th>模型 / 阶段</th><th>TrueAnswer</th><th>turn-cap</th><th>未闭合失败</th><th>服务条件</th></tr></thead>
+      <tbody>
+        <tr><td>Qwen-3.5-2B SFT</td><td>4.3% ± 1.5（4/3/6，n=3）</td><td>86–90 / 100</td><td>—</td><td>全部修正</td></tr>
+        <tr><td>Qwen-3.5-4B SFT</td><td>39.3% ± 2.5（37–42，n=3）</td><td>24–31</td><td>约 28–33</td><td>仅 skill 修正 †</td></tr>
+        <tr><td>Qwen-3.5-4B SFT</td><td>53.7 ± 6.5（54/47/60，n=3）</td><td>—</td><td>—</td><td>全部修正</td></tr>
+        <tr><td>Qwen-3.5-9B SFT</td><td>39.0%</td><td>—</td><td>—</td><td>仅 skill 修正 †</td></tr>
+        <tr><td>Qwen-3.5-9B SFT</td><td>56.0%（n=1）</td><td>29</td><td>—</td><td>全部修正</td></tr>
+      </tbody>
+    </table>
+    <p>
+      三个发现。<strong>(1) 2B 以下有硬流程地板</strong>：2B agent 几乎什么都完不成，87/100 条轨迹耗尽轮数预算，70.9% 的 skill 调用是对已激活 skill 的冗余重载——它把预算烧在自己做不到的状态跟踪上。<strong>(2) 4B 与 9B 质量持平</strong>：同条件下（两个 39% 行、都处于 skill 已修但语句仍故障的服务期）p=1.0；修正后 9B 的 56.0% 与 4B 的三种子格合并检验也是 +13/−12、p=1.0。token 级拟合随规模单调上升（92.2%→93.3%→93.6%），但「把工具循环跑到终点」的能力没有。<strong>(3) 健康锚点格自身有 13 点散布</strong>：4B 三个种子跨 47–60%，这个单格方差就足以盖过不少被当作算法胜利的效果——所以下文所有结论都建立在多种子格 + 合并配对检验上。
+    </p>
+
+    <h3>③ 七种写法，一个零结果</h3>
+    <table>
+      <thead><tr><th>目标（Qwen-3.5-4B 锚点）</th><th>均值 TrueAnswer</th><th>合并精确 McNemar</th></tr></thead>
+      <tbody>
+        <tr><td>SFT 锚点（无 RL）</td><td>53.7</td><td>—</td></tr>
+        <tr><td>LUSPO</td><td>54.3</td><td>p = .89</td></tr>
+        <tr><td>token 级 GRPO</td><td>53.3</td><td>p = 1.00</td></tr>
+        <tr><td>Ω-Pure</td><td>52.7</td><td>p = .80</td></tr>
+        <tr><td>GDPO</td><td>51.7</td><td>p = .52</td></tr>
+        <tr><td>GEPO / Chunk-IS / GSPO</td><td>52.5 / 51.0 / 50.0</td><td>p = .58 / .14 / .04 †</td></tr>
+      </tbody>
+    </table>
+    <p>
+      † GSPO 的名义显著（低于锚点）在 Bonferroni 校正（×7）后不成立，只作方向性解读。所有三分格 p ∈ [.52, 1.0]，没有一个超过初始化。论文给出三条结构性机制：
+    </p>
+    <ul>
+      <li><strong>On-policy 退化</strong>：μ=1 时每个重要性比恒等于 1，token-GRPO、GSPO、chunk-IS、LUSPO 全部退化为同一个信号的常数重缩放，裁剪永不激活；IS 侧变体在表底，符合「完全 on-policy 时无法区分、只能往下扰动」的代数预测。</li>
+      <li><strong>奖励方差塌缩</strong>：约 step 60 起，几乎所有 rollout 组在每个 run 上奖励都相同（frac_reward_zero_std → 0.85–1.0），组归一化优势消失，梯度静默，优化问题在预算花完前就被耗尽——而 loss 曲线上看不见。</li>
+      <li><strong>失败模式不可见</strong>：主导评测的失败是跨轮行为（合法调用耗尽预算、上下文压力下的截断调用），单轮 rollout 里根本不出现，完整性奖励通道从第一步起就是惰性的。</li>
+    </ul>
+    <p>
+      作者还做了一个<strong>方差注入分离实验</strong>直接测机制 (ii)：把 rollout 温度抬到 0.9、有效 batch 提到 16，熵在 3 倍长的时窗上维持高 35%，checkpoint 评估 53.0%——对锚点与默认都是零结果（p≈.89）。<strong>瓶颈是信息，不是探索或算力</strong>。
+    </p>
+
+    <h3>④ 修复：让 rollout 执行工具循环</h3>
+    <p>
+      诊断给出一个可证伪预测：如果单轮 RLVR 失败是因为目标看不到轨迹级失败类，那么给奖励直接访问整条轨迹的机会（训练时在 rollout 中执行工具循环），就应该恰好修好那些它瞎掉的失败类。实验的唯一变化就是让 policy 在训练时进入循环内行动（skill 在生成中途执行、观测追加、≤8 轮），其余锚点、奖励栈、harness、评分器全不变。100 步、2,205 条 prompt 池（与 1,671 条 SFT 语料和 100 条 benchmark 均不相交，约 36% prompt 被访问、无 replay）、LoRA r=32/α=64、batch 8×4、每臂 3 种子。
+    </p>
+    <pre><code># 2B 锚点修复结果（FinAgent-Eval-100，temp 0.2，三评估种子，合并精确 McNemar）
+arm                        TrueAnswer  cells        grounded  vs anchor p
+2B SFT (no RL)             4.3         4/3/6        3.7       —
+2B + outcome GRPO          58.7        56/61/59     56.0      4.5e-129   (+503/-14)
+2B + turn-level credit     53.7        54/53/54     49.7      3.6e-115
+2B + LUSPO                 55.3        57/49/60     53.3      &lt; 1e-15
+2B + Ω-Pure                57.3        56/60/56     53.7      1.2e-129
+4B SFT (reference)         53.7        54/47/60     52.0      参考行</code></pre>
+    <p>
+      修复是真实且巨大的：outcome GRPO 把崩塌的 2B 从 4.3% 抬到 58.7%（合并 +503/−14，p=4.5×10⁻¹²⁹），冗余重载从 70.9% 降到 1–7%，turn 预算耗尽从 86–90/100 降到 18–27。每个种子配对单独都显著（+55/−3、+59/−1、+55/−2，全部 p≤2.3×10⁻¹³）。这也不是「不答对只闭合循环」：grounded final 从 3.7% 升到 56.0%（每臂 90–98% 的 final 有载荷可追溯）。训练好的 2B 在统计上追平 4B SFT 锚点（53.7%）和它的单轮 GRPO（53.3%），用一半参数拿到大模型Sibling的表现。更多 SFT 解释不了这个增益：对齐的 SFT 控制跑到 1.0/1.44/2.0 epoch 后是 4.3/4.0/3.0%（全部 p=1.0），2× 训练后仍是 74% 冗余重载、89/100 turn-cap。
+    </p>
+    <p>
+      <strong>收益落在饱和前窗口</strong>：4.0%→52.0% 在 step 25（p&lt;10⁻¹⁵），step 50 到 64%，step 75/100 回落到 59%/56%（step25 vs step100：p=.54）。52 个点里的 48 个落在优势尚非零的窗口；饱和后评估持平，微弱的峰后下滑符合 KL 锚点下的零梯度漂移。<strong>信用分配是次要的</strong>：turn 级信用 53.7% vs 58.7%，三个种子方向一致（+41/−26）但不显著（p=.086）——结构正确性上的结果奖励饱和后，逐轮信息基本冗余，约束从「信用放哪」变成「奖励有没有信息量」。
+    </p>
+
+    <h3>⑤ 两次「基础设施伪装」：算法信号其实是被污染的评测</h3>
+    <p>
+      论文专门记了两起：在 trace 取证前，两者都各自挪动了 10–14 个点。<strong>事件 1（运行时 skill 文档污染）</strong>：一个更大的Sibling比小的差很多（34% vs 51%，配对 p≈.01），失败集中在畸形闭合标签 <code>&lt;/call:skillname&gt;</code>（训练语料里没有）。取证发现内部文档重写在示例里教了这个写法，而模仿是尺度反向的——最大的模型最忠实地抄了、中的基本抵抗、小的完全没反应；改两行文档，表观回退消失。<strong>事件 2（单次评测内的后端故障）</strong>：锚点格跨天漂移几十点，同一文件里前面的轨迹满是 backend error、后面干净；逐轨迹错误计数把断点定位到上游 API 路径迁移，废弃的请求形式返回空 payload。修复前后逐任务配对是 +64/−21。
+    </p>
+    <p>
+      这两个环境效应（±10–14 点，p≈3×10⁻⁶）比单轮 sweep 里每一个「算法 vs 锚点」的差距都大一个数量级；只有 §4 的多轮修复超过它们。作者据此提了一套报告协议：环境指纹（每 run 的 backend-error 观测数）、严格的完成分类法、多种子合并、精确 McNemar——少于 10 点的效果不合并就不解读。
+    </p>
+
+    <h3>⑥ box 小验证：在 box 上重算关键恒等式</h3>
+    <pre><code># 纯 Python，seed 20261209，无 numpy；输出为本文实算，非论文数据
+A1 mu=1 ratios = [1.0]*8  -> 所有裁剪目标系数全为 1（on-policy 退化的代数原因）
+A2 frac_reward_zero_std 线性爬坡到 step60=1.00（模拟论文 0.85~1.0 的塌缩形状）
+A3 McNemar exact +503/-14 -> p = 4.488e-129   （论文 4.5e-129，完全对上数量级与数值）
+A4 TrueAnswer 4.3->58.7 = +54.4pp ; grounded 3.7->56.0 = +52.3pp
+A5 step25 gain +48pp / final +52pp -> 48/52 = 92.3% 在饱和前拿到</code></pre>
+    <p>
+      读法：(1) A3 的精确二项 McNemar 复算给出 4.488×10⁻¹²⁹，与论文正文的 4.5×10⁻¹²⁹ 逐位吻合，说明合并 +503/−14 与 p 值口径一致；(2) A1/A2 只是把两条机制做成可运行的玩具，A2 的线性爬坡是示意、不是论文的实测曲线；(3) A5 的 92.3% 来自论文的 48/52，而「4.0→52.0」用图 1 的 step25 值（比表 3 的 4.3 锚点略低，是不同测点）。这套验证的价值在于：把一个「七种写法全零」的阴性结果，拆成可逐项核对的代数与统计量。
+    </p>
+
+    <h2>实践建议</h2>
+    <ul>
+      <li><strong>先看 rollout 里有没有评测失败的模式</strong>：如果线上失败是跨轮的（重复加载、预算耗尽、截断调用），而训练 rollout 是单轮的，那再花哨的 ratio 粒度也不会让奖励看到这些失败——把循环搬进 rollout 是前提，不是调参。</li>
+      <li><strong>μ=1 时别指望 IS 变体创造差异</strong>：完全 on-policy 下 token/sequence/chunk/LUSPO 都是同一个信号的重缩放，裁剪不激活；要区分就得真正 off-policy（多次更新、回放旧轨迹），并承担偏离带来的方差。</li>
+      <li><strong>给 loss 曲线配一个「梯度是否还活着」的遥测</strong>：奖励零方差组的比例、熵、重要性比的分布都应该进 dashboard。本文在 step 60 就没梯度了，但训练跑了 100 步——没有遥测就会把「已耗尽」误当「还在学」。</li>
+      <li><strong>把 13 点 spanned 当作效果下限</strong>：健康锚点三个种子跨 47–60%。任何小于单格散布的「提升」都不该写进结论；用合并精确 McNemar + Bonferroni，而不是看单次均值。</li>
+      <li><strong>给评测上环境指纹</strong>：每 run 记录后端错误数、 skill 文档版本、路由路径，并按轨迹配对对比。两次「基础设施伪装」各 10–14 点，足以伪造一篇论文的 headline。</li>
+      <li><strong>追平不等于同尺寸因果</strong>：本文的 2B 多轮修复与 4B 单轮锚点是跨尺寸对比（没有 4B 多轮臂、也没有 2B 单轮的非平凡臂）；结论是「修好了 2B 的崩塌」，不是「2B 普遍优于 4B」。</li>
+    </ul>
+
+    <h2>思考题</h2>
+    <details>
+      <summary>1. 为什么 μ=1 时七种 ratio 粒度都退化成「同一个信号的常数重缩放」？要打破这个退化，最少要改什么？</summary>
+      <p>μ=1 表示策略更新前后完全相同（fully on-policy）， importance ratio π_new(a|s)/π_old(a|s) ≡ 1，与按 token、序列几何平均、chunk 还是多目标归一化怎么构造无关——所有变体看到的数据都是 1，裁剪区间从来不会被触发，于是每个目标都只是在同一个 policy gradient 上乘一个常数。要打破它必须让 π_new ≠ π_old：要么做多次更新 iterations（μ&gt;1），要么用回放的旧轨迹（off-policy），要么显式注入多样性（本文的温度 0.9 + batch 16 实验）。但本文证明光注入方差不够——熵高了 35%、梯度活得更久，结果仍是 53.0% 对锚点 53.7%：ratio 的退化只是表层，真正的问题是 rollout 里没有评测失败的模式。</p>
+    </details>
+    <details>
+      <summary>2. TrueAnswer 定义为「最终回复没有工具调用标签」而不是「答案正确」，这个指标到底测了什么？为什么要配一个 grounding 评分器？</summary>
+      <p>TrueAnswer 测的是<strong>循环闭合</strong>（loop closure）：agent 是否摆脱了「一直调用工具直到预算耗尽」的病理状态，而不是它是否答对。这是针对 2B 的主要失败模式（87/100 turn-cap、70.9% 冗余重载）设计的。但只看闭合会被钻空子：模型可以不再调用工具，直接吐一个凭空的答案。所以每个 headline 都配了冻结的数值 grounding 评分器，要求最终答案里的每个数都是工具载荷里出现过的数的回显或简单算术（1% 容差）。本文里两者同步上升（4.3→58.7 与 3.7→56.0，每臂 90–98% 的 final grounded），说明模型是「拿到了可追溯的数才停」，而不是「学会闭嘴」。grounding 是必要非充分条件：它给幻觉数值设上界，但不保证算术本身正确。</p>
+    </details>
+    <details>
+      <summary>3. 为什么说方差注入的零结果证明瓶颈是「信息」而不是「探索」？这个论证的边界在哪？</summary>
+      <p>方差注入实验把 rollout 温度从 0.7 抬到 0.9、有效 batch 从 8 抬到 16，熵在 3 倍长的时窗上维持高 35%——探索强度确实上去了，梯度活跃窗口也按预测延长了。如果瓶颈是探索不足，结果該动；但 checkpoint 评估 53.0%，与锚点（53.7%）和默认单轮 GRPO（53.3%）都无差异（p≈.89）。所以瓶颈不是「没找到不同的轨迹」，而是「这些轨迹里根本没有评测里导致失败的模式」——单轮 rollout 里既没有跨轮预算耗尽，也没有上下文压力下的截断调用，奖励对它们先天失明。边界：这只否证了「在当前单轮 rollout 结构上加大随机性」这一条路径；它不能排除更复杂的探索策略（例如让 rollout 见到更长的上下文后再判断），也不能推广到失败模式本来就出现在单轮内的任务。</p>
+    </details>
+    <details>
+      <summary>4. 48/52 的点数在 step 25 前拿到、之后评估持平甚至略降，这对 RL 训练预算的实务含义是什么？</summary>
+      <p>含义是「训练预算不等于有效预算」：奖励组内方差在 step 60 就塌到 0.85–1.0，实际有梯度的窗口更短——48/52 的点数在 step 25 前就落地，step 25 到 100 只多了 4 点，且末段从 64% 回落到 56%（p=.54，与峰不显著不同，符合 KL 锚点下的零梯度漂移）。实务上应该 (1) 把「奖励零方差比例」当作早停信号，而不是固定跑满 step 数；(2) 在饱和前做 checkpoint 选择与回归测试，别默认最后一步最好；(3) 把省下来的算力用于在 rollout 里引入更有信息量的结构（如多轮执行），而不是在同一批看不见失败的轨迹上多跑 75 步。本文的证据是：真正带来增益的是 rollout 结构的变化，而不是步数。</p>
+    </details>
+    <details>
+      <summary>5. 两次「基础设施伪装」各挪动 10–14 点，比所有算法效应都大。这对我们读其它 agent RL 论文有什么警告？</summary>
+      <p>警告有三层。第一，<strong>环境就是实验装置</strong>：skill 文档里的示例、后端 API 的请求形式、tool schema 的闭合约定都是「隐形的训练数据」，改两行文档就能让大模型的表观能力回退 17 点，而且模仿效应是尺度反向的——模型越大越忠实地抄进上下文里的错误范例。第二，<strong>聚合统计会掩盖断点</strong>：后端故障发生在单次评测文件内部（前段坏、后段好），只看均值只会看到锚点跨天漂移几十点；逐轨迹错误计数（本文的 environment fingerprint）才把它定位出来。第三，<strong>报告协议要内建</strong>：每个 headline 附带评估种子数、环境指纹、与同条件锚点的精确 McNemar；小于 10 点的效果不合并就不解读。没有这些，任何「算法胜利」都可能是伪装——这也是为什么作者把取证协议列为贡献之一，而不是当作脚注。</p>
+    </details>
+
+    <h2>参考链接</h2>
+    <ul>
+      <li><a href="https://arxiv.org/abs/2612.11854" target="_blank" rel="noopener">arXiv:2612.11854 · When the Loop Closes: Diagnosing and Repairing RLVR for Small Tool-Use Agents（Ajitabh Kumar, IntelCast）</a></li>
+      <li><a href="https://arxiv.org/abs/2402.03300" target="_blank" rel="noopener">arXiv:2402.03300 · DeepSeekMath / GRPO（GRPO 原始方法）</a> · <a href="https://arxiv.org/abs/2503.14476" target="_blank" rel="noopener">arXiv:2503.14476 · DAPO</a></li>
+      <li>站内：
+        <a href="daily-2026-12-07-frontline-grpo-critical-batch-size.html">GRPO 临界批量</a> ·
+        <a href="daily-2026-12-08-frontline-veilgrpo.html">VeilGRPO</a> ·
+        <a href="daily-2026-12-04-frontline-tmin-reward-hacking.html">TMin 与 reward hacking</a> ·
+        <a href="daily-2026-09-16-algo-grpo.html">GRPO 笔记</a> ·
+        <a href="daily-2026-09-04-algo-dapo.html">DAPO</a> ·
+        <a href="daily-2026-10-27-harness-compact-bench.html">Compact-Bench</a> ·
+        <a href="daily-2026-11-30-harness-vsft.html">vSFT</a> ·
+        <a href="daily-2026-12-09-harness-delegation-livelock.html">今日 Harness：delegation livelock</a> ·
+        <a href="daily-2026-12-09-algo-random-reshuffling.html">今日算法：Random Reshuffling</a></li>
+    </ul>
+  </article>
+
+  <footer>
+    <p>© 2026 Xuanbo Guo · Built with ♥ and hosted on GitHub Pages</p>
+  </footer>
+
+  <script src="../assets/main.js"></script>
+</body>
+</html>
