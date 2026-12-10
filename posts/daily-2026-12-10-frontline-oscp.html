@@ -1,0 +1,179 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>一线追踪｜成功轨迹里的「有序状态变化」就是免费监督：OSCP 给 agent RL 加多步状态演化预测，ALFWorld 75.1%→84.6%、WebShop 68.1%→73.9%，ScienceWorld 达标少收 40.6% rollout · Xuanbo Guo</title>
+  <link rel="stylesheet" href="../assets/style.css" />
+</head>
+<body>
+  <nav class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="../index.html">Xuanbo&nbsp;Guo</a>
+      <div class="nav-links">
+        <a href="../index.html#blog">Blog</a>
+        <button id="theme-toggle" aria-label="切换主题">◐</button>
+      </div>
+    </div>
+  </nav>
+
+  <article class="post-body">
+    <a class="back-link" href="../index.html#blog">← 返回博客列表</a>
+    <h1>一线追踪｜成功轨迹里的「有序状态变化」就是免费监督：OSCP 给 agent RL 加多步状态演化预测，ALFWorld 75.1%→84.6%、WebShop 68.1%→73.9%，ScienceWorld 达标少收 40.6% rollout</h1>
+    <p class="post-meta">2026-12-10 · 收藏夹：RL / Agent · 一线追踪<br />
+      来源：Yaoyin Zhang、Chongjun Tu（StepFun + 复旦大学）、Zhibo Wang、Wei Cheng、Shuang Li、Gang Yu（StepFun）、Difan Zou（香港大学）· <em>OSCP: Ordered State-Change Prediction for Reinforcement Learning of Agents</em>（<a href="https://arxiv.org/abs/2612.13675" target="_blank" rel="noopener">arXiv:2612.13675</a>，cs.AI，v1 2026-12-08；<a href="https://zyy182.github.io/OSCP/" target="_blank" rel="noopener">项目页</a> / <a href="https://github.com/zyy182/OSCP" target="_blank" rel="noopener">代码</a>）。
+      数字均为论文自报：Qwen2.5-7B-Instruct 与 Qwen3-8B，ALFWorld 134 个未见任务、ScienceWorld 200 题、WebShop，主结果三次独立训练取均值（附录 S3 给 ± std）；辅助损失权重 λ=0.01。下文「box 小验证」为本文在 box 上的纯 Python 实算，非论文数据。
+      交叉：
+      <a href="daily-2026-12-09-frontline-close-the-loop.html">When the Loop Closes</a>、
+      <a href="daily-2026-12-08-frontline-veilgrpo.html">VeilGRPO</a>、
+      <a href="daily-2026-12-07-frontline-grpo-critical-batch-size.html">GRPO 临界批量</a>、
+      <a href="daily-2026-09-16-algo-grpo.html">GRPO 笔记</a>、
+      <a href="daily-2026-10-27-harness-compact-bench.html">Compact-Bench</a>。</p>
+
+    <h2>背景与动机</h2>
+    <p>
+      给基础模型 agent 做 RL，最贵的东西不是 GPU，是环境交互。一条 rollout 走二十步，最终只拿到一个「成功 / 失败」的标量奖励；中间哪些动作真正改变了任务状态、哪些只是把同一个事实反复确认了一遍，GRPO 这类组相对目标看不见。于是出现了一整条「辅助环境预测」支线：让策略顺带预测下一步观测，把环境反馈也变成监督信号。
+    </p>
+    <p>
+      论文指出这类目标有两个结构性缺陷。第一，<strong>下一步观测里大部分内容与目标无关</strong>：WebShop 的产品页混着促销、导航、选项，环境返回的文本只有很小一段是「加入购物车成功」。第二，<strong>它只看一步转移</strong>：在 ALFWorld 的放置任务里，预测「打开容器后的观测」完全不告诉你「把物体放进去、再关上容器」这两步后来发生了什么。把目标扩成「未来每一步的完整状态快照」也不行——连续快照高度重叠，不变的事实会被反复抄进目标，真正的变化只占损失的一小部分。
+    </p>
+    <p>
+      OSCP 的回答很直接：既然成功轨迹里本来就有环境提供的结构化状态，那就只抽<strong>任务相关的状态变化</strong>，按发生的时间排成一个序列，从当前步一直排到成功终止，用它当辅助预测目标。它和本站的 <a href="daily-2026-12-09-frontline-close-the-loop.html">When the Loop Closes</a> 是同一个大问题的两面：那篇说「rollout 里要出现评测里的失败模式」，这篇说「rollout 里已经有成功模式，只是奖励没把它写出来」。
+    </p>
+
+    <h2>机制拆解</h2>
+    <h3>① 目标构造：从成功轨迹里抽「变了什么」而不是「下一帧长什么样」</h3>
+    <p>
+      在每次策略更新迭代里，OSCP 复用当前策略刚采的 rollout，只从<strong>成功终止</strong>的轨迹里取监督。环境侧给出结构化状态快照 <code>F₁,…,F_T</code>，论文用一个任务相关的投影 <code>φ</code> 只保留与任务有关的实体与属性，然后逐相邻步求差，得到变化事件 <code>Δ_t = φ(F_{t+1}) \ φ(F_t)</code>；ScienceWorld 还额外纳入环境确认过的交互事件。目标是把从当前步 t 到成功终止的所有 <code>Δ</code> 按原时间顺序串成一条文本序列。
+    </p>
+    <table>
+      <thead><tr><th>环境</th><th>状态里被保留的任务相关部分</th><th>辅助查询</th></tr></thead>
+      <tbody>
+        <tr><td>ALFWorld</td><td>物体、容器、位置、持有关系</td><td>任务指令 + 到当前步的交互历史 + 预测指令</td></tr>
+        <tr><td>WebShop</td><td>选中的商品、选项、购物车、下单状态</td><td>同上</td></tr>
+        <tr><td>ScienceWorld</td><td>已完成任务子目标 + 环境确认的事件</td><td>同上（要求原始分数 100 才算成功）</td></tr>
+      </tbody>
+    </table>
+    <p>
+      关键是<strong>查询从多个交互步发出</strong>，但目标都延伸到同一个成功终点：于是同一步之后的多步演化被写进监督，而不是只有「下一个观测」。策略模型用自回归交叉熵学习生成这条目标，和 RL 目标联合更新共享参数：
+    </p>
+    <pre><code># 论文 Eq.1，λ=0.01（默认）；某迭代没有合法辅助样本时令 L_OSCP = 0
+L = L_RL + λ · L_OSCP
+L_OSCP = CE( policy( ordered_changes(t → T) | history(≤t), predict_instruction ) )
+# 对比：PaW 对全部 rollout 里按熵选出的单步转移做 next-observation 预测（CMAE loss，
+#       阈值 0.2、系数 1.0、reward-adaptive weighting、selection ratio 0.75）
+# 推理时：只用普通 action prompt 生成动作，无辅助头、无额外计算</code></pre>
+    <p>
+      不新增环境交互、不训单独的世界模型、推理零开销——这三条是 OSCP 相对「训一个世界模型再规划」路线的核心卖点。代价是需要环境给出可用的结构化状态投影；论文在 Limitations 里明确写了这一依赖。
+    </p>
+
+    <h3>② 主结果：两个底座、三个环境、三种 RL 算法</h3>
+    <table>
+      <thead><tr><th>底座 / 方法</th><th>ALFWorld 总体成功率</th><th>ScienceWorld 分数 / 成功率</th><th>WebShop 分数 / 成功率</th></tr></thead>
+      <tbody>
+        <tr><td>Qwen2.5-7B · GRPO</td><td>75.1%</td><td>40.0 / 54.0%</td><td>78.5 / 68.1%</td></tr>
+        <tr><td>Qwen2.5-7B · GRPO + PaW</td><td>78.1%</td><td>40.4 / 61.7%</td><td>84.5 / 70.5%</td></tr>
+        <tr><td>Qwen2.5-7B · GRPO + OSCP</td><td><strong>84.6%</strong></td><td><strong>43.9 / 64.3%</strong></td><td><strong>85.1 / 73.9%</strong></td></tr>
+        <tr><td>Qwen3-8B · GRPO</td><td>96.8%</td><td>49.8 / 61.2%</td><td>81.9 / 73.9%</td></tr>
+        <tr><td>Qwen3-8B · GRPO + PaW</td><td>97.3%</td><td>54.9 / 64.0%</td><td>83.1 / 77.1%</td></tr>
+        <tr><td>Qwen3-8B · GRPO + OSCP</td><td><strong>97.5%</strong></td><td><strong>62.1 / 71.8%</strong></td><td><strong>87.8 / 79.3%</strong></td></tr>
+      </tbody>
+    </table>
+    <p>
+      Qwen2.5-7B 上相对 GRPO：ALFWorld +9.5、WebShop 成功率 +5.8 点，ScienceWorld 分数 +3.9、成功率 +10.3 点；相对 PaW 分别是 +6.5、+3.4、+3.5、+2.6 点。ALFWorld 按子任务拆，Look +25.9 点、Cool +11.1 点最明显，Pick2 上 GRPO 仍略优；Qwen3-8B 的 ALFWorld 三种方法都到 96.8–97.5%，触顶后增益自然变小，真正的差距落在 ScienceWorld 与 WebShop。三次训练的标准差见附录 S3（例如 7B OSCP 的 ALFWorld 为 84.58 ± 4.37）。
+    </p>
+    <p>
+      换个 RL 算法也成立（Qwen2.5-7B，ALFWorld）：GiGPO 90.3% → 91.8%（PaW）→ <strong>92.5%</strong>（OSCP），PPO 66.4% → 71.6% → <strong>76.9%</strong>；OSCP 比对应 PaW 变体分别高 0.7 和 5.3 点。这说明辅助目标不是和 GRPO 的组归一化耦合，而是补了一路独立于 advantage 估计的信息。
+    </p>
+
+    <h3>③ 样本效率与训练开销：辅助损失没把迭代拖慢</h3>
+    <p>
+      ScienceWorld 上（Qwen2.5-7B，每次更新 128 条 rollout，11 次更新滑动平均，连续五次达标才算到达阈值），训练成功率到 40% 时 OSCP 用 79 次更新、GRPO 用 133 次，即 <strong>10,112 vs 17,024 条 rollout，少 40.6%</strong>；30% 阈值是 64 vs 99 次（−35.4%），50% 是 97 vs 156 次（−37.8%）。前 150 次更新的归一化曲线下面积 0.392 vs 0.245。
+    </p>
+    <p>
+      开销侧反而有反直觉的结果：WebShop 上 8×H100 里，辅助 batch 构造平均 4.91 s、辅助更新 6.04 s，占 OSCP 单次迭代 153.2 s 的约 7%；但 OSCP 的平均迭代比 GRPO 的 178.9 s <strong>短 14.4%</strong>。原因是 rollout 占大头，而 OSCP 在同样更新数下解决了更多训练任务、耗尽步数上限的失败长轨迹更少，省下的 rollout 时间盖过了辅助开销。
+    </p>
+
+    <h3>④ 消融：顺序、成功过滤、目标形式，三者缺一不可</h3>
+    <table>
+      <thead><tr><th>设置</th><th>辅助目标 / 轨迹来源</th><th>ALFWorld 成功率</th></tr></thead>
+      <tbody>
+        <tr><td>GRPO（基线）</td><td>—</td><td>75.1%</td></tr>
+        <tr><td>+ PaW</td><td>下一观测 / 全部 rollout</td><td>78.1%</td></tr>
+        <tr><td>+ FullStates</td><td>完整未来快照序列 / 成功轨迹</td><td>74.6%</td></tr>
+        <tr><td>+ Failures</td><td>有序变化 / 全部 rollout（失败轨迹取到观测终点）</td><td>76.1%</td></tr>
+        <tr><td>+ Net</td><td>起点到终点的净变化 / 成功轨迹</td><td>76.4%</td></tr>
+        <tr><td>+ Canon</td><td>逐步变化但按文本顺序 / 成功轨迹</td><td>79.1%</td></tr>
+        <tr><td><strong>+ OSCP</strong></td><td>逐步变化 + 时间顺序 / 成功轨迹</td><td><strong>84.6%</strong></td></tr>
+      </tbody>
+    </table>
+    <p>
+      三个对照把收益拆得很清楚：<strong>完整快照比不加还差</strong>（74.6%），因为重复的事实稀释了变化；<strong>把失败轨迹混进来</strong>掉到 76.1%，失败轨迹记的是重复动作、错对象和游荡，拿它当「未来会怎样」的目标是在教策略模仿失败；只剩净变化 76.4%，丢掉了中间步骤；按文本顺序重排也有 79.1%，说明<strong>时间顺序本身</strong>贡献 5.5 点。预测时域上，H=5 再扩到完整成功终点又多 5.5 点；附录 D.1 还测了状态变化监督不完整时的鲁棒性，论文报告性能随缺失比例退化但仍优于基线。
+    </p>
+
+    <h3>⑤ box 小验证：目标长度、顺序与省下的 rollout</h3>
+    <pre><code># 纯 Python，seed 20261210，无 numpy；8 步成功轨迹，3 个任务相关事实分三次改变
+BOX A (seed 20261210, no numpy)
+A1 FullStates target: 7 snapshots x 3 facts = 21 fact tokens, 18 repeat unchanged fact tokens
+A2 OSCP target: 3 ordered change tokens; compression 7.0 x; repeats 0
+A3 temporal order ['on', 'apple', 'table'] vs lexical order ['apple', 'on', 'table']
+A4 rollouts 79*128 = 10112 vs 133*128 = 17024 ; saved = 40.6 %
+A5 gains ALFWorld 84.6-75.1 = 9.5 pp; WebShop 73.9-68.1 = 5.8 pp</code></pre>
+    <p>
+      读法：(1) A1/A2 把「完整快照重复抄同一个事实」做成可数的玩具：7 个快照 × 3 个事实 = 21 个事实 token，其中 18 个是和上一帧相同的重复；OSCP 只留 3 个变化事件，压缩 7 倍，这与论文 Figure 1 的动机一致（玩具比例不是论文测量）。(2) A3 说明为什么「按文本顺序」不是无害改写：同一个变化集合，字典序会把时间上第一步的 <code>on</code> 排到 <code>apple</code> 后面，因果链条断了，对应论文 Canon 79.1% vs OSCP 84.6%。 (3) A4/A5 只是对论文数字的算术复核，79×128、133×128 与 40.6% 完全对上。
+    </p>
+
+    <h2>实践建议</h2>
+    <ul>
+      <li><strong>先看你的环境有没有结构化状态</strong>：OSCP 依赖于「任务相关实体 + 相邻步求差」。纯文本观测且没有状态解析器的环境，需要先解决投影 <code>φ</code>，否则辅助目标会退化成另一种冗长的观测重建。</li>
+      <li><strong>只用成功轨迹做辅助目标</strong>：论文里混入失败轨迹直接掉 8.5 点。直觉上「失败轨迹也是数据」，但它们描述的是「没有走向成功」的演化，作为未来状态监督是反向信号。</li>
+      <li><strong>别把目标写成完整快照</strong>：只保留变化，且按时间排序。FullStates 74.6% 比不用辅助还低，这是「监督信号存在但噪声更大」的典型案例。</li>
+      <li><strong>λ=0.01 是文档默认值，不是万能值</strong>：论文有辅助 loss 权重实验（附录 E），换环境、换底座时应按验证曲线重扫；λ 太大时辅助 CE 会压过策略梯度。</li>
+      <li><strong>用达标所需 rollout 数而不是固定更新数做预算</strong>：40% 阈值少 40.6% 样本，意味着同样环境预算可以跑更多任务或更大 group；这和 <a href="daily-2026-12-07-frontline-grpo-critical-batch-size.html">GRPO 临界批量</a> 的 prompt/rollout 两轴是可叠加的。</li>
+      <li><strong>训练时钟别只看 loss</strong>：OSCP 的收益一部分体现在「更少耗尽步数的长失败轨迹」，因此迭代变短本身是正信号；把 rollout 时长、失败轨迹占比一起记进 dashboard。</li>
+    </ul>
+
+    <h2>思考题</h2>
+    <details>
+      <summary>1. 为什么 PaW 的「下一观测预测」在所有基准上都弱于 OSCP 的「多步有序状态变化」？给出两个独立原因。</summary>
+      <p>第一是<strong>信息密度</strong>：下一观测含大量与任务无关的文本（促销、导航、格式模板），CMAE 的目标里真正决定任务进度的变化只占很小比例；OSCP 先用任务相关投影 <code>φ</code> 抽变化，去掉冗余。第二是<strong>时间跨度</strong>：一步预测只覆盖当前动作的直接后果，而长程任务的关键因果往往跨多步（打开容器 → 放入物体 → 关闭容器），OSCP 从当前步一直预测到成功终点，把 credit 的「未来方向」写进监督。消融里 FullStates 覆盖同样长的时间但更差，说明跨度必须和「只保留变化」一起用。</p>
+    </details>
+    <details>
+      <summary>2. FullStates（74.6%）比纯 GRPO（75.1%）还低，而 OSCP 是 84.6%。这个阴性结果告诉我们什么？</summary>
+      <p>它说明「加辅助监督」不是单调增益的操作：目标函数里混进大量可预测但无信息量的 token，会让共享参数去学「复制上一帧」，挤占本该用于动作学习的容量，甚至把梯度方向带偏。对自回归 CE 来说，21 个事实 token 里 18 个重复，模型只要学会恒等复制就能拿到很低 loss，这个低 loss 与任务成功无关。因此辅助目标的设计原则不是「覆盖更多信息」，而是「提高每个 token 与最终奖励的关联度」，并用消融确认目标变长不会引入稀释效应。</p>
+    </details>
+    <details>
+      <summary>3. 为什么失败轨迹不能当辅助目标？如果任务非常难、成功轨迹很少，这个限制怎么绕？</summary>
+      <p>失败轨迹的后续演化以重复动作、错误对象和游荡为主，把它当成「从当前步到终止的有序变化」等于告诉策略：未来就是这些无效变化。论文里 +Failures 只有 76.1%，比成功-only 的 84.6% 低 8.5 点。若成功轨迹稀缺，可选的路子是：用更宽松的成功判据提供部分子序列监督（只取失败轨迹中确实推进了任务的子段）、从外部教师轨迹构造辅助目标、或先做课程让成功率进入可获得区间；直接把失败终态当目标是最差的一种。论文附录 D.1 测的是监督不完整时的鲁棒性，不是「用失败轨迹补量」的许可。</p>
+    </details>
+    <details>
+      <summary>4. OSCP 迭代时间比 GRPO 短 14.4%，但辅助模块本身要 10.95 s。这个账怎么算？和「辅助训练一定更慢」的直觉冲突吗？</summary>
+      <p>单次迭代时间 = 辅助构造 + 辅助更新 + rollout + 策略更新。WebShop 上 OSCP 迭代 153.2 s，其中辅助占约 7%；GRPO 迭代 178.9 s，主要差在 rollout——同样更新数下 OSCP 解决更多任务，耗尽步数上限的长失败轨迹更少，rollout 阶段平均更短。25.7 s 的差额远大于 10.95 s 的辅助开销。所以不冲突：辅助损失消耗算力，但通过改变轨迹分布回吐了更多 rollout 时间。这个结论依赖「失败轨迹显著更长」的环境特性；若任务长度与成败无关，收益可能只剩正向质量提升，不再有时间红利。</p>
+    </details>
+    <details>
+      <summary>5. 把 OSCP 迁到没有结构化状态、只有文本观测的 agent，最小可行改造是什么？最可能失败在哪？</summary>
+      <p>最小改造：在环境侧维护一个轻量状态解析器（甚至用规则从文本抽 key=value），只对「任务相关字段」求差；把变化事件序列化成固定模板文本，用同样的预测指令与 CE 目标。最可能失败在三处：(1) 解析不全，关键变化被漏掉，辅助目标变成噪声；(2) 变化事件太多太长，退化成 FullStates 式的稀释；(3) 文本观测里同一事实有多种说法，求差产生大量假变化。论文自己在 Limitations 写明了状态投影依赖，因此这类迁移应先做小样本检查：随机抽 50 条轨迹，人工核对抽出的变化序列是否真的是任务推进。</p>
+    </details>
+
+    <h2>参考链接</h2>
+    <ul>
+      <li><a href="https://arxiv.org/abs/2612.13675" target="_blank" rel="noopener">arXiv:2612.13675 · OSCP: Ordered State-Change Prediction for Reinforcement Learning of Agents（Zhang / Tu / Wang / Cheng / Li / Zou / Yu；StepFun + 复旦大学 + 香港大学）</a></li>
+      <li><a href="https://zyy182.github.io/OSCP/" target="_blank" rel="noopener">项目页</a> · <a href="https://github.com/zyy182/OSCP" target="_blank" rel="noopener">代码：zyy182/OSCP</a> · <a href="https://arxiv.org/abs/2402.03300" target="_blank" rel="noopener">arXiv:2402.03300 · DeepSeekMath / GRPO</a> · <a href="https://arxiv.org/abs/2210.03629" target="_blank" rel="noopener">arXiv:2210.03629 · ReAct</a> · <a href="https://arxiv.org/abs/2303.11366" target="_blank" rel="noopener">arXiv:2303.11366 · Reflexion</a> · PaW: <em>Policy and World Modeling Co-Training for Language Agents</em>（EMNLP 2026，见 OSCP 参考文献 [37]）</li>
+      <li>站内：
+        <a href="daily-2026-12-09-frontline-close-the-loop.html">今日同题：When the Loop Closes</a> ·
+        <a href="daily-2026-12-08-frontline-veilgrpo.html">VeilGRPO</a> ·
+        <a href="daily-2026-12-07-frontline-grpo-critical-batch-size.html">GRPO 临界批量</a> ·
+        <a href="daily-2026-09-16-algo-grpo.html">GRPO 笔记</a> ·
+        <a href="daily-2026-10-27-harness-compact-bench.html">Compact-Bench</a> ·
+        <a href="daily-2026-12-10-harness-evoskillqa.html">今日 Harness：EvoSkillQA</a> ·
+        <a href="daily-2026-12-10-algo-ngram-ple.html">今日算法：N-gram PLE</a></li>
+    </ul>
+  </article>
+
+  <footer>
+    <p>© 2026 Xuanbo Guo · Built with ♥ and hosted on GitHub Pages</p>
+  </footer>
+
+  <script src="../assets/main.js"></script>
+</body>
+</html>

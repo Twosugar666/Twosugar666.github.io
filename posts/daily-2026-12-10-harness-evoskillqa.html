@@ -1,0 +1,168 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>学习笔记｜技能库更新不能「一失败就重写」：EvoSkillQA 把失败当提案权、回放当准入权——135 技能库全景回放通过率 88.35%→94.05%、历史回归 10.58%→5.10%，目标修复率反而略低 · Xuanbo Guo</title>
+  <link rel="stylesheet" href="../assets/style.css" />
+</head>
+<body>
+  <nav class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="../index.html">Xuanbo&nbsp;Guo</a>
+      <div class="nav-links">
+        <a href="../index.html#blog">Blog</a>
+        <button id="theme-toggle" aria-label="切换主题">◐</button>
+      </div>
+    </div>
+  </nav>
+
+  <article class="post-body">
+    <a class="back-link" href="../index.html#blog">← 返回博客列表</a>
+    <h1>学习笔记｜技能库更新不能「一失败就重写」：EvoSkillQA 把失败当提案权、回放当准入权——135 技能库全景回放通过率 88.35%→94.05%、历史回归 10.58%→5.10%，目标修复率反而略低</h1>
+    <p class="post-meta">2026-12-10 · 收藏夹：Harness / Agent · 学习笔记<br />
+      来源：Wei Yuan（通讯）、Luoxuan Weng、Qianghuai Jia、Feng Gu、Longyue Wang、Weihua Luo（Alibaba Cloud Computing, China）· <em>EvoSkillQA: Failure-Driven, Regression-Gated Evolution of Web Question Answering Skill Libraries</em>（<a href="https://arxiv.org/abs/2612.13341" target="_blank" rel="noopener">arXiv:2612.13341</a>，cs.CL，v1 2026-12-08，预印本）。
+      数字均为论文自报：135 个技能来自阿里云 925,507 条聚类记录 / 1,275,341 次查询；受控实验取 40 个高覆盖技能，120 个修复任务 × 3 种子；冻结人工评测 400 题、时间隔离机器审计 20,000 题（Static–Full 完成配对 19,872 对）。下文「box 小验证」为本文纯 Python 实算，非论文数据。
+      交叉：
+      <a href="daily-2026-10-28-harness-skill-adaptation.html">Skill Adaptation</a>、
+      <a href="daily-2026-11-20-harness-meta2.html">Meta²</a>、
+      <a href="daily-2026-11-27-harness-home-memory-harness.html">HoMe</a>、
+      <a href="daily-2026-12-07-harness-sensitivity-audit.html">Harness 灵敏度审计</a>、
+      <a href="daily-2026-12-04-harness-longmemos.html">LongMemOS</a>。</p>
+
+    <h2>背景与动机</h2>
+    <p>
+      路由式 Web QA agent 的能力很大一部分住在「技能库」里：每条技能封装了路由条件、检索策略、回答约束。它比改模型便宜，也更容易热更新。但这也带来一个被低估的风险：<strong>一次被接受的编辑就变成了所有后续请求的共享状态</strong>。修好一个触发失败的同时，可能改写同簇邻近技能的路由边界，或者让历史成功案例不再通过。
+    </p>
+    <p>
+      直觉做法是「失败即重写」：看到哪条技能出错，就把整条技能交给 LLM 重写，再用触发 query 验证修没修好。论文把这种做法当成强基线，并给出一个有点扎心的结果：它在触发集上的修复率<strong>更高</strong>（96.67% vs 94.72%），但整体回放通过率更低（88.35% vs 94.05%）。也就是说，<strong>局部修得最猛的方案，在共享状态里反而是最差的更新策略</strong>。
+    </p>
+    <p>
+      本文把这件事形式化为 <strong>failure-to-change control</strong>：失败拥有「提出变更」的权力，但没有「批准变更」的权力。批准权归回放证据。这和 <a href="daily-2026-11-20-harness-meta2.html">Meta²</a> 的「可复用演化知识 + 任务局部编辑」、<a href="daily-2026-10-28-harness-skill-adaptation.html">Skill Adaptation</a> 的「按 skill 敏感度归因」是同一条线的下一步：前者解决「学什么」，本文解决「什么时候允许写进共享状态」。
+    </p>
+
+    <h2>机制拆解</h2>
+    <h3>① 三段式：失败观察 → 候选构造 → 变更准入</h3>
+    <table>
+      <thead><tr><th>阶段</th><th>输入输出</th><th>关键约束</th></tr></thead>
+      <tbody>
+        <tr><td>失败观察</td><td>运行日志 → 触发族 + 失败类型 + 历史案例</td><td>先看技能历史、同簇冲突与未覆盖族，再决定生命周期动作</td></tr>
+        <tr><td>候选构造</td><td>局部修复 → typed 约束；证据累积 → 结构性提案</td><td>规定型（prescriptive）与禁止型（prohibitive）分开；不改整条技能</td></tr>
+        <tr><td>变更准入</td><td>候选冻结为隔离版本 → 分区回放 → commit / retain</td><td>只有回放通过才提交；结构提案另加 operation-specific coverage 检查</td></tr>
+      </tbody>
+    </table>
+    <p>
+      局部修复产出的是<strong>有类型的约束</strong>：告诉技能「遇到 X 必须做 Y」（规定型）与「遇到 Z 不得做 W」（禁止型），而不是重写整段 prompt。论文在冻结人工评测上单独测了两种极性：只用正约束 pass 86.75%、只用负约束 89.50%、双侧 91.75%、完整 EvoSkillQA 94.00%；幻觉率相应是 3.75% / 3.50% / 2.00% / 1.75%（Static 82.00% / 5.00%）。负约束在回放大样本里也比正约束高 1.10 点，作者把这解释为「禁止型约束对邻居技能干扰更小」。
+    </p>
+    <p>
+      当证据累积到「单个局部补丁不够」时（未覆盖族、路由冲突、冗余等），才会产出结构性提案：新增技能、拆分技能或改路由。这类提案多一道 coverage 检查，避免「为了修一个失败把路由面撕开」。
+    </p>
+
+    <h3>② 准入闸门：一个候选要过五类回放分区</h3>
+    <pre><code># 每个候选变更实例化为隔离的 library version，在固定清单上回放
+manifest = {
+  T: 1  # target：触发失败的 query
+  U: 3  # unseen-family：同族的留出成员（泛化）
+  H: 5  # history：此前成功的 query（回归）
+  A: 5  # cluster-adjacent：同簇邻近技能（交叉干扰）
+  G: —  # general cases（总体用例）
+}
+# 结构提案再挂 C：operation-specific coverage checks
+accept(candidate) iff replay(T,U,H,A,G) 全部门槛通过
+# 120 个修复任务 × 4 条件 × 3 种子 × 14 项清单 = 1,440 runs / 20,160 计划回放输出
+# 6 runs 超时或上游错误，剩 20,076 可评测；所有臂冻结 Qwen-Plus、检索设置与 12K token 预算</code></pre>
+    <p>
+      这 14 项里 10 项是用来发现「附带损害」的：3 个同族留出、5 个历史成功、5 个邻近技能。换句话说，闸门把「局部修好了吗」降为 1/14 的权重，把「有没有伤到别人」放在 10/14。这是整篇论文最重要的设计取向：<strong>共享状态的更新，默认按回归风险而不是按目标修复率决策</strong>。
+    </p>
+
+    <h3>③ 主对照：修得更多 vs 修得更稳</h3>
+    <table>
+      <thead><tr><th>方法（120 个失败 / 3 种子，每方法 5,040 输出）</th><th>目标 T</th><th>同族 U</th><th>历史 H</th><th>邻簇 A</th><th>总体</th><th>历史回归</th></tr></thead>
+      <tbody>
+        <tr><td>整条技能重写 + 只看目标</td><td><strong>96.67%</strong></td><td>89.63%</td><td>89.00%</td><td>85.28%</td><td>88.35%</td><td>10.58%</td></tr>
+        <tr><td>EvoSkillQA（全回放）</td><td>94.72%</td><td><strong>92.69%</strong></td><td><strong>94.78%</strong></td><td><strong>94.00%</strong></td><td><strong>94.05%</strong></td><td><strong>5.10%</strong></td></tr>
+        <tr><td>差值</td><td>−1.95</td><td>+3.06</td><td>+5.78</td><td>+8.72</td><td>+5.69</td><td>−5.48</td></tr>
+      </tbody>
+    </table>
+    <p>
+      读表要点：(1) 目标修复率上的 1.95 点「劣势」换来总体 5.69 点优势，邻簇干扰改善最大（+8.72）；(2) 历史回归几乎腰斩（10.58% → 5.10%）；(3) 幻觉从 4.03% 降到 1.33%，但调用次数从 3.07 升到 5.50——<strong>安全不是免费的</strong>，闸门用更多检索调用换更低的幻觉。
+    </p>
+    <p>
+      冻结人工评测（400 题，241 个判定过的语义族）复现了同样排序：pass 82.00% → 94.00%，幻觉 5.00% → 1.75%，过度拒答 1.00% → 0.00%。时间隔离的 20,000 题机器审计（与人工评测无族重叠，19,872 个完成配对）里，Static 85.80% → 无闸门 87.26% → 完整 EvoSkillQA 90.22%，幻觉 3.22% → 3.46% → 2.21%，调用 3.15 → 4.10 → 5.20 次/题。<strong>无闸门会让幻觉变差</strong>（3.22% → 3.46%），这一点比 pass 的提升更能说明闸门的作用。
+    </p>
+
+    <h3>④ 生命周期决策与长程累积</h3>
+    <p>
+      选「加约束 / 删约束 / 拆技能 / 改路由」本身也是个决策问题。论文在 160 个标注失败族上做了四档信息量对照：规则-only 58.75% 准确率 / 52.23 Macro-F1；只看当前失败的 LLM 73.75% / 68.47；加上当前技能与历史案例 85.63% / 82.43；再加上未覆盖族证据、跨技能路由冲突、冗余、唯一覆盖与回放风险的完整策略 <strong>88.13% / 86.14</strong>。Macro-F1 的提升比 accuracy 更重要，因为生命周期动作分布不均衡，多数类会掩盖少数但昂贵的错误决策。
+    </p>
+    <p>
+      在同一批 60 个具体候选变更上冻结模型输出、回放 query 与阈值，只改变准入时可用的证据：无闸门 87.26%，history-only 闸门介于中间，完整回放 90.22%（与 20K 审计一致）。最后，在固定的 160 事件时间序流上跑三种子：有回放闸门的冻结测试 pass 93.08%，无闸门 88.08%。<strong>差异是在时间隔离的终点上出现的</strong>，说明闸门的价值不是一次性修好某些题，而是不让坏变更累积。
+    </p>
+
+    <h3>⑤ box 小验证：14 项清单的算术与回归腰斩</h3>
+    <pre><code># 纯 Python，seed 20261210，无 numpy；按 T/U/H/A = 1/3/5/5 加权
+BOX B (seed 20261210, no numpy)
+weighted overall: rewrite = 88.35  Evo = 94.05 (paper 88.35 / 94.05)
+partition gains: unseen +3.06  history +5.78  adjacent +8.72
+history regression 10.58% -> 5.10% over 5 history queries = 0.529 -> 0.255 expected regressions, reduction 0.518
+target repair cost = 1.95 pp; overall gain = 5.69 pp
+400-query frozen: pass 82.00->94.00 = +12pp ; halluc 5.00->1.75 = -65%
+20k audit: 85.80->90.22 = +4.42pp on 19,872 pairs</code></pre>
+    <p>
+      (1) 用 1/3/5/5 的清单权重逐项加权，Table 4 的分区数字精确复现了论文的 88.35% 与 94.05%，差值 5.69 点对上；这说明「总体通过率」不是另一个独立指标，而是四分区按清单配额的加权平均。(2) 历史回归 10.58% / 5.10% 除以 5 个历史 query 得 0.529 / 0.255 个期望回归，恰好腰斩 51.8%。(3) A/B 两行的目标修复差 1.95 点，就是这个决策的显性代价：作者没有把它藏起来。
+    </p>
+
+    <h2>实践建议</h2>
+    <ul>
+      <li><strong>把「发现失败」和「接受变更」拆成两个 API</strong>：agent 可以自动提补丁，但 commit 只能由离线回放器执行；任何 skill 更新都要发版号与 diff，可回滚。这是本文最容易移植的部分。</li>
+      <li><strong>回放清单按风险配额，不按触发 query 复制</strong>：1 个 target、3 个同族留出、5 个历史成功、5 个邻簇，是很好的默认起点；如果你只有 5 个槽位，优先保历史成功和邻簇，而不是多放几个 trigger 变体。</li>
+      <li><strong>优先写禁止型约束</strong>：论文里负约束在冻结评测和回放上都优于正约束，且对邻簇干扰更小；双面约束修得最多但干扰也上升 2.12 点。</li>
+      <li><strong>把调用成本计入验收</strong>：完整方案 5.20–5.50 次调用/题 vs Static 3.15，换来 4.42 点审计 pass 与幻觉下降。预算紧的系统可以先只在「高覆盖技能」上开全回放（论文受控实验正是 40/135 个）。</li>
+      <li><strong>记录生命周期决策的证据</strong>：规则-only 到完整策略的 Macro-F1 差 34 点，主要来自「未覆盖族 / 跨技能冲突 / 冗余」三类证据。这些证据如果不写进日志，事后无法解释为什么拆了技能或改了路由。</li>
+      <li><strong>警惕单一人工评测集</strong>：论文刻意把 400 题人工冻结集与 20,000 题时间隔离机器审计分开，并用后者校准前者；两套口径的结论一致才敢下「跨子集泛化」的判断。</li>
+    </ul>
+
+    <h2>思考题</h2>
+    <details>
+      <summary>1. 为什么整条技能重写在 target 上修得更多（96.67% vs 94.72%），总体却更低？</summary>
+      <p>因为 target 只是 14 项清单里的 1 项，整条重写把模型容量全部投向触发 query 的表层模式，改写了路由条件、检索策略与回答约束的边界，未覆盖的同族成员、历史成功案例和邻近技能都被带到新的决策面上。表格里 U/H/A 三项分别低 3.06 / 5.78 / 8.72 点，邻簇受损最重，说明共享技能的修改天然具有外部性。局部 typed 约束之所以更稳，是因为它只在特定条件下加一道许可或禁止，尽量保持原有决策边界不变。</p>
+    </details>
+    <details>
+      <summary>2. 什么是 failure-to-change control？为什么「失败触发提案但不能授权准入」是必要的？</summary>
+      <p>它把变更权限拆成两级：失败是提案触发器，回放证据是准入裁决者。必要性来自共享状态：一条技能被多个查询族和邻近技能共用，单条失败只证明了「当前版本在这一例上错」，并不证明「新版本在全部用例上更优」。如果把失败直接当授权，系统会对最近的失败过拟合，并把历史成功逐步挤掉——论文里整条重写的 10.58% 历史回归就是这种漂移的量化证据。分离权限后，失败可以高频触发探索，而提交频率由回归预算控制。</p>
+    </details>
+    <details>
+      <summary>3. 无闸门版本在 20K 审计里幻觉率反而高于 Static（3.46% vs 3.22%），这说明什么？</summary>
+      <p>说明「更新」本身不是单调改善的操作。没有回放闸门时，任何看起来能修 target 的候选都会被提交，其中一部分降低了技能的证据约束（例如放宽检索条件或删掉否定规则），短期 pass 可能上升，但答案不再被证据支撑，幻觉升高。完整闸门把幻觉压到 2.21%，同时调用从 3.15 次升到 5.20 次——它用更多检索换更强的 groundedness。这也提示评测不能只看 pass：如果 pass 上升伴随幻觉上升，更新很可能是靠「更敢说」而不是「更会说」。</p>
+    </details>
+    <details>
+      <summary>4. 生命周期决策里为什么 Macro-F1 比 accuracy 更值得关注？</summary>
+      <p>因为「加约束 / 删约束 / 拆技能 / 改路由」的分布不均衡，多数动作占大头，accuracy 会被它们主导；而少数动作（比如拆技能）做错的代价极高——它会同时改掉多条技能的路由面。论文中完整策略 accuracy 88.13%，Macro-F1 86.14，而只看当前失败的 LLM 是 73.75% / 68.47；Macro-F1 的差距更能反映对少数高风险动作的正确识别。工程上等价的做法是给每类动作单独看召回与误报，而不是只报总体准确率。</p>
+    </details>
+    <details>
+      <summary>5. 如果想把这套机制用在自己的 agent 框架里，最小可行版本是什么？哪些部分可以后置？</summary>
+      <p>最小版本：(1) 技能变更统一走版本号与 diff；(2) 每次变更固定跑 14 项清单（1 触发 + 3 同族留出 + 5 历史 + 5 邻簇）；(3) 全通过才 commit，否则 retain 并记录原因。可以先不做的是 typed 约束的细粒度归纳（用 LLM 生成普通文本补丁也能跑）、结构性提案的 coverage 检查、以及生命周期动作的自动选择（先用规则 + 人工审阅）。代价是效果会低于完整方案——论文里从无闸门到完整闸门在 20K 审计上是 87.26% → 90.22%，主要收益来自「证据可用的准入规则」，所以第 (2)(3) 步不能省。</p>
+    </details>
+
+    <h2>参考链接</h2>
+    <ul>
+      <li><a href="https://arxiv.org/abs/2612.13341" target="_blank" rel="noopener">arXiv:2612.13341 · EvoSkillQA: Failure-Driven, Regression-Gated Evolution of Web Question Answering Skill Libraries（Wei Yuan et al.，Alibaba Cloud Computing）</a></li>
+      <li><a href="https://arxiv.org/abs/2210.03629" target="_blank" rel="noopener">arXiv:2210.03629 · ReAct</a> · <a href="https://arxiv.org/abs/2303.11366" target="_blank" rel="noopener">arXiv:2303.11366 · Reflexion</a> · <a href="https://arxiv.org/abs/2305.16291" target="_blank" rel="noopener">arXiv:2305.16291 · Voyager</a>（技能库与经验复用脉络）</li>
+      <li>站内：
+        <a href="daily-2026-10-28-harness-skill-adaptation.html">Skill Adaptation</a> ·
+        <a href="daily-2026-11-20-harness-meta2.html">Meta²</a> ·
+        <a href="daily-2026-11-27-harness-home-memory-harness.html">HoMe</a> ·
+        <a href="daily-2026-12-07-harness-sensitivity-audit.html">Harness 灵敏度审计</a> ·
+        <a href="daily-2026-12-04-harness-longmemos.html">LongMemOS</a> ·
+        <a href="daily-2026-12-10-frontline-oscp.html">今日一线：OSCP</a> ·
+        <a href="daily-2026-12-10-algo-ngram-ple.html">今日算法：N-gram PLE</a></li>
+    </ul>
+  </article>
+
+  <footer>
+    <p>© 2026 Xuanbo Guo · Built with ♥ and hosted on GitHub Pages</p>
+  </footer>
+
+  <script src="../assets/main.js"></script>
+</body>
+</html>

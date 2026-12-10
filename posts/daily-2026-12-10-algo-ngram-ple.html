@@ -1,0 +1,195 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>学习笔记｜把 n-gram 查表铺到每一层、用隐状态逐通道门控：N-gram PLE 把 1B 模型 11 任务均值从 32.50 推到 37.90（同参数 Engram 仅 33.21），108B 表放 SSD 每步仅 +1.3 ms · Xuanbo Guo</title>
+  <link rel="stylesheet" href="../assets/style.css" />
+</head>
+<body>
+  <nav class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="../index.html">Xuanbo&nbsp;Guo</a>
+      <div class="nav-links">
+        <a href="../index.html#blog">Blog</a>
+        <button id="theme-toggle" aria-label="切换主题">◐</button>
+      </div>
+    </div>
+  </nav>
+
+  <article class="post-body">
+    <a class="back-link" href="../index.html#blog">← 返回博客列表</a>
+    <h1>学习笔记｜把 n-gram 查表铺到每一层、用隐状态逐通道门控：N-gram PLE 把 1B 模型 11 任务均值从 32.50 推到 37.90（同参数 Engram 仅 33.21），108B 表放 SSD 每步仅 +1.3 ms</h1>
+    <p class="post-meta">2026-12-10 · 收藏夹：算法 / Infra · 学习笔记<br />
+      来源：David Tarjan（NVIDIA；通讯邮箱 dtarjan@nvidia.com）· <em>Many Sites, Rich Gates: Scaling LLMs with Per-Layer N-gram Embeddings</em>（<a href="https://arxiv.org/abs/2612.13575" target="_blank" rel="noopener">arXiv:2612.13575</a>，cs.CL，v1 2026-12-08，56 页 / 15 图 / 36 表）。
+      数字均为论文自报：稠密骨干 299M–1B 混合 Mamba-2 / 注意力，131,072 BPE 词表，序列 8,192、每步 6.29M token；下游 11 任务均值（MBPP+ 因评分器异常剔除）；serving 在 H100 + NVMe 上用 vLLM 原型，权重与表均未训练、只测吞吐与 I/O。下文「box 小验证」为本文纯 Python 实算，非论文数据。
+      交叉：
+      <a href="daily-2026-11-25-algo-bpe-byte-patch.html">BPE 与字节 patch</a>、
+      <a href="daily-2026-11-26-algo-mamba-selective-ssm.html">Mamba 选择性 SSM</a>、
+      <a href="daily-2026-12-01-algo-direct-access-attention.html">Direct access attention</a>、
+      <a href="daily-2026-11-24-algo-quantization.html">量化三岔路</a>、
+      <a href="daily-2026-11-23-algo-expert-parallel.html">专家并行</a>。</p>
+
+    <h2>背景与动机</h2>
+    <p>
+      模型参数受两样东西限制：每 token 都用到的参数吃计算（FLOPs），也吃加速器的 HBM。MoE 放松了第一条——每个 token 只激活少数专家；它并没有放松第二条：专家权重再稀疏，也得整份放进显存。于是「把参数放到便宜的存储里、用时再查表」成了一条独立路线：嵌入表天然适合这件事，因为它们是查表而不是矩阵乘。
+    </p>
+    <p>
+      已有工作各做对了一半。<strong>PLE</strong>（per-layer embeddings）在每层都放一份按 token id 索引的表，用隐状态逐通道门控读出，但键只有当前 token，表只能加宽，激活参数随之增长。<strong>Engram</strong> 用哈希的 bigram / trigram 键，表可以按行增长，但只在少数层读出、门控是一个标量。本文的问题是：如果把 n-gram 键与「每层读 + 逐通道门控」组合起来，表能不能一直长大而推理仍可接受？
+    </p>
+    <p>
+      这篇论文和本站的 <a href="daily-2026-11-25-algo-bpe-byte-patch.html">BPE / 字节 patch</a> 讨论的是同一个「离散 token 之外的记忆粒度」问题，但落点不同：那篇改的是分词器，这篇保留 tokenizer 不动，在每层旁路加一张可离线存放的 n-gram 表。
+    </p>
+
+    <h2>机制拆解</h2>
+    <h3>① 键：精确 unigram 槽 + 哈希 bigram / trigram，全层共享索引</h3>
+    <p>
+      给定 token 序列 <code>x₁..s</code>，N-gram PLE 为 1/2/3 阶分别造元组。bigram / trigram 先按 Engram 的<strong>词表压缩</strong>做归一化（Unicode NFKC / NFD、去变音、小写、空白折叠，合并后相同的 id），把 131,072 个 token 压到 <strong>94,478</strong> 个 id（减少 28%；Engram 在自己的 tokenizer 上报告 23%）。unigram 不压缩，直接用精确 token id——作者的理由是哈希 n-gram 本身已有干扰，unigram 这层应保持干净来锚定含义。
+    </p>
+    <p>
+      <strong>所有层共享同一套哈希与索引</strong>：一个键在每一层需要的行被拼成一条连续记录，顺序是 unigram → bigram → trigram。这条连续的 record 是后面能从 SSD 预取的关键——如果每层用不同哈希，就得发几十次随机读。
+    </p>
+
+    <h3>② 读出：每层一份窄切片，隐状态逐通道门控</h3>
+    <pre><code># 第 ℓ 层、位置 t：所有阶的条目拼成 τ_{t,ℓ} ∈ R^D，D = d1 + d2 + d3，按 sqrt(D) 缩放
+y_{t,ℓ} = RMSNorm( W_o [ GELU(W_g h_{t,ℓ}) ⊙ (τ_{t,ℓ} + c_{t,ℓ}) / sqrt(2) ] )
+h_{t,ℓ} ← h_{t,ℓ} + y_{t,ℓ}
+# c_{t,ℓ} 是 PLE 的 context path；W_g h 是通道级 gate（每层、每通道、每位置不同）
+# 与 Engram 的差别：Engram 是一个标量 gate，且只在第 1 层后读 1 个 site
+# 与 STEM 的差别：STEM 用表替换部分层的 FFN up-projection，条目宽达 FFN 宽度</code></pre>
+    <p>
+      三个设计选择对应三组消融。<strong>多 site</strong>：把同样的表压到一个 site 只保留约 2/3 增益，两个 site 保 86%，隔层 site 基本拿满；1.51B 总参数下 22 个 site 的验证损失 1.7140，1 个 site 即使把 D 放大到 6,080 也是 1.7482（+0.0342），把参数挪去加哈希行也补不回来（+0.0095 ~ +0.0185）。<strong>逐通道门控</strong>：去掉 <code>W_g h</code> 损失约 1/4 增益，换成 Engram 的单标量门只补回一小部分。<strong>n-gram 键</strong>：同表参数下从 299M 到 1B，验证损失在每个尺度都低于 unigram PLE；表还能按行增长而在激活参数与每 token 读取字节不变的情况下扩容，token 键只能加宽。
+    </p>
+
+    <h3>③ 稠密模型主结果：等总参数下的 5.4 点</h3>
+    <table>
+      <thead><tr><th>1B 稠密骨干（总参数 / 激活）</th><th>验证损失</th><th>11 任务均值</th><th>相对稠密基线</th></tr></thead>
+      <tbody>
+        <tr><td>Dense（1.01B / 1.01B）</td><td>1.5229</td><td>32.50%</td><td>—</td></tr>
+        <tr><td>Engram（2.00B / 1.01B）</td><td>1.4920</td><td>33.21%</td><td>+0.7</td></tr>
+        <tr><td>unigram PLE（2.00B / 1.04B）</td><td>—</td><td>36.88%</td><td>+4.4</td></tr>
+        <tr><td><strong>N-gram PLE（2.00B / 1.04B）</strong></td><td><strong>1.4760</strong></td><td><strong>37.90%</strong></td><td><strong>+5.4</strong></td></tr>
+      </tbody>
+    </table>
+    <p>
+      逐任务看，N-gram PLE 在 11 个任务上全部最高：MMLU 35.5→39.5、ARC-Challenge 36.9→44.6、RACE 47.8→55.2、GSM8K 20.9→33.7、MATH-500 16.8→26.2，推理与数学增益最大。模型阶梯（299M / 478M / 733M / 1B）上，稠密基线均值 18.57 / 21.63 / 28.35 / 32.50，N-gram PLE 19.55 / 24.91 / 30.98 / 37.90；越往上差距越大。论文还专门按 Engram <strong>已发表配置</strong>（两个 site、8 个 hash head、宽度 H/2、词表压缩）重训了一版，478M 下 N-gram PLE 956M 总参数领先它 2.5 点（95% 区间 [1.8, 3.2]），甚至领先它 2.66B 总参数的版本 1.6 点——排除了「基线没调好」的解释。
+    </p>
+
+    <h3>④ 表能长到多大：从 0.6B 到 13B，以及一条统一 scaling law</h3>
+    <p>
+      固定 299M 稠密骨干，只改表：N-gram PLE 的总参数从 0.6B 一路加到 <strong>13B</strong>（表的参数量是骨干的 42 倍）仍持续降损失；Engram 加到 1.51B（表的 4 倍）时，损失仍高于只有 605M 总参数的 N-gram PLE。给 Engram 四个 site、两倍宽度也只改善 0.003。这说明限制前人的不是「表不够大」，而是<strong>读出结构承载不了更多表</strong>。
+    </p>
+    <p>
+      作者给稠密模型拟合 <code>L(N) = E + A·N^-α</code>，E=1.087、A=0.436、α=0.43（N 单位十亿）；再用「达到同样验证损失所需的稠密模型大小」定义表的稠密等效 <code>N_eq</code>：
+    </p>
+    <pre><code>N_eq / N_act = 1 + 0.87 · N^0.12 · x^0.63 / (x^0.63 + 4.2^0.63)
+x = (T - N) / N     # T 总参数、N 骨干参数、x 为相对表参数
+# 训练算力等效倍数：2× 总参数时 299M 为 1.53×、1B 为 1.62×
+# 更大表（1.5B–5.1B 总）为 1.97× / 2.05× / 2.20× / 2.31×
+# 对照：等总参数的 Engram / PLE 只有 1.28–1.39×，STEM 1.50–1.55×</code></pre>
+    <p>
+      注意适用边界：所有模型都按约 <strong>280 tokens / parameter</strong> 训练，这条 law 描述的是固定配比下的现象，没有分离参数量与数据量的效应。MoE backbone 上再加一项处理非激活专家参数，同一形式也能拟合。
+    </p>
+
+    <h3>⑤ MoE 上的两种用法：加表，或者拿专家换表</h3>
+    <table>
+      <thead><tr><th>1B MoE（315M 激活 / 1.27B 总，128 专家）</th><th>验证损失</th><th>11 任务均值变化</th></tr></thead>
+      <tbody>
+        <tr><td>无表</td><td>1.6037</td><td>—</td></tr>
+        <tr><td>+ 1B 表 · Engram</td><td>1.5830（−0.0206）</td><td>+1.2</td></tr>
+        <tr><td>+ 1B 表 · N-gram PLE</td><td>1.5687（−0.0349）</td><td>+2.4</td></tr>
+        <tr><td><strong>+ 4B 表 · Engram</strong></td><td>1.5710（−0.0327）</td><td>+1.3</td></tr>
+        <tr><td><strong>+ 4B 表 · N-gram PLE</strong></td><td><strong>1.5505（−0.0532）</strong></td><td><strong>+3.5</strong></td></tr>
+      </tbody>
+    </table>
+    <p>
+      表是加在全部 128 个专家之上的，不占额外加速器显存。另一个实验更微妙：保持总参数 1.27B 不变，把一部分路由专家参数搬到表（<code>ρ</code> 是保留的专家比例）。损失随 <code>ρ</code> 呈 U 形，最低在 <code>ρ=0.75</code>：1B MoE 上 1.5996 vs 全专家 1.6037（等训练 FLOPs 下低 0.004），下游均值 +1.2 点（95% 区间 [0.5, 2.0]）；2B MoE 上低 0.006，下游 +0.6 点（区间 [−0.2, 1.3]，不显著）。<code>ρ=0.5</code> 时两尺寸都在噪声内。<strong>专家与表不是二选一，四分之一专家换表是这篇给出的经验最优点</strong>，但 2B 的下游增益已经接近噪声。
+    </p>
+
+    <h3>⑥ 推理：108B 表放 SSD，为什么只花 1.3 ms</h3>
+    <p>
+      1B 稠密模型同总参数下，N-gram PLE 每 token 读 <strong>7.3 KB</strong> 表数据，Engram 只读 0.5 KB（FP8 行）——14.6 倍，所以 I/O 看起来应该是瓶颈。作者的原型给出反例，靠三件事：连续 record 一次预取；prompt 的页在请求接入时预取，与前面请求的 prefill 计算重叠；decode 的键依赖上一步采样出的 token，无法预取，但第一、二层不放 PLE，主机解析行与 GPU 跑这两层同时进行，第一个 PLE 层在 CUDA graph 里等数据。
+    </p>
+    <table>
+      <thead><tr><th>Qwen3.5-27B（64 层，W4A16，1×H100 + NVMe）</th><th>prefill tok/s</th><th>decode B=1 ms/step</th><th>decode B=32 ms/step</th></tr></thead>
+      <tbody>
+        <tr><td>无 PLE</td><td>11,944</td><td>10.39</td><td>14.95</td></tr>
+        <tr><td>108B 表在 SSD，串行查表</td><td>11,409（−4.5%）</td><td>12.09（+1.70）</td><td>16.90（+1.95）</td></tr>
+        <tr><td><strong>108B 表在 SSD，流水线查表</strong></td><td><strong>11,586（−3.0%）</strong></td><td><strong>11.64（+1.25）</strong></td><td><strong>16.27（+1.32）</strong></td></tr>
+      </tbody>
+    </table>
+    <p>
+      表是 FP8 的 27B 或 108B 参数（1:1 或 1:4），放在 26 GB DRAM 页缓存后接 O_DIRECT 的 4 KiB 随机读；CUDA graph 保持不变。流水线版本把串行时的 +1.70 ms 降到 +1.25 ms（B=1），把 prefill 损失从 4.5% 收到 3.0%。<strong>剩下那 1.3 ms 几乎全是 GPU 上 62 个未融合 read-out 的计算</strong>：只跑查表不做 read-out 时，B≤8 最多加 0.1 ms。这台机器上的消费级对照（RTX 5090 + SATA SSD）只读 65–70 MB/s，约是 PCIe Gen3 M.2（约 3.5 GB/s）的 2%，说明瓶颈在低端盘而非算法；作者也提醒 WSL2 主机路径与线程超订使那台 PC 的 B&gt;1 重叠失效。
+    </p>
+    <p>
+      更大的例子是 Nemotron 3 Super（120B 总 / 12B 激活，FP8，8×H100 张量并行）：51B 表在 NVMe + 12 GB DRAM 缓存，86 个 block 挂 PLE。SSD 版本 decode 比无 PLE 多 1.9–3.5 ms/step，prefill 掉 24%（CPU 内存里掉 19%）；单独查表在 B≤8 最多 0.1 ms，B=32/128 是 0.4/1.3 ms——再次指向 read-out 计算而非 I/O。
+    </p>
+
+    <h3>⑦ box 小验证：scaling law、表带宽与流水线收益</h3>
+    <pre><code># 纯 Python，seed 20261210，无 numpy；只做论文公式与表格的算术复核
+BOX C (seed 20261210, no numpy)
+N=0.299B x=1.00 -> N_eq/N_act = 1.217 ; N=1.0B x=1.00 -> 1.251 ; x=4.00 -> 1.428
+dense 1B predicted val loss = 1.523 (paper table 1.5229)
+table bytes/token 1B: N-gram 7.3KB vs Engram 0.5KB = 14.6 x
+108B FP8 table bytes = 108000000000 ; 26GB DRAM cache covers 0.241 of table
+Qwen3.5-27B H100: prefill 11944->11586 = -3.0 % ; B=32 decode 14.95->16.27 = +1.32 ms
+H100 serial 108B B=1: 10.39->12.09 = +1.7 ms ; pipelined 11.64 = +1.25 ms
+packed record: 3 orders widths [64, 32, 32] D=128 x 4 layers x 2 heads = 1024 bytes at FP8</code></pre>
+    <p>
+      (1) 把 E=1.087、A=0.436、α=0.43 代入 N=1B 得 1.523，与论文 Table 2 里稠密基线 1.5229 逐位吻合，确认公式与表格同口径。(2) 稠密等效倍率随表增大从 1.25 涨到 1.43，与论文「2× 总参数值 1.62× 训练算力」的量级一致（box 里用的是简化 N=1、x=4，论文对 bigger table 的引用值来自各 rung 的具体 N）。(3) 108B FP8 表是 108 GB，26 GB 缓存只盖 24.1%，仍能靠顺序 record + 预取把 I/O 藏在计算后——这比「把表全放进内存」更有工程意义。(4) B=32 的 +1.32 ms 与论文摘要的「每步仅 +1.3 ms」是同一行数据。
+    </p>
+
+    <h2>实践建议</h2>
+    <ul>
+      <li><strong>先算每 token 读表字节，再谈表大小</strong>：7.3 KB/token 是 FP8 行的口径；换成 FP16 或更宽的 D 会直接翻倍。若服务端 SSD 带宽紧张，先缩 D 或减 hash head，而不是先砍表行数。</li>
+      <li><strong>每层都读比「少数层读得宽」更有效</strong>：11 个 site 加宽一倍只差 0.0006 损失，5 个 site 不补偿则差 0.0185；工程上优先隔层插入 + 保持每键宽度，这同时给预取留出前两层的窗口。</li>
+      <li><strong>门控别简化成标量</strong>：去掉逐通道 gate 损失约 1/4 增益，换 Engram 标量门只补回一点。这部分是 GPU 上的小矩阵乘，比查表 I/O 便宜，不应是第一个优化对象。</li>
+      <li><strong>专家与表可以按 ρ=0.75 起步扫</strong>：等总参数下把四分之一路由专家换成表在 1B/2B 都降低损失；但 2B 的下游增益区间跨零，别把它当成普适结论。</li>
+      <li><strong>serving 用流水线而不是串行查表</strong>：前两层不放 PLE、主机并行解析行、第一个 PLE 层在 CUDA graph 里等待，是把串行 1.70 ms 压到 1.25 ms 的关键；把查表放在 forward 之前会直接吃到全额延迟。</li>
+      <li><strong>注意这篇评测的边界</strong>：serving 实验里的表权重是随机的，只测吞吐与 I/O，不测质量；WikiText-103 单一语料的 n-gram 命中率不代表聊天或代码流量；训练配比固定在约 280 tokens/parameter。要把 scaling law 用在自己的配比上必须重拟合。</li>
+    </ul>
+
+    <h2>思考题</h2>
+    <details>
+      <summary>1. 为什么 token 索引的表只能加宽，而 n-gram 索引的表能按行增长且保持每 token 读取字节不变？</summary>
+      <p>token 键的键空间就是词表大小，行数固定为 131,072；想增加参数只能增加每行的宽度 D，而读出时会把这更宽的行整条取出来，激活参数与每 token 读取字节一起增长。n-gram 键的键空间由哈希桶数决定，可以不断加桶（加行）而保持每行宽度不变：查表时仍只取一个键对应的那条记录，读取字节不变，激活的读出参数也不变，只有「放在便宜存储里的总参数」增加。这就是论文里 299M 骨干的表能从 0.6B 长到 13B 而每 token 带宽不爆的原因。</p>
+    </details>
+    <details>
+      <summary>2. 为什么说 Engram 的失败不是「表不够大」，而是「读出结构不够宽」？</summary>
+      <p>控制实验里，Engram 加到 1.51B 总参数（约为骨干的 4 倍表）仍落后于只有 605M 总参数的 N-gram PLE；给 Engram 四个 site、两倍 memory width，同表大小下只改善 0.003。反过来，N-gram PLE 把 site 从 22 个砍到 1 个、即使把 D 放大到 6,080 或把参数挪去加哈希行，也追不回 0.034–0.055 的损失。两个方向的消融合起来说明：增益来自「每层都有窄读出 + 逐通道门控」这个结构，而不是单纯的表容量。</p>
+    </details>
+    <details>
+      <summary>3. 108B 表只有 26 GB DRAM 缓存，为什么 SSD 随机读没有成为瓶颈？</summary>
+      <p>三件事叠加。第一，所有层共享哈希，一个键在各层需要的行被拼成一条连续 record，一次顺序读就能取齐，避免几十次分散随机读。第二，prompt 的键在请求接入时就解析，页预取与前面请求的 prefill 计算重叠；decode 键虽不能预取，但前两层不放 PLE，主机在 GPU 跑这两层时并行完成解析与传输，第一个 PLE 层在 CUDA graph 内等待。第三，每 token 的数据量在 FP8、7.3 KB 的口径下只需 65–70 MB/s 量级，远低于服务器 NVMe 甚至消费级 PCIe Gen3 的带宽。结果就是剩余开销主要来自 GPU 上 62 个未融合的 read-out 矩阵乘，而不是存储。</p>
+    </details>
+    <details>
+      <summary>4. 把四分之一路由专家换成表后，1B 和 2B 的损失都降了，但下游增益一个显著一个不显著。该怎么解读？</summary>
+      <p>1B 上 ρ=0.75 比全专家损失低 0.004、下游 +1.2 点（95% 区间 [0.5, 2.0]），2B 上损失低 0.006 但下游 +0.6 点（区间 [−0.2, 1.3]）。损失是密集的连续指标，方差小；下游 11 任务均值来自有限样本与离散准确率，区间跨零，说明「损失改善」没有稳定转成「任务表现改善」。因此结论应写成「在 1B 规模上专家换表有可测的下游收益，2B 上证据不足」，而不是「表可以替代专家」。论文自己也在 scaling 一节强调这些都是约 280 tokens/parameter 的单一配比。</p>
+    </details>
+    <details>
+      <summary>5. 如果要在自己的模型上复现，哪三件事最该先验证？</summary>
+      <p>第一，先做 site 与 gate 的小规模消融：在 299M 级别用隔层 site + 逐通道 gate，确认相对稠密基线有正收益且验证损失随表增大继续下降；否则别急着扩表。第二，测每 token 读表字节与目标硬件带宽，按 FP8 算 7.3 KB/token 的预算，确认 SSD / 主机内存路径在目标 batch 下有余量。第三，确认 serving 实现能让前两层留作预取窗口、并保持 CUDA graph 可捕获；如果查表只能串行放在 forward 之前，延迟会从 +1.3 ms 涨到 +1.7 ms 甚至更多（低端主机上更糟）。</p>
+    </details>
+
+    <h2>参考链接</h2>
+    <ul>
+      <li><a href="https://arxiv.org/abs/2612.13575" target="_blank" rel="noopener">arXiv:2612.13575 · Many Sites, Rich Gates: Scaling LLMs with Per-Layer N-gram Embeddings（David Tarjan，NVIDIA）</a></li>
+      <li><a href="https://arxiv.org/abs/2405.21060" target="_blank" rel="noopener">arXiv:2405.21060 · Transformers are SSMs（Mamba-2，本文稠密骨干）</a> · <a href="https://arxiv.org/abs/2412.19437" target="_blank" rel="noopener">arXiv:2412.19437 · DeepSeek-V3 Technical Report（MoE 对照脉络）</a></li>
+      <li>站内：
+        <a href="daily-2026-11-25-algo-bpe-byte-patch.html">BPE 与字节 patch</a> ·
+        <a href="daily-2026-11-26-algo-mamba-selective-ssm.html">Mamba 选择性 SSM</a> ·
+        <a href="daily-2026-12-01-algo-direct-access-attention.html">Direct access attention</a> ·
+        <a href="daily-2026-11-24-algo-quantization.html">量化三岔路</a> ·
+        <a href="daily-2026-11-23-algo-expert-parallel.html">专家并行</a> ·
+        <a href="daily-2026-12-10-frontline-oscp.html">今日一线：OSCP</a> ·
+        <a href="daily-2026-12-10-harness-evoskillqa.html">今日 Harness：EvoSkillQA</a></li>
+    </ul>
+  </article>
+
+  <footer>
+    <p>© 2026 Xuanbo Guo · Built with ♥ and hosted on GitHub Pages</p>
+  </footer>
+
+  <script src="../assets/main.js"></script>
+</body>
+</html>
