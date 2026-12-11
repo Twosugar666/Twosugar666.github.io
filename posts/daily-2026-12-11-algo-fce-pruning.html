@@ -1,0 +1,194 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>学习笔记｜结构化剪枝的「免费午餐」：先剔除永远输出零的失败通道，再按重尾自正则化分配稀疏度——MobileNet-V2 32.4% 通道是死的，ResNet-18 砍 80.7% FLOPs 反涨 0.08 点 · Xuanbo Guo</title>
+  <link rel="stylesheet" href="../assets/style.css" />
+</head>
+<body>
+  <nav class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="../index.html">Xuanbo&nbsp;Guo</a>
+      <div class="nav-links">
+        <a href="../index.html#blog">Blog</a>
+        <button id="theme-toggle" aria-label="切换主题">◐</button>
+      </div>
+    </div>
+  </nav>
+
+  <article class="post-body">
+    <a class="back-link" href="../index.html#blog">← 返回博客列表</a>
+    <h1>学习笔记｜结构化剪枝的「免费午餐」：先剔除永远输出零的失败通道，再按重尾自正则化分配稀疏度——MobileNet-V2 32.4% 通道是死的，ResNet-18 砍 80.7% FLOPs 反涨 0.08 点</h1>
+    <p class="post-meta">2026-12-11 · 收藏夹：算法 · 学习笔记<br />
+      来源：Yuchen Liu、Feihu Huang（通讯作者；南京航空航天大学计算机科学与技术学院 / MIIT 模式分析与机器智能重点实验室）· <em>Failure Channel Exclusion is All Network Pruning Methods Need</em>（<a href="https://arxiv.org/abs/2612.16624" target="_blank" rel="noopener">arXiv:2612.16624</a>，cs.CV，v1 页眉 2026-12-10）。
+      数字均为论文自报：CIFAR-10 / CIFAR-100 SGD 从零训练 200 epoch（lr 0.1、momentum 0.9、weight decay 5×10⁻⁴），ImageNet 用官方预训练模型；指标 Top-1 准确率、FLOPs 降幅、参数量降幅、加速比。「box 小验证」为本文用纯 Python 对论文 Table 8/5/1 的算术复算，非论文数据。
+      交叉：
+      <a href="daily-2026-10-20-algo-knowledge-distillation.html">知识蒸馏</a>、
+      <a href="daily-2026-11-24-algo-quantization.html">量化三岔路</a>、
+      <a href="daily-2026-10-21-algo-lora.html">LoRA 低秩适配</a>、
+      <a href="daily-2026-10-27-algo-activation-checkpointing.html">激活重计算</a>、
+      <a href="daily-2026-09-09-algo-attention.html">注意力基础</a>。</p>
+
+    <h2>背景与动机</h2>
+    <p>
+      结构化剪枝（结构化地删掉整条通道 / 滤波器）一直是「理论与直觉差距最大」的模型压缩方向：非结构化权重剪枝能保持准确率的稀疏度，换成整条通道往往就掉点，因为删一个通道相当于删掉一组特征方向，不能靠剩余权重的微小调整补回来。主流做法是给每条通道打「重要性分」（L1 范数、几何中位数 FPGM、HRank 的 feature map rank、DepGraph 的依赖图），然后按分排序删。
+    </p>
+    <p>
+      这篇论文指出了一个被忽略的先验：<strong>训练完的网络里有相当比例的通道在所有样本上输出恒为零</strong>。这些通道对输出没有任何贡献（下一层的对应权重乘的是 0），删掉它们不会改变任何数值结果，却real 地省下 FLOPs、参数和显存。论文把这类通道叫 <strong>failure channels（失败通道）</strong>，并提出一个极简的 <strong>FCE（Failure Channel Exclusion）</strong> 前置步骤：先扫一遍激活输出、删掉恒零通道，然后再用任何已有的剪枝方法（FPGM / LAMP / DepGraph）继续剪。这让剪枝从「评分后删」变成「先删死的、再剪活的」。
+    </p>
+    <p>
+      第二层贡献是 <strong>ERHTP（Effective-Rank Heavy-Tail Pruning）</strong>：用重尾自正则化（HT-SR）理论估计每层权重的重尾指数 α，按层间异质性校准后分配稀疏度，再用通道相关矩阵的<strong>有效秩（effective rank）</strong>选簇中心、保留结构冗余低的通道。本站此前写的 <a href="daily-2026-10-20-algo-knowledge-distillation.html">知识蒸馏</a>、<a href="daily-2026-11-24-algo-quantization.html">量化</a> 和 <a href="daily-2026-10-21-algo-lora.html">LoRA</a> 都是「不动结构、换表示」的压缩路线，本文是「直接砍结构」这条路线的深度讲解。
+    </p>
+
+    <h2>机制拆解</h2>
+    <h3>① 失败通道的三分类：all-zero / non-zero / mixed</h3>
+    <p>
+      论文对每个层的激活输出按通道统计，分成三类（§2.2 Definition）：
+    </p>
+    <ul>
+      <li><strong>all-zero（AZ）</strong>：在所有样本上恒为零——纯粹的死通道，删掉零代价；</li>
+      <li><strong>non-zero（NZ）</strong>：所有样本上都非零——有效通道；</li>
+      <li><strong>mixed（MX）</strong>：部分样本零、部分非零（zero/non-zero alternation）——真正有选择性的通道，也是模型精度的载体。</li>
+    </ul>
+    <p>
+      FCE 只删 AZ 类。直觉上这像是「白送的」剪枝率，但论文 Table 8 显示这类通道在主流视觉模型里远比想象的多：
+    </p>
+    <table>
+      <thead><tr><th>模型 / 数据集</th><th>all-zero</th><th>non-zero</th><th>mixed</th><th>总通道数</th><th>AZ 占比</th></tr></thead>
+      <tbody>
+        <tr><td>VGG-19 / CIFAR-100</td><td>1,337</td><td>0</td><td>12,359</td><td>13,696</td><td>9.8%</td></tr>
+        <tr><td><strong>MobileNet-V2 / CIFAR-10</strong></td><td><strong>5,056</strong></td><td>869</td><td>9,659</td><td>15,584</td><td><strong>32.4%</strong></td></tr>
+        <tr><td>ResNet-18 / CIFAR-10</td><td>72</td><td>4</td><td>3,828</td><td>3,904</td><td>1.8%</td></tr>
+        <tr><td>ResNet-56 / CIFAR-10</td><td>159</td><td>27</td><td>1,846</td><td>2,032</td><td>7.8%</td></tr>
+        <tr><td>ResNet-50 / ImageNet</td><td>203</td><td>156</td><td>22,361</td><td>22,720</td><td>0.9%</td></tr>
+        <tr><td>DeiT-T / ImageNet</td><td>94</td><td>1</td><td>9,121</td><td>9,216</td><td>1.0%</td></tr>
+        <tr><td>DeiT-S / ImageNet</td><td>1,924</td><td>38</td><td>16,470</td><td>18,432</td><td>10.4%</td></tr>
+      </tbody>
+    </table>
+    <p>
+      MobileNet-V2 有 <strong>32.4%</strong> 的通道恒为零——这解释了为什么深度可分离卷积模型 notoriously 难剪：它的大量通道本来就没被用上。 DeiT-S 也有 10.4%。而且这不是随机的：论文 Figure 2 和 §10 的分析指出，层数更深、宽度更大的模型（ResNet-56 vs ResNet-18、DeiT-S vs DeiT-T）失败通道更多，且集中在特定层（DeiT-S 第 8–10 层分别有 593 / 698 / 468 个失败通道）。
+    </p>
+    <p>
+      消融实验（Table 5）直接验证了分类的合理性：在 MobileNet-V2 上单独删 AZ 通道，准确率从 94.53% <strong>升到 95.13%（+0.60）</strong>——删掉过拟合带来的噪声；单独删 NZ 通道 +0.37（也有冗余）；但<strong>删掉 MX 通道直接崩到 10.00%（−84.53）</strong>，说明有选择性的通道才是精度命脉。论文由此认为，失败通道来自过拟合造成的噪声与冗余，删掉它们反而让模型更鲁棒。微调和全量训练只需 10% 的标准训练量就能恢复，不掉点。
+    </p>
+
+    <h3>② HT-SR 理论：用重尾指数 α 判断层的训练质量</h3>
+    <p>
+      重尾自正则化理论（Heavy-Tailed Self-Regularization）的经验发现是：训练充分的层，其权重相关矩阵 <code>Xₗ = WₗᵀWₗ</code> 的经验谱密度（ESD）呈重尾分布，<strong>尾部越重、训练质量越高、泛化越好</strong>。论文用幂律 <code>p(λ) ∝ λ^(−α)</code> 拟合 <code>[λ_min, λ_max]</code> 区间的 ESD，并用 Hill estimator 估计 α——<strong>α 越小，重尾越显著</strong>。
+    </p>
+    <pre><code># Hill estimator（论文 §2.3）：对超过 λ_min 的 n 个特征值
+α_hat = n / Σ_i ln(λ_i / λ_min)
+# 层内异质性校准（式 7）：按 α 分组，组内做线性换算
+α_i^adj = α̂_i − ε · R_t(λ̃_i − 1/2),   i ∈ I_t
+# 稀疏度分配（式 8）：层 l 的稀疏率在 [s1, s2] 区间按校准后的 α 定位
+s_l = η [ s1 + (α_l^adj − α_min^adj)/(α_max^adj − α_min^adj) · (s2 − s1) ]
+# 有效秩（谱熵）：衡量通道相关矩阵 R 的独立特征方向数
+erank(R) = exp( −Σ_i λ̂_i ln λ̂_i ),   λ̂_i = λ_i / Σ_j λ_j</code></pre>
+    <p>
+      这里的逻辑链是：α 衡量「这一层训练得好不好」→ 训练得好的层能承受更大稀疏度 → 按 α 而非统一比例分配稀疏度。论文还发现直接用标准 PL_Alpha_Hill（不按 λ_max 分组、不做校准）分配会出问题：高稀疏度下反而掉点。Table 10 显示，在 ResNet-18 0.7 稀疏率下，加 λ_max 校准的版本准确率 +0.26%，直接 PL_Alpha_Hill −0.04%。
+    </p>
+    <p>
+      选通道时，ERHTP 计算通道相关矩阵 R 的 erank，挑<strong>平均内部相关性最高</strong>的通道作为簇中心先保留（高相关意味着冗余高、可由其他通道替代），剩余通道按 Slimming Pruner 的缩放因子排序、按 sₗ 保留 Top-K。这样把「层间分配」（HT-SR）与「层内选择」（erank + slimming）分开处理。
+    </p>
+
+    <h3>③ FCE × 已有剪枝方法：全战线小幅提升</h3>
+    <p>
+      FCE 的设计刻意做成 <strong>plug-in</strong>：先用一个月台的激活统计删掉 AZ 通道，再喂给 FPGM / LAMP / DepGraph / ERHTP 等任意方法。Table 1（ResNet-56 / CIFAR-10 与 VGG-19 / CIFAR-100）显示加 FCE 后各稀疏度几乎都涨：
+    </p>
+    <table>
+      <thead><tr><th>模型 / 方法</th><th>稀疏度 0.30</th><th>0.50</th><th>0.70</th></tr></thead>
+      <tbody>
+        <tr><td>ResNet-56 · FPGM</td><td>93.60</td><td>92.98</td><td>92.54</td></tr>
+        <tr><td>ResNet-56 · FPGM + FCE</td><td><strong>93.94</strong></td><td><strong>93.51</strong></td><td><strong>92.80</strong></td></tr>
+        <tr><td>ResNet-56 · DepGraph</td><td>93.88</td><td>93.59</td><td>92.52</td></tr>
+        <tr><td>ResNet-56 · DepGraph + FCE</td><td><strong>94.05</strong></td><td><strong>93.89</strong></td><td><strong>92.68</strong></td></tr>
+        <tr><td colspan="4">VGG-19 / CIFAR-100 稀疏度 0.50 / 0.65 / 0.80 同样全面提升（见论文 Table 1）</td></tr>
+      </tbody>
+    </table>
+    <p>
+      幅度不大（0.06–0.30 点），但方向一致、适用于多种方法，这正是一个好的前置步骤应有的样子：不替换已有 pipeline，只加一道零成本过滤。对 ERHTP 自身的增益更明显：ResNet-56 上 ERHTP w/o FCE 93.53 → w/ FCE 93.65（+0.12）；MobileNet-V2 与 ResNet-50 上加 FCE 后提升 0.12–0.48 点。
+    </p>
+
+    <h3>④ ERHTP 主表：中高稀疏度下的表现</h3>
+    <table>
+      <thead><tr><th>模型 / 数据集</th><th>基线 Top-1</th><th>ERHTP 稀疏率</th><th>剪枝后</th><th>Δ-Acc</th><th>↓FLOPs</th><th>加速</th></tr></thead>
+      <tbody>
+        <tr><td>ResNet-18 / CIFAR-10</td><td>94.36</td><td>0.54</td><td>94.93</td><td><strong>+0.57</strong></td><td>53.59%</td><td>2.16×</td></tr>
+        <tr><td>ResNet-18 / CIFAR-10</td><td>94.36</td><td>0.80</td><td>94.44</td><td>+0.08</td><td>80.65%</td><td>5.17×</td></tr>
+        <tr><td>ViT-S / CIFAR-10</td><td>87.95</td><td>0.50</td><td>88.15</td><td>+0.20</td><td>49.9%</td><td>2.00×</td></tr>
+        <tr><td>VGG-19 / CIFAR-100</td><td>73.62</td><td>0.84</td><td>68.34</td><td>−5.28</td><td>83.49%</td><td>6.06×</td></tr>
+        <tr><td>ResNet-50 / ImageNet</td><td>76.15</td><td>—</td><td>—</td><td>−0.94</td><td>67.72%（参数 ↓63.28%）</td><td>—</td></tr>
+      </tbody>
+    </table>
+    <p>
+      注意几个对照：ResNet-18 在 80% 稀疏度下剪掉 80.65% FLOPs、72.42% 参数，准确率反而 +0.08；而 VGG-19 在 CIFAR-100 上 84% 稀疏度掉 5.28 点——同一个方法在不同模型/数据集上差异极大，论文也承认轻量模型 MobileNet-V2 在 0.73 稀疏度下掉 0.75 点。所以「中高稀疏度不掉点」是统计趋势，不是保底承诺。
+    </p>
+
+    <h3>⑤ box 小验证：失败通道与有效秩的算术复算（纯 Python）</h3>
+    <pre><code># Table 8: AZ/NZ/MX 三类和是否等于总通道数？——全部精确吻合
+VGG-19/CIFAR100   1337+0+12359 = 13696/13696   AZ 9.8%
+MobileNet-V2      5056+869+9659 = 15584/15584   AZ 32.4%
+ResNet-18         72+4+3828   = 3904/3904     AZ 1.8%
+ResNet-50/IN      203+156+22361 = 22720/22720   AZ 0.9%
+# Table 5 消融：删 AZ 94.53→95.13 (+0.60), 删 MX 94.53→10.00 (−84.53)
+# Table 1 DepGraph+FCE 增益: 93.94−93.88=0.06, 93.89−93.59=0.30, 92.68−92.52=0.16
+# erank 直观：8 个等权重方向 erank=8.000；8 个方向 [8,1,1,1,1,1,1,1] erank=4.948</code></pre>
+    <p>
+      复算让人踏实的两点：一是三分类统计严格穷尽（每行 AZ+NZ+MX = 总通道数），说明 AZ 不是「没检测出来」的模糊类别，而是明确的零激活通道；二是 erank 的数值行为符合预期——当某个方向权重远大于其他方向时，有效秩从 8 掉到 4.95，意味着结构冗余下降，这正是 ERHTP 用 erank 选簇中心的依据（保留高相关通道、删低相关通道，避免误删唯一特征方向）。
+    </p>
+
+    <h2>实践建议</h2>
+    <ul>
+      <li><strong>把「失败通道扫描」加进剪枝 pipeline 的第一步</strong>：一次前向 pass 统计每通道在全量校准集上是否恒零，删 AZ 通道是零精度代价的纯收益。MobileNet-V2 有 32.4% 的 AZ 通道，跳过这步等于白白背了三分之一的 FLOPs。</li>
+      <li><strong>不要无脑按统一稀疏度剪所有层</strong>：按 HT-SR 的 α（配合 λ_max 分组校准）分配层稀疏度，训练质量高的层承受更大稀疏度；论文 Table 10 显示 0.7 稀疏度下校准版 +0.26% vs 直接用 Hill estimator −0.04%。</li>
+      <li><strong>区分「恒零」和「选择性」通道</strong>：AZ 可以随便删，NZ 大多有冗余，MX 是精度命脉——删 MX 直接崩到 10%。任何基于范数/重要性的评分若不看激活分布，都可能把 MX 当低分通道删掉。</li>
+      <li><strong>FCE 是 plug-in，不绑定特定剪枝器</strong>：FPGM / LAMP / DepGraph / ERHTP 都能叠加，Table 1 显示一致的小幅提升。先做无监督的死通道过滤，再做有监督/有评分的结构剪枝，是通用的好顺序。</li>
+      <li><strong>删完只微调 10% 标准训练量即可恢复</strong>：这对大模型场景有直接意义——剪枝后的再训练成本可以被压得很低。</li>
+      <li><strong>注意适用边界</strong>：实验集中在视觉模型（VGG / ResNet / MobileNet-V2 / ViT / DeiT），依赖 ReLU 类激活产生的恒零通道；对 LLM 里 GELU / SiLU 为主、且激活很少严格为零的情况，AZ 统计需要先验证是否成立。本站 <a href="daily-2026-10-27-algo-activation-checkpointing.html">激活重计算</a> 一文讨论的是训练时的显存–计算折中，与本文的推理时结构剪枝是正交的两个优化轴。</li>
+    </ul>
+
+    <h2>思考题</h2>
+    <details>
+      <summary>1. 为什么恒零通道（AZ）删掉不降精度，甚至还能涨点？</summary>
+      <p>恒零通道在下一层的对应权重乘的是 0，对后续所有层的输出没有任何数值贡献，因此删除它不改变网络的函数。涨点的原因是过拟合：训练过程中部分通道在所有样本上都不被激活，说明它们携带的是对训练集无用的噪声方向；删掉它们相当于做了一次结构化去噪，让剩余通道的归一化/缩放统计（如 BN 的 γ）更集中，泛化反而改善。论文 Table 5 中删 AZ 从 94.53% 涨到 95.13% 就是这个效应。</p>
+    </details>
+    <details>
+      <summary>2. 为什么 non-zero 通道删掉也能涨 0.37 点，但 mixed 通道删掉直接崩到 10%？</summary>
+      <p>non-zero 通道虽然每个样本都激活，但可能与其他通道高度相关（冗余），删掉一个仍有其他通道能替代其功能；甚至因为减少了共线性、降低了过拟合而涨点。mixed 通道则不同——它们的「有时零、有时非零」正是条件计算：不同样本走不同的通道子集，这种选择性表达是模型区分样本的关键。把 mixed 通道删掉等于把决策边界的关键特征方向砍掉，MobileNet-V2 上只剩 10%（约等于 10 类随机猜）。</p>
+    </details>
+    <details>
+      <summary>3. HT-SR 里为什么 α 越小代表训练质量越好？用它分配稀疏度的逻辑是什么？</summary>
+      <p>权重相关矩阵的经验谱密度服从幂律 p(λ)∝λ^(−α)，α 越小尾部越重，说明少数大特征值（强特征方向）与大量小特征值共存，这是训练充分、权重形成层次化结构的标志；α 大则谱更接近均匀噪声，训练不足。训练质量高的层学到了冗余更丰富的表示，能承受更大的稀疏度——删掉一部分通道后剩余通道仍覆盖主要特征方向。因此按 α 校准后给高质量层分配更高稀疏率、低质量层分配更低稀疏率，比统一稀疏度更能保住精度。</p>
+    </details>
+    <details>
+      <summary>4. effective rank 在这里和「通道范数排序」有什么本质区别？</summary>
+      <p>范数排序只看单通道自身的幅度，无法区分「这个通道强是因为它独特、还是因为它和一群通道共线」；erank 看的是通道相关矩阵 R 的谱熵——R 的独立特征方向越多，erank 越高。论文用 erank 挑簇中心：先保留平均内部相关性最高的通道作为簇代表（它最能代表一批冗余通道），剩余通道再按 Slimming 缩放因子排序。这样「保留谁」是结构感知的，避免把一群高度相关通道里唯一真正独立的那个删掉。复算里 [8,1,…] 的 erank=4.948 说明极端不平衡时有效方向显著少于名义 8 个。</p>
+    </details>
+    <details>
+      <summary>5. 这套方法能直接搬到 LLM 剪枝吗？障碍在哪？</summary>
+      <p>不能直接搬。FCE 依赖 ReLU 类激活产生的严格恒零通道；LLM 主流用 GELU/SiLU，激活值几乎不会严格为零，AZ 检测需要先定义数值阈值（如 |a|&lt;ε），且阈值选择本身影响精度。另外 LLM 的 FFN 中间维度和注意力头承担的功能与 CNN 通道不同，mixed 通道的「选择性」可能对应特定的专家/语义路由，误删代价更大。可借鉴的是「结构化剪枝前先做无监督冗余诊断」的思路，以及 HT-SR 按层分配稀疏度的做法（已有 AlphaPruning 等工作探索 LLM 版），但具体的通道分类与 erank 实现需要重做。</p>
+    </details>
+
+    <h2>参考链接</h2>
+    <ul>
+      <li><a href="https://arxiv.org/abs/2612.16624" target="_blank" rel="noopener">arXiv:2612.16624 · Failure Channel Exclusion is All Network Pruning Methods Need（Liu, Huang；南京航空航天大学 / MIIT 模式分析与机器智能重点实验室）</a></li>
+      <li>相关：<a href="https://arxiv.org/abs/2003.03033" target="_blank" rel="noopener">What is the State of Neural Network Pruning?（arXiv:2003.03033）</a> · <a href="https://arxiv.org/abs/1811.00250" target="_blank" rel="noopener">FPGM Filter Pruning（arXiv:1811.00250）</a> · <a href="https://arxiv.org/abs/1706.03762" target="_blank" rel="noopener">Attention Is All You Need（arXiv:1706.03762）</a></li>
+      <li>站内：
+        <a href="daily-2026-12-11-frontline-coroll.html">今日一线：CoRoll 多版本 rollout</a> ·
+        <a href="daily-2026-12-11-harness-harnessweaver.html">今日 Harness：HarnessWeaver</a> ·
+        <a href="daily-2026-10-20-algo-knowledge-distillation.html">知识蒸馏</a> ·
+        <a href="daily-2026-11-24-algo-quantization.html">量化三岔路</a> ·
+        <a href="daily-2026-10-21-algo-lora.html">LoRA 低秩适配</a> ·
+        <a href="daily-2026-10-27-algo-activation-checkpointing.html">激活重计算</a> ·
+        <a href="daily-2026-09-09-algo-attention.html">注意力基础</a></li>
+    </ul>
+  </article>
+
+  <footer>
+    <p>© 2026 Xuanbo Guo · Built with ♥ and hosted on GitHub Pages</p>
+  </footer>
+
+  <script src="../assets/main.js"></script>
+</body>
+</html>

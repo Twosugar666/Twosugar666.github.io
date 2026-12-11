@@ -1,0 +1,182 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>一线追踪｜异步 RL 的「版本碎片」终于有解：CoRoll 用稠密锚点 + 稀疏 BF16 更新链把多版权重塞进同一批，吞吐最高 2.90×/2.53×，权重同步只传 2.2%–2.6%，到峰值奖励快 24% · Xuanbo Guo</title>
+  <link rel="stylesheet" href="../assets/style.css" />
+</head>
+<body>
+  <nav class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="../index.html">Xuanbo&nbsp;Guo</a>
+      <div class="nav-links">
+        <a href="../index.html#blog">Blog</a>
+        <button id="theme-toggle" aria-label="切换主题">◐</button>
+      </div>
+    </div>
+  </nav>
+
+  <article class="post-body">
+    <a class="back-link" href="../index.html#blog">← 返回博客列表</a>
+    <h1>一线追踪｜异步 RL 的「版本碎片」终于有解：CoRoll 用稠密锚点 + 稀疏 BF16 更新链把多版权重塞进同一批，吞吐最高 2.90×/2.53×，权重同步只传 2.2%–2.6%，到峰值奖励快 24%</h1>
+    <p class="post-meta">2026-12-11 · 收藏夹：RL / Infra · 一线追踪<br />
+      来源：Zhiqiang Tan、Sijie Wang、Wenxiang Lin、Shaohuai Shi（通讯作者；哈尔滨工业大学深圳，Harbin Institute of Technology, Shenzhen）· <em>CoRoll: Fast and Memory-Efficient Mixed-Version Rollout for Asynchronous RL Post-Training</em>（<a href="https://arxiv.org/abs/2612.16393" target="_blank" rel="noopener">arXiv:2612.16393</a>，cs.LG，v1 页眉 2026-12-10；实现基于 verl + vLLM）。
+      数字均为论文自报：2B–8B 模型、NVIDIA Ampere（RTX A6000）与 Hopper（H800）、8–64 GPU、math + multi-turn coding 两类工作负载，每个配置未报告方差。「box 小验证」一节为本文用纯 Python 实跑的算术复算，非论文数据。
+      交叉：
+      <a href="daily-2026-11-25-frontline-arc-rollout-control.html">ARC 组粒度 rollout 控制</a>、
+      <a href="daily-2026-12-07-frontline-grpo-critical-batch-size.html">GRPO 临界批大小</a>、
+      <a href="daily-2026-12-01-frontline-js2-agentic-serving.html">JS² agentic serving</a>、
+      <a href="daily-2026-11-30-frontline-maco-rl.html">Maco-RL 配额异步 rollout</a>、
+      <a href="daily-2026-10-23-algo-zero.html">ZeRO 权重分片</a>。</p>
+
+    <h2>背景与动机</h2>
+    <p>
+      异步 RL 后训练里有个所有人都见过、但很少被正面解决的浪费：训练端已经更新到 vₜ，rollout 端还有一批 v₀/v₁ 的长尾轨迹没解码完。这些轨迹越拖越长、batch 越缩越小（shrinking batch），而 serving 引擎把一个 rollout 实例绑定到单一策略版本——新版本请求填不进这些空槽。于是系统只剩两条路：<strong>中断旧轨迹重建 KV cache</strong>（牺牲轨迹完整性、引入 off-policy 误差），或者<strong>把不同版本隔离到不同实例</strong>（负载碎片化、GPU 空转）。
+    </p>
+    <p>
+      CoRoll 的切入点是一个被反复测量但没被系统利用的经验事实：<strong>相邻 RL 策略版本的 BF16 权重字节只有不到 1% 发生变化</strong>（论文 Figure 3，0.65%–0.85% 的元素变化集中在两字节 BF16 的低位字节）。既然版本之间只差这么一点，为什么每个实例要整份存一个策略？论文由此提出一个比「同版本 batching」更本质的判据：<strong>策略一致性要求的是「每条轨迹」绑定版本，不是「每个 rollout 实例」绑定版本</strong>。把这一条松开，就能让不同版本的轨迹进同一个 batch，只要每条各自用它生成时的那份权重。
+    </p>
+    <p>
+      这和本站此前写的异步 RL 系统形成互补：<a href="daily-2026-11-25-frontline-arc-rollout-control.html">ARC</a> 从控制论角度做组粒度的 rollout 早停与 park/resume，<a href="daily-2026-11-30-frontline-maco-rl.html">Maco-RL</a> 用配额和 Tri-Buffer 管理 mixed-task rollout，<a href="daily-2026-12-07-frontline-grpo-critical-batch-size.html">GRPO 临界批大小</a> 算的是题间/题内噪声下的最优 batch。CoRoll 解决的是更底层的一层：<strong>当同一 batch 里就是有多个版本时，怎么让 GPU 算得动、算得省</strong>。
+    </p>
+
+    <h2>机制拆解</h2>
+    <h3>① 稠密锚点 + 稀疏更新链：O(1) 推进锚点</h3>
+    <p>
+      每个 rollout 实例只在 GPU 全局内存里存<strong>一份最老活跃版本</strong>作为稠密锚点 Wₐ（BF16 全量矩阵），后续版本用一条<strong>稀疏 BF16 更新链</strong>串起来（Figure 6）。关键工程细节是 tile 对齐：把线性层的更新按 <code>16×64</code> tile 分组（正好 1,024 个元素），一个变化权重打包成 <strong>4 字节记录</strong>——2 字节 tile 内偏移 + 2 字节 BF16 值。这样每个稀疏更新只有稠密权重的 2%–3%，而重建是逐位精确的（145 层全部零 bit 误差）。
+    </p>
+    <p>
+      调度上采用 <strong>oldest-first</strong>：本地优先跑老版本轨迹，让锚点尽快前进、释放最早的更新、缩短重建链。这在 agentic RL 里尤其关键——多轮轨迹会因为等工具执行或 KV 迁移而暂停再入队，FIFO 会把「刚从工具调用回来的老版本 turn」排在新 prompt 后面，把锚点无限期钉住。论文 Figure 13(c) 的实测：FIFO 下 v₀ 直到 16.5 s 才退休；oldest-first 下 v₀→v₁ 在 5.4 s、v₂ 在 12.4 s、v₃ 在 16.1 s，<strong>最多提前 67.5%</strong>。
+    </p>
+    <table>
+      <thead><tr><th>存储方案</th><th>Qwen3-VL-4B 权重显存（V=4 / V=8）</th><th>锚点推进 v₀→v₁ 延迟</th></tr></thead>
+      <tbody>
+        <tr><td>每版本一份稠密副本</td><td>33.1 GiB / 66.2 GiB</td><td>重基所有 delta，比 CoRoll 慢 29.1×（V=4）/84.4×（V=8）</td></tr>
+        <tr><td><strong>CoRoll 锚点 + 链</strong></td><td>8.83 GiB / 9.45 GiB</td><td><strong>常数 6.9 ms</strong></td></tr>
+        <tr><td>节省 / 腾出给 KV</td><td>V=4 省 73.3%（腾出 24.3 GiB）；V=8 省 85.7%</td><td>—</td></tr>
+      </tbody>
+    </table>
+
+    <h3>② 阶段感知的混合版本推理：prefill 打补丁、decode 融进 GEMM</h3>
+    <p>
+      光省显存还不够，混合版本 kernel 才是吞吐来源。论文把两条路径分开处理：
+    </p>
+    <ul>
+      <li><strong>Prefill（计算密集）</strong>：按版本分组做 in-place 权重补丁——一个 kernel 把锚点 tile 读到共享内存、就地打上各版本 delta，再按版本组做 prefill，避免为每个版本复制整份权重。</li>
+      <li><strong>Decode（访存密集、小 batch）</strong>：把稀疏重建<strong>融进 shared-memory decode GEMM</strong>。一个 8-warp thread block 算 64×128 输出 tile、沿 K 以 64 为步长推进；8 个 warp 共享一份 64×64 激活 tile，但各自持有一份私有的 16×64 权重 slice。这样同一份锚点 tile 只读一次、跨所有活跃版本复用。</li>
+    </ul>
+    <p>
+      论文的访存模型（式 1）：设一个 tile 内有 A 个活跃版本、从锚点到最新版本有 L 个更新、每个更新改 p 比例元素。串行 A 次 GEMM 读 <code>A·D</code> 字节；融合 kernel 读锚点一次加 L 个稀疏更新，约 <code>D(1+2pL)</code> 字节（每个变化权重读 4 字节记录，是 BF16 权重的 2 倍），于是
+    </p>
+    <pre><code>Q_serial / Q_fused ≈ A / (1 + 2·p·L)
+A=4, L=3, p=0.8%  →  4 / (1+0.048) = 3.82×
+实测（4B 四个 decoder projection，V=4）：0.81 GB → 0.22 GB = 3.75×，与式 1 的 3.78× 估计吻合</code></pre>
+    <p>
+      其他工程细节：Hopper 上 XOR-swizzled slice 布局对齐硬件 SWIZZLE_128B tile，两个 producer warp 用 TMA 预取锚点 tile、cp.async 取稀疏记录，四级环形流水；小 batch 下 64 行 tile 填不满 GPU 时，把 K 切到多个 block 用 device atomics 累加部分和；整步只用锚点版本时直接 replay vLLM 原生 CUDA Graph，版本混合变了才原地更新 buffer、不重新 capture。
+    </p>
+
+    <h3>③ 版本整合调度 + 实时 KV 迁移</h3>
+    <p>
+      跨实例层，CoRoll 预留至少一半实例给最新版本 vₜ，其余按各版本的 KV block 与活跃轨迹数从老到新分配 straggler。这避免了一个反直觉的陷阱：<strong>让每个实例都混版本，会让所有实例的老锚点都活着，反而丢掉单版本原生的速度</strong>。新版轨迹到期后，实例就能把锚点推进到 vₜ、回到 fast path。KV 迁移用 cost-aware 决策（活的 KV block 数、远程拉取代价），配合版本整合一起做负载再平衡。
+    </p>
+    <table>
+      <thead><tr><th>指标</th><th>全域 dense 广播</th><th>Laminar host relay</th><th>CoRoll 稀疏流</th></tr></thead>
+      <tbody>
+        <tr><td>4B / 32 GPU 每次更新传输量</td><td>8.99 GiB（100%）</td><td>8.99 GiB（100%）</td><td><strong>0.23 GiB（2.6%）</strong></td></tr>
+        <tr><td>4B wire time / rollout stall</td><td>5.48 s / 5.48 s</td><td>3.88 s / 1.26 s</td><td><strong>0.05 s / 0.00 s</strong></td></tr>
+        <tr><td>8B 每次更新传输量</td><td>16.33 GiB（100%）</td><td>16.33 GiB（100%）</td><td><strong>0.36 GiB（2.2%）</strong></td></tr>
+        <tr><td>8B wire time / rollout stall</td><td>16.40 s / 16.40 s</td><td>5.83 s / 2.20 s</td><td><strong>0.07 s / 0.00 s</strong></td></tr>
+      </tbody>
+    </table>
+    <p>
+      注意 wire time 和 stall 是两个不同的量：dense 广播的 wire time 就是 stall；Laminar 用 host 中转把 wire 时间压到 3.88 s，但实例重载权重时仍停 1.26 s；CoRoll 把 6 字节 index–value 对在后台流式推送，stall 直接归零。
+    </p>
+
+    <h3>④ 端到端结果：吞吐与收敛都不让步</h3>
+    <p>
+      在 math reasoning 与 multi-turn coding 共 16 个配置上，CoRoll 全部优于两个基线：对 Laminar 1.22–2.90×、对 PSRL 1.01–2.53×。最高值分别出现在 CodeContests 32K 预算（对 Laminar 2.90×，Laminar 的 KV 饥饿让 straggler 特别慢）和 CodeContests 16K（对 PSRL 2.53×）。多轮调试把平均响应拉到 4.5K–6.8K token，正是版本碎片最严重的场景。
+    </p>
+    <table>
+      <thead><tr><th>维度</th><th>结果</th></tr></thead>
+      <tbody>
+        <tr><td>平均 decode batch</td><td>4.8 → 8.3–12.5；51.1%–64.1% 的 step 走单版本 fast path</td></tr>
+        <tr><td>CodeContests 16K 总时长</td><td>30.1 min（CoRoll）vs 36.4 min（PSRL）vs 47.2 min（Laminar）</td></tr>
+        <tr><td>模型规模扩展性（对 PSRL）</td><td>2B 1.29× → 4B 2.08× → 8B 2.53×</td></tr>
+        <tr><td>64 GPU / 8 节点</td><td>PSRL 卡在跨节点 16.3 GiB 权重拉取；CoRoll 后台传 0.36 GiB，1.18× over PSRL / 1.22× over Laminar</td></tr>
+        <tr><td>收敛（80 update 平滑奖励）</td><td>CoRoll 0.473 / Laminar 0.470 / PSRL 0.483</td></tr>
+        <tr><td>到达部分 rollout 峰值奖励</td><td>2.46 h vs 3.24 h，<strong>墙钟少 24%</strong></td></tr>
+      </tbody>
+    </table>
+    <p>
+      收敛曲线接近不是偶然：CoRoll 逐位重建 BF16 权重，每条轨迹始终绑定生成时的策略，因此不做中途策略切换。论文特别指出 Laminar 在 16-GPU 8B 上取消 staleness bound 才能达到 2.79K token/s，代价是 staleness P95=6、max=7；CoRoll 在有界 staleness（S=2）下拿到更快吞吐，不靠放宽一致性。
+    </p>
+
+    <h3>⑤ box 小验证：锚点链的算术复算（纯 Python）</h3>
+    <pre><code># 输入取论文正文/表格原值，非论文实测的模拟
+Qwen3-VL-4B 锚点 8.27 GiB, V=4 链 +0.56 GiB, V=8 链 +1.18 GiB
+  V=4:  8.83 / (4×8.27) = 26.7% of dense  → 省 73.3%, 腾 24.2 GiB 给 KV
+  V=8:  9.45 / (8×8.27) = 14.3% of dense  → 省 85.7%
+  V=4 每条更新 ≈ 0.56/3 = 0.19 GiB, 与 Table1 4B sparse 0.23 GiB 同量级
+式 1: 4 / (1+2×0.008×3) = 3.82×    （论文同式给 3.82×）
+Table1: 0.23/8.99 = 2.6%, 0.36/16.33 = 2.2%
+time-to-reward: 3.24 → 2.46 h  = 少 24.1%
+奖励离散度: 0.483 − 0.470 = 0.013（三条曲线挤在 1.3 个百分点内）</code></pre>
+    <p>
+      复算的意义在于 sanity check：锚点链不是「压缩」——V=4 时 26.7% 的显存占比、V=8 时 14.3%，和论文报的 73.3%/85.7% 节省完全对上；访存收益的来源也能拆开——3.82× 里绝大部分来自「锚点 tile 只读一次」，而不是来自 delta 变小本身（4 字节记录甚至比 2 字节 BF16 还大）。代价是稀疏密度必须真的低：论文 Figure 14(e) 显示加速在 &lt;1% 修改密度区间维持 1.89–2.65×，直到修改元素超过 24% 才掉到 1× 以下——对 RL 更新完全够用，对全量微调不成立。
+    </p>
+
+    <h2>实践建议</h2>
+    <ul>
+      <li><strong>异步 RL 的 rollout 引擎该按「轨迹–版本」而不是「实例–版本」设计</strong>：只要 staleness bound 允许，同一 batch 混版本是合法的；把一致性约束放在轨迹粒度，能直接消除 shrinking batch 的浪费。</li>
+      <li><strong>优先消除权重同步的 stall</strong>：Table 1 显示 dense 广播在 8B 上能停 16.4 s，host relay 也停 2.20 s。稀疏更新流 + 后台 patch 把这项归零，往往是比「优化 kernel」更高杠杆的改动。</li>
+      <li><strong>锚点用 oldest-first，不要 FIFO</strong>：agentic RL 的多轮回入队是常态，FIFO 会把老锚点钉死。优先排空老版本还能让训练端不必卡在 staleness 上界。</li>
+      <li><strong>decode kernel 的收益来自「共享锚点 tile」</strong>：复刻时重点看 warp-private weight slice + 共享 activation tile 的布局，而不是只做稀疏索引；串行 GEMM + 全局补丁在 decode 上反而更慢（A6000 0.57×、H800 0.60×）。</li>
+      <li><strong>注意适用边界</strong>：结论依赖 RL 更新的天然稀疏性（&lt;1%）与 2B–8B 模型规模；MoE 的专家权重更新、优化器状态同步、跨节点 IB 带宽都未覆盖。长尾轨迹若超过 staleness bound，仍需靠调度或 off-policy 修正兜底。</li>
+      <li><strong>与训推一致性正交</strong>：CoRoll 保证「rollout 端每条轨迹用对版本」，但推理端与训练端的 kernel 舍入差异（见 <a href="daily-2026-10-27-rounding-location.html">舍入位置</a>）是另一类问题，两者叠加才决定 RL 的 effective policy。</li>
+    </ul>
+
+    <h2>思考题</h2>
+    <details>
+      <summary>1. 为什么「每条轨迹绑定策略版本」与「每个实例绑定策略版本」在 RL 语义上不同？混版本 batch 会不会引入 off-policy 偏差？</summary>
+      <p>RL 的一致性约束作用于生成一条完整轨迹的整个过程：从第一个 token 到最后一个 token 应该由同一个策略 π_v 产生，这样轨迹的条件概率才对应 π_v。不同轨迹分别来自 v₀ 和 v₁ 完全没问题——异步 RL 本来就在 staleness bound S 内混合不同版本的样本，并用重要性采样修正策略滞后。把约束放在实例粒度只是 serving 引擎的实现选择（一个实例一次只能装一份权重）。CoRoll 让一个实例同时持有多个版本的权重（锚点 + 链），按行选择版本做 GEMM，所以既满足轨迹级一致性、又不引入新的 off-policy 偏差——论文收敛曲线与 PSRL/Laminar 重合（0.473 vs 0.483/0.470）就是证据。</p>
+    </details>
+    <details>
+      <summary>2. 式 1 的融合访存比是 A/(1+2pL)。为什么稀疏 delta 记录是 4 字节而不是 2 字节？p 增大到多少时融合 kernel 不再划算？</summary>
+      <p>每个变化的权重在 GPU 上存成「2 字节 tile 内偏移 + 2 字节 BF16 值」的记录，共 4 字节，是原 BF16 权重的两倍；代价换来的是 tile 对齐（16×64=1,024 个元素，2 字节偏移足够编码）和随机访问的局部性。融合收益来自锚点 tile 只读一次：分母是 1+2pL，分子是 A。当 2pL 接近 A−1 时收益趋近 1×。论文 Figure 14(e) 实测 V=4（A=4, L=3）下加速在修改密度 &lt;1% 时为 1.89–2.65×，直到修改元素超过 24% 才掉破 1×——此时 2×0.24×3=1.44，已接近 A−1=3 的量级，加上 kernel 额外开销后无利可图。</p>
+    </details>
+    <details>
+      <summary>3. 为什么多轮 agentic RL 比纯数学 RL 从 CoRoll 获益更大？</summary>
+      <p>多轮任务（CodeContests 调试）的轨迹会因为等待工具执行、环境反馈而暂停再入队，长尾更严重、版本碎片更多，平均响应长达 4.5K–6.8K token，shrinking batch 问题被放大；同时回入队轨迹打乱 FIFO，使老锚点更难退休。论文 Figure 10(a)(d)–(g) 显示 CodeContests 上加速 1.58–2.90×（对 Laminar）/1.20–2.53×（对 PSRL），而数学任务相对温和。平均 batch 从 4.8 涨到 8.3–12.5、51–64% step 走 fast path，都是混合 batch 把空槽填满的直接结果。</p>
+    </details>
+    <details>
+      <summary>4. 锚点推进（oldest-first）为什么是 O(1)？固定锚点方案为什么慢 29×/84×？</summary>
+      <p>锚点是「最老活跃版本的全量权重」，当最老版本 v₀ 的轨迹跑完，只需把锚点指针指向 v₁、释放第一条更新 R₁——这是改一个索引，O(1)。固定锚点方案始终把 W₀ 当基准，v₀ 退休后要把所有后续 delta 重新以 W₁ 为基重算（rebasing），GPU 上重写全部 delta，V=4 时慢 29.1×、V=8 时慢 84.4×。CoRoll 的链式结构让锚点推进只改指针、不搬数据，实测常数 6.9 ms（V=4 与 V=8 相同）。</p>
+    </details>
+    <details>
+      <summary>5. CoRoll 与 ZeRO / 参数服务器式的权重同步有什么本质区别？为什么它不需要改训练端？</summary>
+      <p><a href="daily-2026-10-23-algo-zero.html">ZeRO</a> 切的是训练侧模型状态（优化器/梯度/参数分片），解决「一个模型怎么装下」；参数服务器解决「权重怎么从训练端送到推理端」，两者都以「整份权重」为单位。CoRoll 切的是<strong>版本维度</strong>：同一个实例里并存多个版本的<strong>同一份权重</strong>，只存一份稠密基准 + 多条稀疏增量。它利用的是 RL 更新在相邻版本间的高稀疏性（&lt;1% 字节变化），把「版本」这一维从「复制整份权重」变成「存 delta」，因此只改 rollout 侧的权重接收与 kernel，不改训练端的 ZeRO/FSDP 分片逻辑，也不改 GRPO/DAPO 算法本身。局限是依赖稀疏性，不适合每步都全量更新的训练场景。</p>
+    </details>
+
+    <h2>参考链接</h2>
+    <ul>
+      <li><a href="https://arxiv.org/abs/2612.16393" target="_blank" rel="noopener">arXiv:2612.16393 · CoRoll: Fast and Memory-Efficient Mixed-Version Rollout for Asynchronous RL Post-Training（Tan, Wang, Lin, Shi；HIT Shenzhen）</a></li>
+      <li>相关：<a href="https://arxiv.org/abs/2402.03300" target="_blank" rel="noopener">GRPO / DeepSeekMath（arXiv:2402.03300）</a> · <a href="https://arxiv.org/abs/2309.06180" target="_blank" rel="noopener">vLLM / PagedAttention（arXiv:2309.06180）</a> · <a href="https://arxiv.org/abs/2503.14476" target="_blank" rel="noopener">DAPO（arXiv:2503.14476）</a> · <a href="https://arxiv.org/abs/2504.12516" target="_blank" rel="noopener">BrowseComp（arXiv:2504.12516）</a></li>
+      <li>站内：
+        <a href="daily-2026-12-11-harness-harnessweaver.html">今日 Harness：HarnessWeaver</a> ·
+        <a href="daily-2026-12-11-algo-fce-pruning.html">今日算法：FCE 剪枝</a> ·
+        <a href="daily-2026-11-25-frontline-arc-rollout-control.html">ARC 组粒度 rollout 控制</a> ·
+        <a href="daily-2026-12-07-frontline-grpo-critical-batch-size.html">GRPO 临界批大小</a> ·
+        <a href="daily-2026-12-01-frontline-js2-agentic-serving.html">JS² agentic serving</a> ·
+        <a href="daily-2026-11-30-frontline-maco-rl.html">Maco-RL 配额异步 rollout</a> ·
+        <a href="daily-2026-10-23-algo-zero.html">ZeRO 权重分片</a></li>
+    </ul>
+  </article>
+
+  <footer>
+    <p>© 2026 Xuanbo Guo · Built with ♥ and hosted on GitHub Pages</p>
+  </footer>
+
+  <script src="../assets/main.js"></script>
+</body>
+</html>

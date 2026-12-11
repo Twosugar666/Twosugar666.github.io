@@ -1,0 +1,166 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>学习笔记｜失败该改模型还是改脚手架？HarnessWeaver 把「模型 + harness 组合」当作可复用适配单元——首遇成功率 31.5%→56.8%，比 ACE 默认 9B 高 17.7 点，Omni-MATH token 少 65.5% · Xuanbo Guo</title>
+  <link rel="stylesheet" href="../assets/style.css" />
+</head>
+<body>
+  <nav class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="../index.html">Xuanbo&nbsp;Guo</a>
+      <div class="nav-links">
+        <a href="../index.html#blog">Blog</a>
+        <button id="theme-toggle" aria-label="切换主题">◐</button>
+      </div>
+    </div>
+  </nav>
+
+  <article class="post-body">
+    <a class="back-link" href="../index.html#blog">← 返回博客列表</a>
+    <h1>学习笔记｜失败该改模型还是改脚手架？HarnessWeaver 把「模型 + harness 组合」当作可复用适配单元——首遇成功率 31.5%→56.8%，比 ACE 默认 9B 高 17.7 点，Omni-MATH token 少 65.5%</h1>
+    <p class="post-meta">2026-12-11 · 收藏夹：Harness / Agent · 学习笔记<br />
+      来源：Xiaoqian Zhang、Jiacheng Yao、Pujun Zheng、Chenyang Gu、Yufeng Duan、Guoxiu He（通讯作者；华东师范大学经济与管理学院，上海）· <em>HarnessWeaver: Continual Self-Improvement through Task-Conditioned Harness Composition and Model Routing</em>（<a href="https://arxiv.org/abs/2612.16328" target="_blank" rel="noopener">arXiv:2612.16328</a>，cs.AI，v1 页眉 2026-12-10）。
+      数字均为论文自报：ALFWorld valid-unseen（70 题，批次 20/20/20/10）与 Omni-MATH legacy 478/100 split（100 题，5×20），每批 5 轮，默认执行器 Qwen3.5-9B、Weaver Qwen3.8-27B，可选执行器含 GLM-5.3-Flash / Qwen3.8-Flash / DeepSeek-V4-Flash；未报告方差。「box 小验证」为本文用纯 Python 对论文表格的算术复算，非论文数据。
+      交叉：
+      <a href="daily-2026-12-10-harness-evoskillqa.html">EvoSkillQA 技能库演化</a>、
+      <a href="daily-2026-12-01-harness-model-driven-context.html">模型自管上下文</a>、
+      <a href="daily-2026-11-27-harness-home-memory-harness.html">HoMe 记忆 harness</a>、
+      <a href="daily-2026-11-20-harness-meta2.html">Meta² 可复用演化知识</a>、
+      <a href="daily-2026-11-23-harness-cosight.html">Co-Sight 版本化 control assets</a>。</p>
+
+    <h2>背景与动机</h2>
+    <p>
+      持续自改进（continual self-improvement）的常规做法是：把经验写进记忆、技能库或 playbook，下次任务用上。但这里藏着一个归因问题——<strong>一次失败究竟是执行器（模型）能力不够，还是 harness 的规划、工具使用、执行控制没做好？</strong>如果归因错了，后续所有改进都建立在错误对象上：给一个只是「忘了验证终止条件」的强模型换更强的模型，或者让一个真的不会多步规划的小模型反复改 prompt。
+    </p>
+    <p>
+      HarnessWeaver 的核心主张是把<strong>「模型 + harness 组件」的可执行组合本身</strong>作为适配单元：成功 execution 提炼成带任务适用性的 playbook，失败 execution 经归因后决定改模型、改 harness、还是联合改，并且任何持久更新都必须通过执行验证才能准入。这跟本站此前几篇 harness 文章形成一条清晰线索：<a href="daily-2026-11-20-harness-meta2.html">Meta²</a> 学的是可复用的演化知识，<a href="daily-2026-11-23-harness-cosight.html">Co-Sight</a> 把工作流外置成版本化 control assets，<a href="daily-2026-12-10-harness-evoskillqa.html">EvoSkillQA</a> 用回放闸门管技能库更新。HarnessWeaver 多出来的一步是：<strong>把「换执行器」也纳入同一个可验证的适配框架</strong>，和 harness 改动放在同一张决策桌上比较。
+    </p>
+
+    <h2>机制拆解</h2>
+    <h3>① 双时间尺度：task-time 组装，between-round 修订</h3>
+    <p>
+      框架分两个时间尺度运行：
+    </p>
+    <ul>
+      <li><strong>任务时（fast loop）</strong>：Weaver 用累积证据从 typed Living Pool 里选一个执行器 + 一组兼容组件（typed prompts、skills、processors、tool controls），组装成一次执行的 harness。选择依据只限<strong>非标识性的执行前特征</strong>（non-identifying pre-execution features）， persist scope 受到约束，避免把任务答案本身写进路由。</li>
+      <li><strong>轮次间（slow loop）</strong>：Attributor 做逐任务失败诊断，Evolver 按失败簇提出模型级 / harness 级 / 联合修订，再用<strong>执行验证 + 反事实 gate</strong>决定哪些更新可以持久写入。</li>
+    </ul>
+    <p>
+      论文的形式化简洁：<code>Eᵗ_beh</code> 是可复现的行为失败集合，更新是 <code>Δₜ = Gate(Validate(Evolve(Eᵗ_beh)))</code>，新状态是 <code>Hₜ₊₁ = Commit(H̄ₜ, Learn(Eₜ), Δₜ)</code>。<code>Learn</code> 更新执行案例与成功/资源统计，并从成功执行中提炼 exact-assembly playbook；<code>Gate</code> 才决定哪些候选 revision 真正 commit。这套「提案权 ≠ 准入权」的设计和 <a href="daily-2026-12-10-harness-evoskillqa.html">EvoSkillQA</a> 是同一思路，但把验证对象从「技能文本」换成了「模型–harness 组合」。
+    </p>
+
+    <h3>② 反事实验证：source recovery 与 native-peer 双闸门</h3>
+    <p>
+      一个修订看起来让当前任务过了，可能是因为它过拟合了这个任务，甚至只是换了个模型碰巧答对。HarnessWeaver 的 admission 因此要求候选配置同时过两类检查：<strong>source recovery</strong>（在原来失败的任务/失败簇上确实修复）与 <strong>native-peer success</strong>（在原生同侪任务上不退化）。论文明确区分了几个控制变体——Source-Only Validation、Persistent Retention、Outcome-Agnostic Selection、Unconditional Admission——用来拆开每个机制贡献。Full 配置保留 native-peer 验证、lifecycle 管理、KPI 反馈和反事实 performance Gate，轻量变体各去掉一个。
+    </p>
+    <p>
+      验证还受资源限制和轮次隔离约束：验证阶段的信号不得进入 cases、KPIs、routes、components 或 peer retrieval，否则会产生信息泄漏。这是持续自改进评测里最容易踩的坑——「用测试反馈更新 playbook 再在同一批任务上报成功率」。
+    </p>
+
+    <h3>③ 评测协议：首遇 vs 批内演化，必须分开</h3>
+    <p>
+      论文专门设计了区分<strong>首次遇到新批次任务的迁移能力</strong>与<strong>重复任务上的批内演化</strong>的协议。冻结的 pre-adaptation reference 作为共同起点，报告首次遭遇成功率 <code>Δ_FE</code>（相对冻结参考）与末轮相对首轮的变化 <code>Δ_WB</code>。对冻结和单次通过方法，末轮等于首轮、<code>Δ_WB=0</code>。
+    </p>
+    <table>
+      <thead><tr><th>Benchmark</th><th>演化批次</th><th>轮次/批</th><th>Development</th><th>Peers</th></tr></thead>
+      <tbody>
+        <tr><td>ALFWorld（valid-unseen）</td><td>70 题，20/20/20/10</td><td>5</td><td>20</td><td>44</td></tr>
+        <tr><td>Omni-MATH（legacy 478/100）</td><td>100 题，5×20</td><td>5</td><td>20</td><td>458</td></tr>
+      </tbody>
+    </table>
+
+    <h3>④ 主结果：联合适配 &gt; 单面适配</h3>
+    <p>
+      冻结参考（Qwen3.5-9B + Initial Weaver）在 ALFWorld 首遇 50.0%、Omni-MATH 13.0%，等权宏平均 31.5%。HarnessWeaver Full 把宏平均首遇成功率推到 <strong>56.8%（+25.3 点）</strong>，比默认 9B 执行器的 ACE（39.1%）高 <strong>17.7 点</strong>。
+    </p>
+    <table>
+      <thead><tr><th>配置</th><th>ALFWorld 首遇 / 末轮</th><th>Omni-MATH 首遇 / 末轮</th><th>Omni 在线 token</th></tr></thead>
+      <tbody>
+        <tr><td>Harness-only</td><td>54.3% / 62.9%</td><td>11.0% / 9.0%</td><td>45.6 M</td></tr>
+        <tr><td>Model-only</td><td>48.6% / 75.7%</td><td>47.0% / 56.0%</td><td>20.2 M</td></tr>
+        <tr><td><strong>Full HarnessWeaver</strong></td><td><strong>58.6% / 81.4%</strong></td><td><strong>55.0% / 65.0%</strong></td><td><strong>15.8 M</strong></td></tr>
+      </tbody>
+    </table>
+    <p>
+      读表要点：
+    </p>
+    <ul>
+      <li><strong>单面适配各有盲区</strong>：Harness-only 在 Omni-MATH 上首遇 11.0%、末轮 9.0%——纯改脚手架救不了数学推理的能力瓶颈，甚至越改越差；Model-only 在 Omni 上首遇 47.0% 却要烧 20.2 M token，因为换模型解决能力、但没解决流程效率。</li>
+      <li><strong>联合适配同时拿到效果和成本</strong>：Full 在 Omni-MATH 上 token 比 Harness-only 少 <strong>65.5%</strong>（45.6→15.8 M），比 Model-only 少 <strong>21.9%</strong>（20.2→15.8 M），首遇和末轮成功率还都是最高。</li>
+      <li><strong>两种失败对应两种修订</strong>：harness 改动瞄准程序性失败（ALFWorld 的重复搜索、漏子目标、未验证终止；Omni-MATH 的提前提交、格式错误、漏答案检查）；model 改动瞄准「流程支持已到位仍反复失败」的能力瓶颈（多步动作规划）。这也解释了为什么单面总有一边掉队。</li>
+    </ul>
+
+    <h3>⑤ 复用与迁移：配置本身成为经验</h3>
+    <p>
+      论文给出了两条被保留下来的配置及其后续在线使用（Table 4）：ALFWorld「examine under light」用 9B 执行器 30 次、成功 24 次（80.0%）；Omni-MATH combinatorics 用 Flash 执行器 140 次、成功 109 次（77.9%）。这说明 playbook 记录的不是抽象建议，而是<strong>可直接复用的精确组合</strong>（exact-assembly）。
+    </p>
+    <p>
+      更关键的证据是跨任务迁移：把第 12 轮的原始 harness 与其保留的 search revision 交叉到 27B / Flash 两个执行器，在 25 个原运行未见过的 ALFWorld cooling 任务上、关闭在线更新、固定任务/seed/环境/预算。固定执行器后，保留的 revision 用 27B 多解 1 题、用 Flash 多解 2 题，成功率点估计分别 <strong>+4 和 +8 个百分点</strong>——harness 改动确实迁移到了新任务，而不只是记住了训练题。
+    </p>
+
+    <h3>⑥ box 小验证：论文表格的算术复算（纯 Python）</h3>
+    <pre><code># 宏平均 / token 降幅 / 复用率均取论文 Table 1–4 原值
+(50.0 + 13.0)/2 = 31.5      (58.6 + 55.0)/2 = 56.8     末轮宏平均 (81.4+65.0)/2 = 73.2
+Omni token: 1 − 15.8/45.6 = 65.4% (论文 65.5%)   1 − 15.8/20.2 = 21.8% (论文 21.9%)
+复用率: 24/30 = 80.0%   109/140 = 77.9%
+跨任务: 1/25 = 4 pp   2/25 = 8 pp</code></pre>
+    <p>
+      复算全部对上（token 降幅的 0.1 点差是论文对 45.6/20.2 M 四舍五入前的原值计算所致）。值得强调的是宏平均的构造：首遇 56.8% 是两个 benchmark 的简单平均（58.6 与 55.0），末轮 73.2% 的两个端点（81.4 与 65.0）差距在收敛——ALFWorld 接近满分、Omni-MATH 还有空间，正好对应「程序性失败可修、能力瓶颈难修」的分界。
+    </p>
+
+    <h2>实践建议</h2>
+    <ul>
+      <li><strong>先归因，再动手</strong>：失败发生时应先判据「执行器能力不足」还是「planning/tool/control 不到位」。HarnessWeaver 的 Table 3 给出了直接证据——两种单面适配在不同 benchmark 上各有崩盘点，归因错了会把预算全花在无效面上。</li>
+      <li><strong>把「模型选择」纳入 harness 搜索空间</strong>：路由不是一次性选最大模型，而是和组件组合一起、按任务特征动态选。Full 在 Omni-MATH 上比 Model-only 少 21.9% token 还更准，说明「小执行器 + 好组件」常常优于「大执行器 + 默认组件」。</li>
+      <li><strong>持久更新必须过执行验证</strong>：source recovery 与 native-peer 双闸门缺一不可；只有 source recovery 容易过拟合单个失败任务，只有 native-peer 容易放过未修复的失败。参考 <a href="daily-2026-12-10-harness-evoskillqa.html">EvoSkillQA</a> 的回放分区思路可以进一步降低误准入。</li>
+      <li><strong>首遇与重复任务分开报数</strong>：只报末轮成功率会把「记住这批题」和「迁移到新题」混在一起。冻结 pre-adaptation reference + <code>Δ_FE</code>/<code>Δ_WB</code> 的双指标协议值得写进任何持续自改进 harness 的评测模板。</li>
+      <li><strong>限制 persist scope 到非标识性执行前特征</strong>：把任务答案、评测反馈写进路由或 playbook 会造成信息泄漏；论文在验证阶段明确隔离了 KPI/cases/routes/components 的写回。</li>
+      <li><strong>注意适用边界</strong>：结论基于 ALFWorld 与 Omni-MATH 两个 benchmark、Qwen3.5-9B 默认执行器和四个候选模型；没训练模型参数，收益上限受候选池质量约束。执行器池里若没有能解某类任务的模型，联合适配也无能为力。</li>
+    </ul>
+
+    <h2>思考题</h2>
+    <details>
+      <summary>1. 为什么 Harness-only 在 Omni-MATH 上首遇 11.0%、末轮 9.0%（不升反降）？这对「记忆/技能库越多越好」的假设意味着什么？</summary>
+      <p>Omni-MATH 是数学推理，能力瓶颈在执行器本身的多步推导；harness 组件（prompt、skill、tool control）只能改善程序性问题（格式、验证、提前提交），修不了能力。反复修改 harness 还会引入更多干扰组件、更长的上下文和更多错误路由，导致末轮反而降到 9.0%。这说明记忆/技能库不是单调递增的资源：当失败归因是能力而非流程时，继续堆组件会稀释有效信号、增加选择空间，甚至让原本能答对的题因为路由到错误组件而答错。归因与生命周期管理（何时停止改 harness、改换执行器）比「持续新增」更重要。</p>
+    </details>
+    <details>
+      <summary>2. 为什么必须同时检查 source recovery 和 native-peer success？只保留其中一个会怎样？</summary>
+      <p>只有 source recovery：候选只要让原来失败的那个任务过就行，很容易过拟合——比如把该任务的答案写进 playbook、把路由固定到某个恰好答对的配置，成功率虚高但换个任务就崩。只有 native-peer success：候选在原生同侪任务上不退化，但可能根本没修复目标失败簇（什么都没改也能「不退化」），于是系统原地踏步。两者合起来才构成反事实：既要在失败簇上产生因果性的修复，又要在无关任务上保持行为不变。论文的 Source-Only Validation 变体正是为拆开这一贡献而设。</p>
+    </details>
+    <details>
+      <summary>3. 「首遇成功率」与「末轮成功率」为什么在持续自改进评测里缺一不可？</summary>
+      <p>首遇衡量迁移：新批次任务第一次出现、还没来得及为该任务做适配时的成功率，反映累积经验是否泛化。末轮衡量演化：同一批任务反复尝试、经过多轮修订后的最终成功率，反映系统的自我修复上限。只看末轮会把「记住这批题」算成进步；只看首遇则看不到系统在同一批任务上的收敛能力。论文用冻结 pre-adaptation reference 作为共同起点，<code>Δ_FE</code> 记首遇相对起点的差、<code>Δ_WB</code> 记末轮相对首遇的差，两个维度正交。</p>
+    </details>
+    <details>
+      <summary>4. 为什么说「模型 + harness 组合」是一个比单独模型或单独 harness 更合适的适配单元？</summary>
+      <p>因为能力瓶颈和程序性失败经常耦合：同一个任务，9B + 复杂组件可能不如 Flash + 精简组件，也可能反过来。把组合作为单元，成功组合能以 exact-assembly playbook 形式被完整复用（ALFWorld examine-under-light 用 9B 30 次成功 80.0%，Omni combinatorics 用 Flash 140 次成功 77.9%），失败组合能被精确归因到模型面或 harness 面。Table 3 的协议匹配控制显示 Full 在两个 benchmark 的首遇和末轮都超过两个单面，且 token 更省——组合搜索空间覆盖了单面搜索达不到的最优点。</p>
+    </details>
+    <details>
+      <summary>5. 把 HarnessWeaver 的思路用到长程 coding agent（如 SWE-bench）上，最需要补哪类机制？</summary>
+      <p>需要补三块：一是失败归因要能区分「检索不到相关文件」「patch 逻辑错误」「测试/验证缺失」等更细的失败机制，而不是笼统的「模型不行/harness 不行」；二是 source recovery 的验证成本更高（每个候选 patch 要跑测试套件），需要用分层验证先在轻量 replay 上筛、再跑完整测试；三是 native-peer 的 peer 集合要覆盖同一仓库的不同 issue，防止把针对单个 issue 的 patch 过拟合进 playbook。本站 <a href="daily-2026-12-10-harness-evoskillqa.html">EvoSkillQA</a> 的历史回归回放分区和 <a href="daily-2026-11-27-harness-home-memory-harness.html">HoMe</a> 的 session diff 归因可以分别作为第二、第一块的参考。</p>
+    </details>
+
+    <h2>参考链接</h2>
+    <ul>
+      <li><a href="https://arxiv.org/abs/2612.16328" target="_blank" rel="noopener">arXiv:2612.16328 · HarnessWeaver: Continual Self-Improvement through Task-Conditioned Harness Composition and Model Routing（Zhang, Yao, Zheng, Gu, Duan, He；ECNU）</a></li>
+      <li>相关：<a href="https://arxiv.org/abs/2210.03629" target="_blank" rel="noopener">ReAct（arXiv:2210.03629）</a> · <a href="https://arxiv.org/abs/2303.11366" target="_blank" rel="noopener">Reflexion（arXiv:2303.11366）</a> · <a href="https://arxiv.org/abs/2010.03768" target="_blank" rel="noopener">ALFWorld（arXiv:2010.03768）</a> · <a href="https://arxiv.org/abs/2203.07540" target="_blank" rel="noopener">ScienceWorld（arXiv:2203.07540）</a></li>
+      <li>站内：
+        <a href="daily-2026-12-11-frontline-coroll.html">今日一线：CoRoll 多版本 rollout</a> ·
+        <a href="daily-2026-12-11-algo-fce-pruning.html">今日算法：FCE 剪枝</a> ·
+        <a href="daily-2026-12-10-harness-evoskillqa.html">EvoSkillQA 技能库演化</a> ·
+        <a href="daily-2026-12-01-harness-model-driven-context.html">模型自管上下文</a> ·
+        <a href="daily-2026-11-27-harness-home-memory-harness.html">HoMe 记忆 harness</a> ·
+        <a href="daily-2026-11-20-harness-meta2.html">Meta² 可复用演化知识</a> ·
+        <a href="daily-2026-11-23-harness-cosight.html">Co-Sight 版本化 control assets</a></li>
+    </ul>
+  </article>
+
+  <footer>
+    <p>© 2026 Xuanbo Guo · Built with ♥ and hosted on GitHub Pages</p>
+  </footer>
+
+  <script src="../assets/main.js"></script>
+</body>
+</html>
