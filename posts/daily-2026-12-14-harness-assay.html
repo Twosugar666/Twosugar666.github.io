@@ -1,0 +1,169 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>学习笔记｜ASSAY：Harness 编辑该在 Agent 分叉的那个状态上做检验——前缀树定位 + 同点反事实配对 + 序列准入 · Xuanbo Guo</title>
+  <link rel="stylesheet" href="../assets/style.css" />
+</head>
+<body>
+  <nav class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="../index.html">Xuanbo&nbsp;Guo</a>
+      <div class="nav-links">
+        <a href="../index.html#blog">Blog</a>
+        <button id="theme-toggle" aria-label="切换主题">◐</button>
+      </div>
+    </div>
+  </nav>
+
+  <article class="post-body">
+    <a class="back-link" href="../index.html#blog">← 返回博客列表</a>
+    <h1>学习笔记｜ASSAY：Harness 编辑该在 Agent 分叉的那个状态上做检验——前缀树定位 + 同点反事实配对 + 序列准入</h1>
+    <p class="post-meta">2026-12-14 · 收藏夹：Harness / Agent · 学习笔记<br />
+      来源：Yang Meng（University of Chicago，通讯）、Jiachun Li（MIT）、Qizheng Zhang（Stanford）、Zhenya Liu、Zhuokai Zhao、Yuxin Chen 等（† Equal contribution，‡ Equal advising）· <em>ASSAY: Testing Harness Edits Where the Agent Fails</em>（<a href="https://arxiv.org/abs/2612.17171" target="_blank" rel="noopener">arXiv:2612.17171</a>，v1 2026-12-10，cs.LG / cs.CL / cs.AI）。
+      机构、数字均按论文原文；「box 小实验」一节为本文在 box 上的复算与模拟，非论文数据。
+      交叉：<a href="daily-2026-12-03-harness-evidencetree.html">EvidenceTree</a>、
+      <a href="daily-2026-12-02-harness-model-or-scaffold.html">Model or Scaffold?</a>、
+      <a href="daily-2026-11-27-harness-home-memory-harness.html">HoMe</a>、
+      <a href="daily-2026-10-30-harness-spine.html">Spine</a>。</p>
+
+    <h2>这篇解决什么</h2>
+    <p>
+      自动 harness 演化（automated harness evolution）的做法是：冻结模型，只改它外面的 prompt、工具、记忆与控制逻辑；每一轮用失败的轨迹去驱动"编辑提案"，再检验编辑是否有效。ASSAY 指出这套流程有个根本性缺陷——<strong>用轨迹的最终结果（outcome）同时承担两件它做不好的事</strong>：
+    </p>
+    <ul>
+      <li><strong>定不好"哪里错了"</strong>：结果只在 episode 结束时才出现，它不告诉你运行是在哪个状态开始走偏的；</li>
+      <li><strong>定不好"编辑有没有用"</strong>：一次重跑成功，可能是原 harness 本来就能成功，也可能是编辑根本没被触发——成功无法归因到编辑。</li>
+    </ul>
+    <p>
+      论文用一个具体例子说明：同一个 WebShop 任务的 12 次运行，成功组和失败组在 <strong>step 3</strong> 就分道扬镳，但失败要等到 <strong>step 15</strong> 才被标记；而原封不动的 harness 重跑也有相当概率成功。把这两件事交给最终结果，等于拿一个延迟 12 步、且混入随机性的信号去驱动编辑。
+    </p>
+
+    <h2>核心思想：把每个候选编辑当成"假设"</h2>
+    <h3>① 从 outcome 到 hypothesis</h3>
+    <p>
+      ASSAY 把一个候选编辑 δ 重新定义为一条可检验的假设：<strong>在某个特定执行状态 s 上，做这个改动会提高成功的概率</strong>，形式化为
+    </p>
+    <pre><code>Δ̄_δ = E_{s ~ F_δ}[ Δ_δ(s) ] &gt; 0        (论文式 2)
+
+δ   : 候选编辑（prompt / tool / memory / control logic）
+m   : 提案者给出的作用机制（只用于引导提案与筛查，本身不被检验）
+F_δ : 编辑"会激活"的那些状态分布
+Δ_δ(s): 在状态 s 上，开/关编辑的成功率差</code></pre>
+    <p>
+      两个关键松弛：假设不声称 δ 在所有状态都有益——它可能在某些状态有害，单个回归样本不构成反驳；机制 m 也不被检验——正的估计只说明"δ 在它起作用的地方提高了成功率"，不保证是通过 m 起的作用。这个区分把"解释"和"证据"拆开，避免了大量关于作用机理的无效争论。
+    </p>
+
+    <h3>② Locate：用前缀树找"成功与失败分叉的状态"</h3>
+    <p>
+      每轮对当前 harness 的每个任务跑多个种子，把所有轨迹合并成一棵<strong>前缀树</strong>。树上每个节点记录"经过它的运行里有多少成功"，并按一个优先级公式着色：分叉点的优先级由"在这里分开的失败轨迹"的紧迫程度决定。失败轨迹若没有可对比的成功轨迹（没有成功运行与它共享这段前缀），保留一半优先级。分叉节点就是候选编辑要针对的 case：一个在第 3 步与成功组分开、在第 15 步才被判失败的失败轨迹，其 case 定位在第 3 步的状态，而不是第 15 步。
+    </p>
+
+    <h3>③ Test：在同一状态做配对反事实运行</h3>
+    <p>
+      提案生成后，ASSAY 从分叉状态出发，做<strong>开/编辑（on）与关/编辑（off）的配对续跑</strong>：从同一个状态劈开两条分支，一条带编辑、一条不带，比较结果。这样就把"是不是编辑的功劳"这个归因问题变成了受控实验——两条分支共享完全相同的历史前缀，唯一差别就是编辑。共享前缀的重放让一对 on/off 的 token 成本下降 <strong>35–52%</strong>。
+    </p>
+    <ul>
+      <li>先做 in-sample 检验：在提案者看到的状态上，看编辑是否在假设激活的位置起作用（screen）；</li>
+      <li>对从第 1 步就生效的编辑，用同任务上的配对整轨迹检验；</li>
+      <li>再做 held-out 检验：在提案者从未见过的状态上重复配对运行，用<strong>序列检验</strong>决定准入。</li>
+    </ul>
+
+    <h3>④ Admit：序列检验守住准入闸门</h3>
+    <p>
+      准入条件是三条同时满足：
+    </p>
+    <pre><code>P_adm ≥ 0.9         # 序列检验的采纳置信度
+ā = (n₁₀ − n₀₁) / n &gt; 0   # 配对差异：on 胜次数减 on 负次数，占配对数比例
+n ≥ 4               # 最少配对数</code></pre>
+    <p>
+      其中 n₁₀ 是"开成功、关失败"的配对数，n₀₁ 是"开失败、关成功"的配对数。通过的编辑被接纳进下一轮 harness（H_{t+1} = H_t ∪ {δ}），没有通过则保持不变。<strong>同一轮接纳的多个编辑分别独立对 H_t 检验</strong>，它们的联合效果只在下一轮体现——下一轮用新 harness 产生的全新轨迹重新建树。这个设计避免了"多个编辑同时进、互相干扰却无法归因"的混乱。
+    </p>
+
+    <h2>实验与数字</h2>
+    <h3>⑤ 四个基准、两个执行模型</h3>
+    <p>
+      基准：WebShop（搜索点击购物）、ScienceWorld（文本命令的科学实验）、AppWorld（写 API 代码完成 app 任务）、GAIA2（工具调用的多 app 助手场景）。执行模型：Qwen3.8-27B 与 DeepSeek V4.1-Flash。指标：WebShop / AppWorld / GAIA2 报成功率，ScienceWorld 报 0–100 均分。
+    </p>
+    <p>
+      结果：<strong>八个"基准 × 执行模型"设置里，ASSAY 全部拿到演化方法中最高的测试分，在相同 rollout 预算下平均高出最强基线 5.6 分</strong>（论文 Table 1）。起始 harness H₀ 到各方法的表现差异很大，而且没有哪个基线在所有设置上恒强：SkillOpt 在 ScienceWorld 和 AppWorld 最强，GEPA 或 Meta-Harness 在 WebShop 最强，SkillOpt 或 GEPA 在 GAIA2 最强——这说明"按基准自适应"的演化本身就很重要，而 ASSAY 的统一机制能覆盖全部八种设置。
+    </p>
+    <table>
+      <thead><tr><th>维度</th><th>起始 harness H₀</th><th>ASSAY</th><th>关键机制</th></tr></thead>
+      <tbody>
+        <tr><td>4 基准 × 2 模型 = 8 设置</td><td>最弱基线（如 WebShop 27B 仅 15.5%）</td><td>8/8 设置最高；平均 +5.6 分 vs 最强基线</td><td>定位分叉 + 同态配对 + 序列准入</td></tr>
+        <tr><td>配对 on/off 成本</td><td>各跑整条轨迹</td><td>共享前缀，token −35~52%</td><td>前缀树重放</td></tr>
+        <tr><td>准入误判控制</td><td>单次结果定生死</td><td>P_adm≥0.9 + ā&gt;0 + n≥4</td><td>held-out 序列检验</td></tr>
+      </tbody>
+    </table>
+    <p>
+      消融和"针对参考效应（reference effects）的审计"进一步支持了三个设计选择：去掉前缀树定位、改成整轨迹单次运行、或在提案者见过的数据上准入，都会让表现下降（论文 Figure 5 与相关消融）。
+    </p>
+
+    <h3>⑥ box 小实验：分叉定位、配对成本与序列准入</h3>
+    <pre><code># 纯 Python，seed=20261214；box 模拟，非论文数据
+[B1] 12 runs(4 pass/8 fail) 合成轨迹: 首次分叉 state index = 3
+[B1] 但按最终结果标记, 失败到 step 15 才可见 -> 定位滞后 12 步
+[B2] 一对 on/off: 不共享 520 token, 共享前缀 320 token -> 省 38.5% (论文 35-52%)
+[B3] 准入模拟(正态近似 P_adm, 3000 次/组):
+       真有增益 (p_win=.55,p_lose=.20): 采纳率 97.4%, 平均停机样本 10.2
+       零效应   (p_win=.30,p_lose=.30): 采纳率 37.3%, 平均停机样本 29.1
+       真有伤害 (p_win=.20,p_lose=.55): 采纳率  4.3%, 平均停机样本 38.5</code></pre>
+    <p>
+      读法：(1) B1 复现了论文 Figure 1 的核心动机——分叉发生在早期（第 3 步），但结果标签迟到第 15 步，用 outcome 定位必然滞后；(2) B2 用一个"前缀 200 + 尾 60"的简单算术落在论文 35–52% 的区间内，说明重放共享前缀为何便宜；(3) B3 用简化的正态近似把三条准入规则跑成三种真实效应：真有增益时高采纳、快停机；真有伤害时几乎不采纳；零效应时采纳率 37.3% 偏高、停机样本 29.1 偏长——这提示 <strong>P_adm≥0.9 的阈值在零效应附近并非绝对安全</strong>，实际系统还需配合 ā&gt;0 与更多 held-out 状态来压低假阳性。这组数字是模拟值，用来展示机制的统计性质，不能当作论文的实测结果。
+    </p>
+
+    <h2>与已有 harness 工作的关系</h2>
+    <ul>
+      <li><strong>vs. 轨迹结果驱动的演化</strong>（如 <a href="daily-2026-12-03-harness-evidencetree.html">EvidenceTree</a> 的确认式 harness、<a href="daily-2026-11-27-harness-home-memory-harness.html">HoMe</a> 的记忆优化）：这些方法也做验证，但 ASSAY 把"定位"和"检验"都钉在同一次分叉状态上，用配对外事实替代单次结果，归因更干净。</li>
+      <li><strong>vs. 静态 harness 设计</strong>（如 <a href="daily-2026-10-30-harness-spine.html">Spine</a> 的 work scope、<a href="daily-2026-12-02-harness-model-or-scaffold.html">Model or Scaffold?</a> 的能力归因）：那两篇关心 harness 的结构与模型/脚手架的能力边界，ASSAY 关心的是"演化过程中如何可信地接纳一次编辑"，是方法论层面。</li>
+      <li><strong>思想源流</strong>：论文明确把 Locate 类比于 delta debugging（Zeller 2002）的"隔离分叉状态"和统计故障定位（Jones & Harrold 2005）；Admit 类比于多臂赌博机里的 racing（Maron & Moore 1994）与序列检验（Wald 1945；Howard et al. 2021）——把软件调试和统计实验设计的成熟工具搬进 harness 演化。</li>
+    </ul>
+
+    <h2>实践建议</h2>
+    <ul>
+      <li><strong>每个任务每轮至少跑多个种子</strong>：单次运行建不出有统计意义的前缀树，也无从定位"成功/失败分叉点"；论文的做法正是每轮多次运行再合并。</li>
+      <li><strong>把编辑提案绑定到具体状态</strong>：提案时同时输出"它应在哪个状态激活"，否则无法做同点配对， screen 也就失去意义。</li>
+      <li><strong>配对一定要从同一历史前缀劈开</strong>：这是把"成功是不是编辑的功劳"变成受控实验的关键，也顺带省下 35–52% 的 token。</li>
+      <li><strong>held-out 状态上做准入</strong>：提案者见过的数据会被过拟合，序列检验要放到没参与提案的状态上；阈值 P_adm≥0.9 之外，务必保留 ā&gt;0 与 n≥4 两条硬条件。</li>
+      <li><strong>同轮多个编辑独立检验</strong>：不要一次性接纳一堆互相作用的编辑；让联合效果在下一轮重新建树后体现，才能持续归因。</li>
+    </ul>
+
+    <h2>思考题</h2>
+    <details>
+      <summary>1. 为什么"一次重跑成功"不能证明编辑有效？论文为此做了什么设计？</summary>
+      <p>因为执行是随机的，同一 harness 重跑也可能成功；而且编辑可能根本没被触发，成功发生在编辑不起作用的路径上。论文用配对反事实运行解决：从编辑应当激活的那个状态劈开，一条带编辑一条不带，共享完全相同的前缀，只差编辑本身。这样才能把成功归因到编辑，而不是随机性或未触发的编辑。再叠加 held-out 上的序列检验，防止在提案者见过的数据上过拟合。</p>
+    </details>
+    <details>
+      <summary>2. 前缀树在 ASSAY 里承担了两个角色，分别是什么？</summary>
+      <p>第一是<strong>定位</strong>：把同一任务的多次运行Merge成前缀树，找到成功组与失败组分开的那个节点，把失败轨迹的"case"从最终结果（step 15）前移到真实分叉点（step 3）。第二是<strong>降低检验成本</strong>：配对 on/off 运行从同一状态劈开，共享前缀只需重放一次，论文实测每对 token 下降 35–52%。两个角色都依赖"轨迹有公共前缀"这一 agent RL 的结构特性（同话题可参见今日一线 <a href="daily-2026-12-14-frontline-tree-msa.html">Tree-MSA</a> 如何利用前缀树消除训练期重算）。</p>
+    </details>
+    <details>
+      <summary>3. 为什么机制 m 只用于引导提案而不作为检验对象？这样做失去什么、换来什么？</summary>
+      <p>失去的是"确证编辑通过所称机制起效"的能力——一个编辑可能因为完全意外的路径提升成功率，ASSAY 依然接纳它。换来的是证据标准的稳健：命题变成"在它激活的地方，这个编辑平均提高成功率"，这是可直接用配对实验估计的量；而机制解释往往是不可证伪的文字叙述，把它纳入检验会让准入变成一场关于解释的争论。box B3 也暗示，过度依赖难以验证的中间量会放大假阳性。</p>
+    </details>
+    <details>
+      <summary>4. （开放题）P_adm≥0.9、ā&gt;0、n≥4 三条准入规则各防住哪类错误？box B3 的零效应采纳率 37.3% 说明什么？</summary>
+      <p>n≥4 防住小样本偶然性（少数几次碰巧成功）；ā&gt;0 防住"净效果为负却被 P_adm 误判"的方向错误；P_adm≥0.9 是序列检验的置信度闸门，允许在证据充分时早停、证据不足时继续采样。B3 的零效应采纳率 37.3% 用的是简化正态近似，说明单靠一个置信度阈值在零效应附近仍有相当假阳性——真实系统需要靠更多 held-out 状态、配对差异的效应量门槛、以及多轮回归监控来兜底，这也解释了论文为何额外做"针对参考效应的审计"。</p>
+    </details>
+
+    <h2>参考链接</h2>
+    <ul>
+      <li><a href="https://arxiv.org/abs/2612.17171" target="_blank" rel="noopener">arXiv:2612.17171 · ASSAY: Testing Harness Edits Where the Agent Fails（Meng et al., UChicago / MIT / Stanford）</a></li>
+      <li>站内：
+        <a href="daily-2026-12-03-harness-evidencetree.html">EvidenceTree 可审计确认 harness</a> ·
+        <a href="daily-2026-12-02-harness-model-or-scaffold.html">Model or Scaffold? 能力归因</a> ·
+        <a href="daily-2026-11-27-harness-home-memory-harness.html">HoMe 记忆系统优化</a> ·
+        <a href="daily-2026-10-30-harness-spine.html">Spine work scope</a> ·
+        <a href="daily-2026-12-14-frontline-tree-msa.html">今日一线：Tree-MSA</a></li>
+    </ul>
+  </article>
+
+  <footer>
+    <p>© 2026 Xuanbo Guo · Built with ♥ and hosted on GitHub Pages</p>
+  </footer>
+
+  <script src="../assets/main.js"></script>
+</body>
+</html>
