@@ -1,0 +1,222 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>学习笔记｜Barnes–Hut 树码进入 KV 注意力：Birch-TC 用 Stein 恒等式推四阶远场、极值理论开盒、GPU BIRCH 聚类，把「读整段 KV」变成四精度分层——RTX 5090 256k kernel 7.37×、1,760 GB/s（98.2% 峰值），128k 端到端 1.45× 且只读 8.4% KV · Xuanbo Guo</title>
+  <link rel="stylesheet" href="../assets/style.css" />
+</head>
+<body>
+  <nav class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="../index.html">Xuanbo&nbsp;Guo</a>
+      <div class="nav-links">
+        <a href="../index.html#blog">Blog</a>
+        <button id="theme-toggle" aria-label="切换主题">◐</button>
+      </div>
+    </div>
+  </nav>
+
+  <article class="post-body">
+    <a class="back-link" href="../index.html#blog">← 返回博客列表</a>
+    <h1>学习笔记｜Barnes–Hut 树码进入 KV 注意力：Birch-TC 用 Stein 恒等式推四阶远场、极值理论开盒、GPU BIRCH 聚类，把「读整段 KV」变成四精度分层——RTX 5090 256k kernel 7.37×、1,760 GB/s（98.2% 峰值），128k 端到端 1.45× 且只读 8.4% KV</h1>
+    <p class="post-meta">2026-12-15 · 收藏夹：算法 / Infra · 学习笔记<br />
+      来源：Bérenger Bramas（共同作者，Inria CAMUS / ICube ICPS / University of Strasbourg）、Clément Flint（Inria CAMUS / ICube ICPS / University of Strasbourg）· <em>Treecode Attention: Multipole Far-Field Approximations for Sub-Linear Long-Context LLM Decoding on GPUs</em>（<a href="https://arxiv.org/abs/2612.18616" target="_blank" rel="noopener">arXiv:2612.18616</a>，cs.LG，v1 页眉日期 2026-12-11；预印本，代码与实验日志见论文给出的 GitLab 链接）。数字均为论文自报；「box 小验证」一节的 Monte Carlo、阈值与算术复算为本文用纯 Python 完成，非论文实测。
+      交叉：
+      <a href="daily-2026-11-30-algo-streaming-llm.html">StreamingLLM / attention sink</a>、
+      <a href="daily-2026-12-02-algo-nsa.html">NSA</a>、
+      <a href="daily-2026-12-01-algo-direct-access-attention.html">Direct access attention</a>、
+      <a href="daily-2026-10-08-algo-flashattention.html">FlashAttention</a>、
+      <a href="daily-2026-09-09-algo-attention.html">注意力机制综述</a>、
+      <a href="daily-2026-09-01-kv-cache.html">KV Cache</a>。</p>
+
+    <h2>背景：解码是带宽瓶颈，而 N 体问题早有答案</h2>
+    <p>
+      长上下文 prefill 可以靠 Tensor Core 并行，逐 token 解码不行：每个 query 组都要从显存流过大半个 KV cache。论文 Proposition 1 给出算术强度 I<sub>decode</sub>=G FLOP/Byte（G 是 GQA 的每 KV 头 query 数，取 4 或 7），<strong>与序列长度 N 和头维 d 无关</strong>。RTX 5090 的 FP16 Tensor Core 峰值 &gt;200 TFLOP/s、GDDR7 带宽 1,792 GB/s，计算屋脊点 &gt;110 FLOP/Byte——解码注意力因此在屋脊下方 15–30×，延迟几乎正比于读到的 KV 字节数。
+    </p>
+    <p>
+      现有免训练方案靠<strong>丢 token</strong>省带宽：滑动窗口 + sink（StreamingLLM）丢弃中段信息，长程取针 0/3；Heavy-hitter 淘汰按历史查询挑 token，遇到查询分布漂移就失效；查询感知分页（Quest）在 15–20% 以下预算时保真度下降。论文的关键类比是：softmax attention 就是在 N 个 key–value「粒子」上算指数势
+    </p>
+    <pre><code>o(q̃) = Σⱼ exp(q̃ᵀ kⱼ) vⱼ / Σⱼ exp(q̃ᵀ kⱼ),   q̃ = q / √d     (式 2)
+
+天体物理里的 Barnes–Hut 树码与高阶多极展开从不丢弃远处粒子：
+把空间上相干的粒子组成 cell，用单极 / 偶极 / 四极展开替代远场的逐粒子求和，
+按每个 cell 的误差贡献连续地调整展开阶数。
+
+解码的特殊性：N 个 KV 源对 G ≪ N 个 query（d=128）。
+这 favors「度量空间聚类的多极树码」而不是空间八叉树或全 FMM(M2L)。</code></pre>
+    <p>
+      本文提出的 <strong>Birch-TC</strong> 是完全免训练、100% GPU 常驻的四精度分层：Tier 0 精确算 sink / recent / 微叶，Tier 1 关键叶子做 P2P 逐 token 精确，Tier 2 用 rank-4 谱压缩四极远场（M2P），Tier 3 对可忽略簇用单极（p=0）近似。它不是稀疏淘汰——远处的簇以低精度<strong>参与</strong>注意力。
+    </p>
+
+    <h2>数学核心：Jensen 下界与 Stein 四极修正</h2>
+    <h3>① 单极（p=0）为什么系统性低估</h3>
+    <p>
+      令 C 是一个 n 个 token 的叶，μ、v̄ 分别是 key / value 质心，δ<sub>j</sub>=q̃ᵀ(k<sub>j</sub>−μ) 零均值、方差 σ<sub>C</sub>²=q̃ᵀΣq̃。单极近似把整叶折叠为
+    </p>
+    <pre><code>Z_C⁽⁰⁾ = n · exp(s_μ),   N_C⁽⁰⁾ = n · exp(s_μ) · v̄,    s_μ = q̃ᵀ μ
+
+Z_C = n · exp(s_μ) · E_j[exp(δ_j)],  E[exp δ] ≥ exp(E δ) = 1  (Jensen)
+→ 叶内离散度 σ_C 非零时，单极必然低估分母，且忽略高分 key 与其 value 的相关性。</code></pre>
+    <h3>② 定理 1：高斯指数倾斜 + Stein 恒等式</h3>
+    <p>
+      假设叶内 Δk∼N(0,Σ)，value 满足线性加噪模型 v=v̄+AᵀΔk+ε（E[ε|Δk]=0），且 C<sub>KV</sub>=ΣA。由高斯矩母函数与「 tilting 后密度均值平移 Σq̃」可得闭式解：
+    </p>
+    <pre><code>log E[exp(q̃ᵀΔk)]          = ½ q̃ᵀΣq̃          = ½ σ_C²(q̃)      (式 6)
+E[exp(q̃ᵀΔk) v] / E[exp(q̃ᵀΔk)] = v̄ + C_KVᵀ q̃                    (式 7)
+
+有限样本修稳（n ≤ 64）：log Z_C⁽²⁾ = log n + s_μ + min(½ σ̂_C², b_max),  b_max = 1.5
+方差过大的叶由开盒准则自动升级到 P2P 精确计算。</code></pre>
+    <p>
+      式 (6)(7) 就是四极项：分母多一个 ½σ̂² 的指数 tilt 修正，分子多一个沿 q̃ 的 value 方向修正。论文称其为 quadrupole（p=2）是因为它抓住了叶内二阶矩，而不是字面上存一个 d×d 矩阵。
+    </p>
+    <h3>③ rank-4 谱压缩：路由算过的投影直接复用</h3>
+    <p>
+      存完整 Σ 与 C<sub>KV</sub> 每叶要 32k 个 FP16 元素，超过 64 token × 128 维 × 2（K,V）=16k 的原始大小。作者用局部低秩假设：对最近 16 个 prefill query（严格因果、无测试 token 泄漏）按通道取绝对值均值，并在 G 个兄弟 query 头上取 <strong>max</strong> 而不是 mean，得到逐通道权重 w<sup>(h)</sup>，在缩放后的 key 上做 BIRCH 聚类。每个叶只保存
+    </p>
+    <pre><code>W_p2 = (1/n) ΔVᵀ (ΔK U) ∈ R^(d×r),   r = 4
+σ̂_C²(q̃) = Σₖ λₖ cₖ²,    C_KVᵀ q̃ ≈ W_p2 · c,    c = Uᵀ q̃
+
+(c, σ̂) 在路由阶段已经算过 → p=2 评估时零 key 向量读取，
+只读 W_p2 的 4 列 + v̄（5d 个元素），相对 64-token 叶的 128d 降 25.6×。</code></pre>
+
+    <h2>算法：GPU BIRCH + 极值开盒准则</h2>
+    <h3>① 分区与度量</h3>
+    <p>
+      每个 KV 头的前 N 个 token 切成：前 64 个 sink + 后 1,024 个 recent（含新解码 token）永久放 Tier 0 精确；中段做查询加权各向异性度量的 BIRCH 聚类。半径标定有个细节：跨 32k→128k 均匀抽样 4,096 个 key 会因时间密度被稀释 N/4096 而虚高 r<sub>max</sub>，论文用尺度不变的标定办法。Post-RoPE 离群点会形成 n<sub>C</sub>&lt;4 的微叶，若都保留会推高式 (11) 里的叶数 M，作者把微叶直接扫进 Tier 0，上限为中段的 4%。
+    </p>
+    <h3>② EVT-MAC：用极值理论找「针」，避免均值稀释</h3>
+    <p>
+      质心路由的致命弱点是均值稀释：一个 64 token 的叶里有 1 个 logit 高出 5.0 的针、63 个背景 token，均值仍接近 s<sub>μ</sub>，朴素准则 n<sub>C</sub>e<sup>sμ</sup>&gt;τZ 不会开盒。高斯极值理论给出 n=64 个零均值、标准差 σ̂ 变量的期望最大值 Φ⁻¹(1−1/64)σ̂ = 2.154σ̂（box 中复算为 2.154）。于是定义每个叶的上置信界
+    </p>
+    <pre><code>s_ucb(g,C) = q̃_gᵀ μ_C + min(β σ̂_C(q̃_g), 9.0),   β = 2.2
+
+Z_tree(g) = Σ_C n_C exp(s_ucb(g,C))
+P2P:  ∃g∈G(h): n_C e^{s_ucb(g,C)} > τ_p2p(M) · Z_tree(g)
+p=2:  非 P2P 且 ∃g: n_C e^{s_ucb(g,C)} > τ_p2(M) · Z_tree(g)
+其余 → p=0
+
+GQA group union：G 个兄弟 query 头任一触发就开盒（max 而非平均，保护专用检索头）。
+零排序、零堆、零 host 同步；τ 随叶数 M 自适应。</code></pre>
+    <p>
+      上限 9.0 防止病态叶数值溢出，同时仍允许 RULER 针叶的实测 σ̂∈[3.4,5.1] 通过。这种「按极值而非均值决定是否精确计算」是整个方法保真的关键：远场可以用低阶近似，但藏在高方差叶里的针必须被识别出来。
+    </p>
+    <h3>③ 100% GPU 的 BIRCH 构建与在线 flush</h3>
+    <p>
+      索引构建分四相：Phase A 抽通道权重；Phase B 用 Triton ball-cover kernel 按时间顺序聚类（超 r<sub>max</sub> 就开新叶，再做 4% 微叶扫描）；Phase C 单次 GPU radix sort 把 K/V 排成连续叶序的 CSR（消除叶内 padding）；Phase D 求叶的 P2M 多极基。朴素做法是调 cuSOLVER geqrf 批处理成千上万个 [M,d,8] 小矩阵，128k 要 53.5 s；论文改成两次无矩阵 Cholesky-QR 子空间迭代，RTX 5090 上构建 20 个 32k KV 头从 CPU 单线程 25.13 s 降到 0.30 s（82.8×），H100 NVL 上 53.83→0.43 s（124.1×），平均相对 L2 误差反而从 0.0341 降到 0.0283。生成过程中新 token 先进 recent，攒满 F=1,024 触发增量 flush，只重算约 15–20% 的脏叶，每次约 2.59 ms。
+    </p>
+
+    <h2>系统：CSR SoA + 五个零同步 Triton kernel</h2>
+    <p>
+      固定 padding 的 [H<sub>kv</sub>, M<sub>max</sub>, 64, d] 叶页在实测叶大小仅 18–33 token 时浪费 3.4× 显存，会让 32 GB 卡在 128k OOM。CSR-packed SoA 把整层 KV 压成连续数组 + 叶偏移，64k Qwen2.5-7B 总显存（含 15.2 GB BF16 权重）从 30.6 GB 降到 20.3 GB，128k 塞进 24.9 GB。五个 CUDA-Graph 安全的 kernel 分别做：K1 用 64 宽 Tensor Core tile 算 μ·U<sub>route</sub> 路由；K2 归约 Z<sub>tree</sub>；K3 多 SM 扫描生成 GQA 合并表；K4 split-K 在四层上精确 / CSR P2P / p=2 / p=0 混合求值；K5 合并结果。在 B=1、H<sub>kv</sub>∈{4,8} 利用不足 170 SM 时，按 S=32（Qwen）/16（Llama）分片，启动 128 个 CTA 饱和显存通道，并用在线 softmax 保持数值稳定。
+    </p>
+
+    <h2>结果：kernel 逼近带宽上限，端到端近无损</h2>
+    <p><strong>Table 1：RTX 5090 / H100 NVL 隔离 kernel（CUDA-Graph 计时，零 Python 开销；H<sub>kv</sub>=4，G=7，d=128）</strong></p>
+    <table>
+      <thead><tr><th>GPU</th><th>B</th><th>N</th><th>KV 字节占比</th><th>SDPA (μs)</th><th>Tree (μs)</th><th>加速</th><th>Tree GB/s</th></tr></thead>
+      <tbody>
+        <tr><td>RTX 5090</td><td>1</td><td>32k</td><td>35.2%</td><td>46.1</td><td>29.1</td><td>1.59×</td><td>813</td></tr>
+        <tr><td>RTX 5090</td><td>1</td><td>64k</td><td>27.1%</td><td>98.6</td><td>32.0</td><td>3.09×</td><td>1,137</td></tr>
+        <tr><td>RTX 5090</td><td>1</td><td>128k</td><td>21.1%</td><td>181.1</td><td>36.5</td><td>4.97×</td><td>1,552</td></tr>
+        <tr><td>RTX 5090</td><td>1</td><td>256k</td><td>15.8%</td><td>355.5</td><td>48.2</td><td><strong>7.37×</strong></td><td><strong>1,760</strong></td></tr>
+        <tr><td>RTX 5090</td><td>4</td><td>128k</td><td>20.5%</td><td>653.7</td><td>165.0</td><td>3.96×</td><td>1,336</td></tr>
+        <tr><td>H100 NVL</td><td>1</td><td>128k</td><td>16.5%</td><td>83.7</td><td>66.1</td><td>1.27×</td><td>671</td></tr>
+        <tr><td>H100 NVL</td><td>1</td><td>256k</td><td>13.4%</td><td>174.1</td><td>90.2</td><td>1.93×</td><td>800</td></tr>
+        <tr><td>H100 NVL</td><td>4</td><td>128k</td><td>17.1%</td><td>327.1</td><td>163.7</td><td>2.00×</td><td>1,124</td></tr>
+      </tbody>
+    </table>
+    <p>
+      1,760 GB/s 是 RTX 5090 GDDR7 峰值 1,792 GB/s 的 <strong>98.2%</strong>；32k→256k 序列扩 8×，kernel 延迟只从 29.1 涨到 48.2 μs（亚线性）。H100 上没有针对 Hopper 重调，论文如实给出 1.27–2.00× 的较小收益。五个真实 32k 层上 Birch-hp 全部超过 SDPA（28.4–44.3 vs 46.0 μs）。
+    </p>
+    <p><strong>Table 2：端到端（RTX 5090，BF16，B=1；RULER 式三针在 15%/45%/75% 深度 + 全局综合）</strong>，摘取关键行：</p>
+    <table>
+      <thead><tr><th>模型 / 配置</th><th>方法</th><th>ms/tok</th><th>KV 字节占比</th><th>针</th><th>KL</th><th>Top-1</th></tr></thead>
+      <tbody>
+        <tr><td>Qwen2.5-7B + YaRN，128k Standard</td><td>Exact (SDPA)</td><td>26.1</td><td>100%</td><td>3/3</td><td>0</td><td>100%</td></tr>
+        <tr><td>同上</td><td>StreamingLLM</td><td>15.8</td><td>20%</td><td><strong>0/3</strong></td><td>1.5817</td><td>65.6%</td></tr>
+        <tr><td>同上</td><td>Quest（纯 PyTorch）</td><td>50.5</td><td>20%</td><td>3/3</td><td>0.0020</td><td>100%</td></tr>
+        <tr><td>同上</td><td><strong>Birch-hp</strong></td><td><strong>18.0</strong></td><td><strong>19.4%</strong></td><td>3/3</td><td><strong>0.0007</strong></td><td>100%</td></tr>
+        <tr><td>Qwen2.5-7B + YaRN，128k Extreme</td><td>Exact (SDPA)</td><td>26.1</td><td>100%</td><td>3/3</td><td>0</td><td>100%</td></tr>
+        <tr><td>同上</td><td><strong>Birch-hp</strong></td><td><strong>18.0</strong></td><td><strong>8.4%（11.9× 压缩）</strong></td><td>3/3</td><td>0.0046</td><td>100%</td></tr>
+        <tr><td>Llama-3.1-8B，64k Standard</td><td>Exact (SDPA)</td><td>28.2</td><td>100%</td><td>3/3</td><td>0</td><td>100%</td></tr>
+        <tr><td>同上</td><td><strong>Birch-hp</strong></td><td><strong>19.6</strong></td><td>23.5%</td><td>3/3</td><td>0.0006</td><td>99%</td></tr>
+        <tr><td>Llama-3.1-8B，128k H100 Extreme</td><td>Birch-hp</td><td>32.9</td><td>8.6%</td><td>3/3</td><td>0.0031</td><td>99%</td></tr>
+      </tbody>
+    </table>
+    <p>
+      四条结论：(1) Qwen 128k 上 1.45× 端到端加速、3/3 取针、KL 0.0007，只比 exact 的 1.043 低 0.002；(2) Llama-3.1-8B 上四阶远场「救回」了纯稀疏：64k 上 Birch-drop（只开 P2P、不做 M2P）KL 0.0100 / Top-1 96%，Birch-hp 是 0.0006 / 99%，比 Quest 的 KL 低 33×；(3) 在线 16k→32k 增量 flush 运行时 Top-1 100%、KL 0.0009，与离线构建一致；(4) Amdahl 天花板：BF16 权重本身要 12–16 ms/tok，把 attention 压到零也只能到 1.73×，1.45× 已拿到其中 84%。另外用《白鲸记》64k 真实文本做了非合成评测（Table 3，256 个未见 token）：exact 28.0 ms/tok PPL 4.762，Birch-compact 只用 &lt;20% KV、PPL 4.767 左右，Top-1 / KL 的退化都远小于 StreamingLLM。
+    </p>
+
+    <h2>box 小验证：屋脊、四极公式与加速比复算</h2>
+    <pre><code># /tmp/box_20261215.py 的 BOX C 输出（纯 Python，非论文实测）
+kernel speedups recomputed: [1.584, 3.081, 4.962, 7.376]  # 论文 1.59/3.09/4.97/7.37
+bandwidth utilization 1760/1792 = 98.21%                 # 论文 98.2%
+KV compression 1/0.084 = 11.9x ; 1/0.086 = 11.6x         # 与论文一致
+e2e Qwen 26.1/18.0 = 1.450x ; Llama 28.2/19.6 = 1.439x  # 论文 1.45x / 1.44x
+Amdahl 1.45/1.73 = 83.8% of ceiling                      # 论文 84%
+decode arithmetic intensity G=7 vs ridge 110 -> 15.7x below
+Phi^-1(1-1/64) = 2.154                                   # 论文 2.154
+Stein tilted-mean MC: [1.6105, -1.0194]  theory vbar+Sigma A q: [1.606, -1.019]
+log E[e^q.dk] MC = 0.5075       theory 0.5 q^T Sigma q = 0.5055</code></pre>
+    <p>
+      读法：(1) Table 1 四个加速比逐位复现到小数点后两位，1,760/1,792=98.21% 解释了「逼近带宽上限」不是修辞；(2) 8.4% KV 对应 11.9× 压缩，1/0.086=11.6×，论文的区间表述来自两个配置；(3) Stein 定理的 Monte Carlo 用 Σ=diag(0.6,0.3)、A=((0.9,−0.4),(0.2,1.1))、q=(1.2,−0.7)、20 万样本、seed 20261215：倾斜后均值 MC (1.6105,−1.0194) 对理论 (1.606,−1.019)，log 分母 0.5075 对 0.5055——误差来自采样噪声，式 (6)(7) 的成立得到直观验证；(4) EVT 常数 Φ⁻¹(1−1/64)=2.154 与论文 β=2.2 的取值对得上。这些复算不替代论文的 GPU 实测，只是把「为什么这些方法可行」落到算术上。
+    </p>
+
+    <h2>实践建议</h2>
+    <ul>
+      <li><strong>先判断瓶颈类型</strong>：只有确认解码是带宽受限（算术强度远低于屋脊点）时，减 KV 字节才等价于加速；计算受限场景应回到 <a href="daily-2026-10-08-algo-flashattention.html">FlashAttention</a> 的 IO 感知思路。</li>
+      <li><strong>「近似」优于「丢弃」</strong>：需要保住扩散型 / 长程上下文时，低阶远场近似（单极 + 四极）比硬淘汰更容易同时拿到速度和保真；<a href="daily-2026-11-30-algo-streaming-llm.html">StreamingLLM</a> 的 0/3 取针和本文 3/3 的对比很说明问题。</li>
+      <li><strong>高方差簇必须精确算</strong>：EVT-MAC 的 max-based 上界是防「针被均值稀释」的核心；实现时别把 β 调小或改成 group 平均，否则稀疏化会悄悄破坏长程检索。</li>
+      <li><strong>显存布局先于 kernel 微优化</strong>：CSR 消除 3.4× padding 浪费，直接决定 128k 能否塞进 32 GB；固定页的「对齐方便」在这里代价太高。</li>
+      <li><strong>方法之间是可组合的</strong>：NSA 的可学习稀疏选择（<a href="daily-2026-12-02-algo-nsa.html">NSA</a>）、查表式直接访问（<a href="daily-2026-12-01-algo-direct-access-attention.html">Direct access attention</a>）与本文的免训练树码处在不同的「选择 vs 聚合」坐标上；长上下文设计应明确自己要的是可训练选择器还是免训练远场近似。</li>
+      <li><strong>读结果看口径</strong>：kernel 加速比用 CUDA-Graph 零 Python 开销测，Quest 是纯 PyTorch 基线、H100 的 SDPA 因动态长 autotuning 被略去——论文都明说了；跨方法横向比较必须对齐这些条件。</li>
+    </ul>
+
+    <h2>思考题</h2>
+    <details>
+      <summary>1. 为什么单极（p=0）会系统性低估 softmax 分母？四极修正为什么刚好是 exp(½σ²) 与 v̄+C_KVᵀq̃？</summary>
+      <p>由 Jensen 不等式 E[exp δ] ≥ exp(E δ)=1，只要叶内 key 有离散度（σ²&gt;0），把所有 token 折叠到质心就丢掉了凸性带来的增量，Z 被低估。若叶内 Δk 近似高斯，δ=q̃ᵀΔk∼N(0,σ²)，矩母函数给出 E[exp δ]=exp(½σ²)，于是分母修正为 exp(s_μ+½σ²)。分子是对 v 的「倾斜期望」：指数权重把分布从 N(0,Σ) 平移到均值 Σq̃ 的高斯（complete the square），配合 v=v̄+AᵀΔk+ε 与 C_KV=ΣA，倾斜后均值就是 v̄+ΣAq̃=v̄+C_KVᵀq̃。用 Stein 恒等式可在不假设 v 模型细节的情况下导出同一结果。box 的 Monte Carlo 数值与两式一致。</p>
+    </details>
+    <details>
+      <summary>2. 为什么解码场景适合「度量聚类 + 多极树码」，而不适合空间八叉树或完整 FMM 的 M2L？</summary>
+      <p>attention 的相似度是 query 与 key 的内积，不是欧氏空间邻近；在 RoPE 后的高维（d=128）key 空间里，空间八叉树按坐标切分与 logit 高低几乎不相关，会把真正重要的远处 token 拆散。完整 FMM 还需要 cell–cell（M2L）的相互展开与全对全遍历，而解码是 N 个源对 G≪N 个 query（G=4/7）的极端不平衡规模，M2L 的收益无法摊销。Birch-TC 在查询加权度量上做 BIRCH 球聚类，路由阶段只算 query-to-cell（P2M + M2P），把多极信息缓存下来给所有 G 个 query 复用，叶内必要时才 P2P——这正是「少量 query、海量源」的正确展开方向。</p>
+    </details>
+    <details>
+      <summary>3. 解释 EVT-MAC 里 β=2.2、Φ⁻¹(1−1/64)=2.154 与 cap 9.0 三者的关系。</summary>
+      <p>64 个 token 的叶里，标准化零均值高斯变量的最大值期望约为 Φ⁻¹(1−1/64)σ̂≈2.154σ̂。要把「叶里可能有一个远高于质心的针」计入上界，s_ucb 需要用这个极值而不是均值；β=2.2 略高于 2.154，给非高斯、有限样本与估计误差留了余量。cap 9.0 则限制病态叶（σ̂ 极大或局部非高斯）把 s_ucb 抬到 exp 溢出，同时 9.0 &gt; 2.2×5.1（实测针叶 σ̂ 上界）足以容纳真实针。三者合起来保证：高方差叶要么被 elevates 到 P2P 精确、要么用带 tilt 的四极低阶近似，不会被静默折叠成单极。</p>
+    </details>
+    <details>
+      <summary>4. 论文说 kernel 有 7.37× 加速，但端到端只有 1.45×。差额去哪了？</summary>
+      <p>Amdahl 定律：B=1 的 BF16 解码要流式读取 15.2–16.1 GB 模型权重，形成约 12 ms/tok 的固定地板，与 attention 快慢无关。Qwen 128k 的 exact 总时延 26.1 ms/tok，attention 压到接近零也只能到论文给出的理论上限 1.73×；Birch-hp 的 18.0 ms/tok（1.45×）已经拿到该上限的 84%。因此评价 attention kernel 必须区分「隔离 kernel 加速」和「整模型 token 延迟」，batch 更大（B=4 时 Table 1 仍有 3.96×）时权重成本被摊销，端到端收益才会更接近 kernel 收益。</p>
+    </details>
+    <details>
+      <summary>5. （开放题）这种免训练多极近似能否用于 prefill 或训练？主要障碍是什么？</summary>
+      <p>prefill 与解码的算术性质不同：prefill 是计算受限的大矩阵乘，FlashAttention 已能高效利用 Tensor Core，换成近似树码反而损失精度且没有带宽收益。训练还多一步反向传播，需要把多极近似的梯度正确回传到 K/V（式 (6)(7) 的解析梯度可推，但有限样本 cap、EVT 阈值与簇分配的离散决策都会引入不可微或高方差），并且要证明近似偏差不会系统性改变训练动态。更现实的位置是「解码专用 + 免训练」，作为 KV cache 压缩与精确计算的中间层；若要做可训练版本，可能应把簇分配与阶数选择做成可微的软路由，再配合直推估计器，这已超出本文范围。</p>
+    </details>
+
+    <h2>参考链接</h2>
+    <ul>
+      <li><a href="https://arxiv.org/abs/2612.18616" target="_blank" rel="noopener">arXiv:2612.18616 · Treecode Attention: Multipole Far-Field Approximations for Sub-Linear Long-Context LLM Decoding on GPUs（Bramas / Flint；Inria CAMUS、ICube ICPS、University of Strasbourg）</a></li>
+      <li>思想源头（论文正文引用，非 arXiv 编号）：Barnes &amp; Hut, <em>Nature</em> 324 (1986) 446–449；Greengard &amp; Rokhlin, <em>J. Comput. Phys.</em> 73 (1987) 325–348；BIRCH（SIGMOD 1996）；Stein 恒等式；Roofline（Williams et al., CACM 2009）。</li>
+      <li>相关（编号均经 arXiv 摘要页核对）：<a href="https://arxiv.org/abs/2309.17453" target="_blank" rel="noopener">StreamingLLM (2309.17453)</a> · <a href="https://arxiv.org/abs/2406.10774" target="_blank" rel="noopener">Quest (2406.10774)</a> · <a href="https://arxiv.org/abs/2205.14135" target="_blank" rel="noopener">FlashAttention (2205.14135)</a></li>
+      <li>站内：
+        <a href="daily-2026-11-30-algo-streaming-llm.html">StreamingLLM / attention sink</a> ·
+        <a href="daily-2026-12-02-algo-nsa.html">Native Sparse Attention</a> ·
+        <a href="daily-2026-12-01-algo-direct-access-attention.html">Direct access attention</a> ·
+        <a href="daily-2026-10-08-algo-flashattention.html">FlashAttention</a> ·
+        <a href="daily-2026-09-09-algo-attention.html">注意力机制</a> ·
+        <a href="daily-2026-09-01-kv-cache.html">KV Cache 基础</a> ·
+        <a href="daily-2026-12-07-algo-linear-attention-lie.html">线性注意力 Lie 代数</a> ·
+        <a href="daily-2026-12-08-algo-alibi.html">ALiBi</a></li>
+    </ul>
+  </article>
+
+  <footer>
+    <p>© 2026 Xuanbo Guo · Built with ♥ and hosted on GitHub Pages</p>
+  </footer>
+
+  <script src="../assets/main.js"></script>
+  <script src="../assets/glossary.js"></script>
+</body>
+</html>

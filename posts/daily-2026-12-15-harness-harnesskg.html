@@ -1,0 +1,193 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>学习笔记｜HarnessKG：上下文工程优化的对象从 prompt 换成「可进化的知识超图」——builder 写 typed specification、确定性编译器生成超图、冻结执行器在验证集上做预算化进化搜索；三项基准均分 54.0% vs MCE 51.4% / ACE 42.6%，冻结权重原样迁到第二个模型仍 +27.0 pp · Xuanbo Guo</title>
+  <link rel="stylesheet" href="../assets/style.css" />
+</head>
+<body>
+  <nav class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="../index.html">Xuanbo&nbsp;Guo</a>
+      <div class="nav-links">
+        <a href="../index.html#blog">Blog</a>
+        <button id="theme-toggle" aria-label="切换主题">◐</button>
+      </div>
+    </div>
+  </nav>
+
+  <article class="post-body">
+    <a class="back-link" href="../index.html#blog">← 返回博客列表</a>
+    <h1>学习笔记｜HarnessKG：上下文工程优化的对象从 prompt 换成「可进化的知识超图」——builder 写 typed specification、确定性编译器生成超图、冻结执行器在验证集上做预算化进化搜索；三项基准均分 54.0% vs MCE 51.4% / ACE 42.6%，冻结权重原样迁到第二个模型仍 +27.0 pp</h1>
+    <p class="post-meta">2026-12-15 · 收藏夹：Harness / Agent · 学习笔记<br />
+      来源：João Viterbo Vieira、José P. Carvalho、A. Pedro Aguiar（论文 abs / HTML 页未列机构，此处不臆测）· <em>HarnessKG: Evolving Hypergraph Memory for LLM Context Engineering</em>（<a href="https://arxiv.org/abs/2612.19018" target="_blank" rel="noopener">arXiv:2612.19018</a>，cs.AI，v1 页眉日期 2026-12-11；AAAI-27 接收版本的扩充稿，19 页 3 图）。所有数字均为论文自报：三个 authoring seed（42/43/44），同一冻结 gpt-oss-120b 执行器、temperature 0、每题一次回答；「box 小验证」一节为本文的纯 Python 算术与精确 McNemar 复算，非论文实测。
+      交叉：
+      <a href="daily-2026-11-27-harness-home-memory-harness.html">HoMe</a>、
+      <a href="daily-2026-12-04-harness-longmemos.html">LongMemOS</a>、
+      <a href="daily-2026-12-01-harness-model-driven-context.html">NOOA / 自管理上下文</a>、
+      <a href="daily-2026-12-14-harness-assay.html">ASSAY</a>、
+      <a href="daily-2026-11-20-harness-meta2.html">Meta²</a>、
+      <a href="daily-2026-10-30-harness-spine.html">Spine</a>。</p>
+
+    <h2>问题设定：把「记忆」变成可搜索的 harness 对象</h2>
+    <p>
+      模型权重冻结时，能改的只有 harness——存什么、检索什么、以什么形式呈现给模型。多数上下文工程仍靠人工设计，而 ACE / MCE / Meta-Harness 这类自动方法把 prompt、规则或文本记忆当搜索对象。HarnessKG 的出发点是：<strong>结构化记忆本身应该是优化变量</strong>，而且要有硬约束——每次候选评估都花执行器调用，搜索预算很小；渲染给模型的上下文有字符上限；验证反馈只能来自验证集，测试集在产物冻结前绝不触碰。
+    </p>
+    <p>
+      形式化地，一个记忆产物是三元组 M=(G, ρ, ℓ)：G=(N,E) 是带类型的节点与带限定词的关系组成的图，ρ 是检索算子，ℓ 是把检索到的子图确定性地序列化成文本的渲染器。查询 x 的上下文 c<sub>x</sub>(G)=ℓ(ρ(x,G))，预测 ȳ=f(c<sub>x</sub>(G) ⊕ x)，只调用<strong>一次</strong>冻结执行器。两个预算：每题渲染字符上限 L，搜索总预算 B（一次「一个验证条目 × 一个候选」的执行器调用算一次）。搜索目标是最大化验证分 J(M)，约束 ∑|V<sub>t</sub>| ≤ B。由于 ρ / ℓ 是固定过程，搜索只改图内容，不动模型参数。
+    </p>
+
+    <h2>三段流水线：authoring → 编译 → 进化搜索</h2>
+    <h3>① Builder 写 specification，不直接写图</h3>
+    <p>
+      builder（Claude Sonnet 5）拿到标签清单、完整训练集 ⟨index, text, label⟩ 和四种多样性 directive 之一，输出带类型的 specification σ：每个标签的判别性线索块、训练样本索引、指名「易混标签 + 决定性别」的区分规则，以及可选的任务级规则。确定性编译器 Γ 把 σ 映射成超图：线索块与区分规则变成 <code>supports_label</code> / <code>confusion_cluster</code> 关系；样本锚定到<strong>真实训练标签</strong>而不是 builder 提议的标签；normalizer 限制块大小并把闭环标签任务里的标签规范化到清单内，杜绝幻觉标签入图。因为 Γ 确定，σ 就是可哈希、可缓存、可重组的「基因组」。
+    </p>
+    <p>
+      <strong>超图而非普通图</strong>的理由：n 元关系（例如「三个症状共同指向某诊断、并排除另一个诊断」）作为单条 hyperedge 保留，不会像二元图那样被拆散；图 / 超图 RAG（GraphRAG、HyperGraphRAG、LightRAG、HippoRAG、SAGE）检索的是固定图，HarnessKG 把<strong>图的内容本身</strong>当优化目标。
+    </p>
+
+    <h3>② 检索与渲染：确定性、免模型、跨任务不调参</h3>
+    <pre><code>ρ(x, G):
+  去掉所有训练项共有的字面前后缀
+  IDF 加权的词 token + 字符 trigram 相似度给样本节点排序
+  每个标签最多留 2 个样本，只从最佳样本排名前 14 的标签里取（保标签多样性）
+  若 confusion_cluster 边数/标签 ≥ 0.5（质量闸门）→ 从高分样本与线索出发遍历图：
+      收同标签示范 → 沿主标签走到易混兄弟 → 每个兄弟取 1 个边界样本 + 1 条区分规则
+  剩余预算由相似度排名补齐；闸门不过就退化为纯相似度检索
+
+ℓ(·, L): 按固定顺序渲染：线索块 / 区分规则 → 全局规则 → 选中样本 → 边界案例
+         整块贪心准入、超预算丢整块而不截断；样本按相似度升序排（最近的紧挨查询）</code></pre>
+    <p>
+      实测三个任务都过闸门（每标签 confusion_cluster 边数 2.32 / 0.98 / 0.60）。检索策略块本身也允许搜索切换 BM25 / dense / 稀疏-稠密融合，但所有报告的实验都用默认值。
+    </p>
+
+    <h3>③ 进化搜索：小预算、 successive halving、严格防泄漏</h3>
+    <p>
+      搜索维护已评估候选、条目级记分板 s[c,i] 与「互补错误档案」。种子是 2 次不同 directive 的 build，各在全验证集 V 上评估。archive 的准入条件不是均分高，而是<strong>它独自答对了某个验证条目</strong>——保留实例前沿上的互补性；父代抽样偏好覆盖更多前沿的候选。
+    </p>
+    <ul>
+      <li><strong>变异</strong>：builder 拿到父代 specification 和 F<sub>0</sub> 失败包（每条错误的输入、金标 / 预测、金标是否出现在检索上下文、排名靠前的混淆对），一次返回至多 3 个策略不同的<strong>整篇重写</strong>而非 diff，强制替换/锐化而不是堆积；无失败时改为压缩。只有内容哈希新的重写保留。</li>
+      <li><strong>重组</strong>：以 p<sub>x</sub>=0.6 的概率在两个「赢集重叠最少」的 archive 成员间做标签块交叉，整块语义单元互换，零模型调用。</li>
+      <li><strong>预算化筛选</strong>：先按内容哈希去重，再走 successive-halving 阶梯。验证集每 seed 一次切成 κ=min(25, ⌊|V|/2⌋) 大小的折，第一折是 authoring fold F<sub>0</sub>；每个候选按相同折序打分，保证同深度比较同一批条目。先在失败偏倚的 10 条 minibatch 上筛，相对参照父代的胜-负差 Δ≥1 才准入；然后逐折爬升，只要 Δ≥0 就继续，否则永久停止投入。爬完所有折才算 promotion。</li>
+      <li><strong>选择</strong>：只有全 V 打完分的候选有资格，用作者折<strong>之外</strong>的条目算收缩均值 μ̂=(Σs + n<sub>0</sub>μ̄)/(|O|+n<sub>0</sub>)，n<sub>0</sub>=8，平局时选渲染更短的。只爬一半阶梯的候选直接丢弃，不允许用截断均值参赛。按全 V 均值排序会在 9 次完成搜索中的 6 次选到<strong>不同</strong>产物——这是本文最值得抄的一条工程细节。</li>
+      <li><strong>泄漏控制</strong>：验证集切成给 builder 的 F<sub>0</sub> 与独立选择折 V<sub>sel</sub>；变异/重组只拿 F<sub>0</sub> 的失败轨迹与标签级信用，V<sub>sel</sub> 的数值分数只进搜索控制器、绝不回灌给 builder。</li>
+    </ul>
+
+    <h2>实验：同执行器、同预算、同评测协议</h2>
+    <table>
+      <thead><tr><th>任务</th><th>划分（训练/验证/测试）</th><th>指标</th><th>搜索预算 B=9|V|</th></tr></thead>
+      <tbody>
+        <tr><td>Symptom2Disease（S2D）</td><td>200 / 50 / 212</td><td>22 种诊断的单标签准确率</td><td>450 次执行器条目评估</td></tr>
+        <tr><td>USPTO-50k</td><td>50 / 30 / 100</td><td>单步逆合成，规范化精确集合匹配</td><td>270 次</td></tr>
+        <tr><td>LawBench（CAIL2018 收费）</td><td>200 / 50 / 100</td><td>202 类子集的多标签：exact-set accuracy / micro-F1</td><td>450 次（合计 1,170 次）</td></tr>
+      </tbody>
+    </table>
+    <p>
+      所有系统（含重跑的 ACE / MCE / Meta-Harness）共用冻结 gpt-oss-120b 执行器、同一 lane、temperature 0、每题一次回答；builder 用 Claude Sonnet 5，重跑的 MCE / Meta-Harness 优化器用更强的 Claude Opus 4.8——这是<strong>对基线有利</strong>的不对称。渲染内存上限 L=9,000 字符。测试集只在产物冻结后触碰。
+    </p>
+
+    <h2>主结果：均分最高，但作者主动标出统计边界</h2>
+    <p><strong>Table 1（三 seed 均值 ± 样本标准差，测试准确率 %）</strong>：</p>
+    <table>
+      <thead><tr><th>Harness</th><th>S2D</th><th>USPTO</th><th>LawBench</th><th>三项均分</th></tr></thead>
+      <tbody>
+        <tr><td>ACE（重跑）</td><td>76.4 ± 0.9</td><td>12.0 ± 4.6</td><td>39.3 ± 2.1</td><td>42.6 ± 1.5</td></tr>
+        <tr><td>MCE（重跑）</td><td>81.0 ± 2.7</td><td>23.7 ± 2.1</td><td>49.7 ± 1.5</td><td>51.4 ± 0.6</td></tr>
+        <tr><td>Meta-Harness（单 seed 锚点）</td><td>88.2</td><td>18.0</td><td>49.0</td><td>51.7</td></tr>
+        <tr><td><strong>HarnessKG</strong></td><td><strong>87.4 ± 1.4</strong></td><td><strong>21.3 ± 2.5</strong></td><td><strong>53.3 ± 3.8</strong></td><td><strong>54.0 ± 1.7</strong></td></tr>
+        <tr><td>无记忆下限（同条目）</td><td>66.5 ± 0.9</td><td>12.0 ± 1.7</td><td>9.3 ± 2.1</td><td>29.3 ± 0.5</td></tr>
+      </tbody>
+    </table>
+    <p>
+      配对差（10,000 次条目聚类 bootstrap，95% CI）：对 ACE 三项 +11.0 [+7.1,+15.1]、+9.3 [+4.3,+14.7]、+14.0 [+6.7,+21.7]，均分 +11.4 [+8.1,+14.8]，每项区间都不含 0；对更强的 MCE 只有 S2D 的 +6.4 [+3.1,+10.1] 显著，USPTO −2.3 [−6.0,+1.0] 与 LawBench +3.7 [−0.7,+8.3] 无法区分。LawBench 逐 seed 差是 +7 / −2 / +6，波动很大；作者<strong>明确声明不主张</strong>对 MCE 的均分 +2.6 pp 优势（条目级与 seed 级区间不一致），也不主张均分对 Meta-Harness 的优势。这种写法比一味报均分更可信。
+    </p>
+    <p><strong>检索 / 结构化 RAG 基线（Table 2，seed 42）</strong>：无记忆 26.4%、few-shot 40.3%、BM25 45.6%（最强基线检索器）、dense 41.1%、GraphRAG 33.6%、LightRAG 33.8%、HippoRAG 40.7%、HyperGraphRAG 32.1%、SAGE 42.4%；HarnessKG 第 0 代 52.0%、进化后 55.9%，注入 token 分别 4.34k / 4.30k。进化在 412 个共享条目上修复 29 个、弄坏 13 个（精确 McNemar p=.020）。在线流式变体（只留 builder，每 10 条改一次图、立刻生效，prequential 协议）均分 52.1% vs Meta-Harness 报告的 48.6%，注入 token 3.6k vs 11.4k；作者注明该比较是描述性的，协议不完全对等。
+    </p>
+
+    <h2>消融：图结构到底贡献了什么</h2>
+    <table>
+      <thead><tr><th>反事实（seed 42）</th><th>S2D</th><th>USPTO</th><th>Law</th><th>合计 Δ</th><th>胜/负</th><th>精确 McNemar p</th></tr></thead>
+      <tbody>
+        <tr><td>去掉选中的记忆</td><td>+20.3</td><td>+13.0</td><td>+46.0</td><td>+24.8 pp</td><td>109/7</td><td>1.2e−24</td></tr>
+        <tr><td>同样内容、扁平渲染（不走图遍历）</td><td>+2.1</td><td>+1.0</td><td>+3.5</td><td>+2.2 pp</td><td>45/27</td><td>.044</td></tr>
+        <tr><td>把 hyperedge 二值化为二元边</td><td>−0.2</td><td>+3.0</td><td>+5.5</td><td>+1.9 pp</td><td>52/36</td><td>.109（不显著）</td></tr>
+        <tr><td>整条搜索换成结构化 markdown 文本记忆</td><td>+3.8</td><td>+6.0</td><td>+12.0</td><td>+6.3 pp</td><td>34/8</td><td>6.9e−5</td></tr>
+        <tr><td>预算匹配的 best-of-9（无失败反馈/交叉/档案）</td><td>+4.7</td><td>+3.0</td><td>+1.0</td><td>+3.4 pp</td><td>27/13</td><td>.038</td></tr>
+      </tbody>
+    </table>
+    <p>
+      几个值得记住的结论：(1) 收益主体来自<strong>写进去的内容</strong>而非容器——去掉记忆是 −24.8 pp，而把整条搜索换成文本记忆只掉 6.3 pp；(2) 图遍历本身只在 LawBench 显著（+3.5 pp，13/6），因为只有它是集合值输出、需要保留关系分组；单标签任务上扁平渲染与图遍历无法区分；(3) 超图相对二值图的方向一致但不显著（p=.109），不能宣称 n 元边本身带来大幅提升；(4) 搜索整体比重复采样强 3.4 pp，但没有单个任务单独显著，作者不把功劳归给某个算子；(5) 全部回退都发生在「金标本来就在上下文里」的条目上，说明是执行器干扰而非证据缺失；(6) USPTO 没有任何固定测试条目含有金标反应物 SMILES 原文，因此收益不是抄答案。
+    </p>
+    <p>
+      <strong>跨执行器迁移（Table 4）</strong>：把冻结的获胜超图原样喂给第二个冻结模型 DeepSeek-V4-Flash，S2D 71.2→86.5（+15.3）、USPTO 12.0→26.0（+14.0）、LawBench 13.0→64.7（+51.7）、均分 32.1→59.0（+27.0）；1,236 个配对样本上 338/44，九个逐 seed McNemar 全部 p≤.049。这说明产物编码的是任务知识，不是某个执行器的怪癖。
+    </p>
+
+    <h2>box 小验证：配对差、预算与精确 McNemar</h2>
+    <pre><code># /tmp/box_20261215.py 的 BOX B 输出（纯 Python，非论文实测）
+marginal HKG-ACE: [11.0, 9.3, 14.0, 11.4]   # 与论文配对差一致
+marginal HKG-MCE: [6.4, -2.4, 3.6, 2.6]     # 论文配对 +6.4/-2.3/+3.7/+2.6
+search budget B=9|V|: 450 / 270 / 450 = 1170 次执行器条目评估
+gen0->offline: 52.0->55.9 = +3.9 pp ; ctx 4.34k->4.30k = -0.9%
+transfer avg: 32.1->59.0 = +26.9（论文 +27.0，舍入）
+McNemar exact 109/7 two-sided p = 1.198e-24（论文 1.2e-24）
+no-memory 109/7 -> 胜率 94.0%</code></pre>
+    <p>
+      读法：(1) 对 ACE 的边际均值差与论文的配对差逐位一致，因为五个系统的评测条目完全相同；(2) 对 MCE 的边际差是 −2.4 / +3.6，而论文配对差是 −2.3 / +3.7——这正是「边际均值相减 ≠ 配对差」的例子，条目集合或舍入口径稍有不同就会差 0.1 pp，所以论文强调成对 bootstrap；(3) 1.198e−24 与论文的 1.2e−24 逐位吻合，确认 109/7 这个悬殊比例不是笔误；(4) 搜索预算 1,170 次执行器评估在三次 authoring 调用量级下是相当紧的约束，这解释了为什么要 successive halving 与「爬不完就丢弃」。
+    </p>
+
+    <h2>实践建议</h2>
+    <ul>
+      <li><strong>把 β 反馈和选择反馈分开</strong>：失败轨迹可以喂给 builder，数值分数只留给控制器；否则 builder 会过拟合验证折，最终选择失去意义。</li>
+      <li><strong>候选必须全量打分才有资格参赛</strong>：「爬不完就丢」比「用部分均分冒险选一个」稳健得多；本文 9 次搜索中 6 次因排除 authoring fold 而改变赢家，这个细节值得直接抄。</li>
+      <li><strong>档案按「互补错误」而不是均分维护</strong>：与 <a href="daily-2026-12-14-harness-assay.html">ASSAY</a> 的 on/off 配对、<a href="daily-2026-11-20-harness-meta2.html">Meta²</a> 的可复用演化知识是同一脉络——保留能救回不同条目的变体。</li>
+      <li><strong>别迷信图结构</strong>：只有集合值输出（多标签）才明显吃到超图遍历的红利；单标签任务上扁平文本几乎一样好，还省去构建成本。先用文本记忆做对照再决定要不要上超图。</li>
+      <li><strong>候选产物要能跨模型复用</strong>：HarnessKG 的迁移实验说明「任务知识」可以外置成可检查、可移植的资产，与 <a href="daily-2026-11-27-harness-home-memory-harness.html">HoMe</a> 的 Git 式记忆优化、<a href="daily-2026-12-04-harness-longmemos.html">LongMemOS</a> 的 append-only 账本属于同一方向；上下文本身如何被模型主动管理见 <a href="daily-2026-12-01-harness-model-driven-context.html">NOOA</a>。</li>
+      <li><strong>读论文时看作者主动放弃了什么</strong>：对 MCE 的均分优势、超图 vs 二值图、在线对比的因果性——作者都明确不作主张，这类「自我设限」比漂亮数字更能说明结果可靠。</li>
+    </ul>
+
+    <h2>思考题</h2>
+    <details>
+      <summary>1. 为什么「按全验证集均值排序」在 9 次搜索里有 6 次选中了不同产物？authoring fold 为什么必须从选择统计里剔除？</summary>
+      <p>builder 看的是 F<sub>0</sub> 的失败包，并围绕这些条目改写 specification；因此 F<sub>0</sub> 上的分数被搜索过程直接优化过，属于「训练折」。用它参与最终排名等于在优化数据上选模型，会偏好那些专门修好 F<sub>0</sub> 失败条目的候选而不是泛化更好的候选。HarnessKG 只用 V<sub>sel</sub>（作者折之外的条目）算收缩均值，并报告 9 次完成搜索中 6 次赢家改变，说明这个偏差不是理论担忧而是实际发生。收缩项 n<sub>0</sub>=8 只稳定小样本估计、不改变已全量打分候选的相对顺序。</p>
+    </details>
+    <details>
+      <summary>2. 「去掉记忆 −24.8 pp」但「换成文本记忆只 −6.3 pp」，这两个数字如何共同定位方法的真正贡献？</summary>
+      <p>这两个数字口径不同——前者是与「无记忆」比，后者是与「整条搜索都用文本记忆重跑」比，不能直接相减。正确的读法是分层归因：(1) 记忆内容本身贡献最大，去掉就没了 24.8 pp；(2) 在内容都经过搜索优化的前提下，超图表示比文本表示多 6.3 pp；(3) 图遍历相对同内容的扁平渲染只多 2.2 pp 且集中在 LawBench。所以「超图」不是魔法容器，它是让判别性线索、易混关系与样本在有限上下文里被有序取用的一种结构，最值钱的是 builder 写出来的内容。</p>
+    </details>
+    <details>
+      <summary>3. 为什么 successive halving 里「爬不完阶梯的候选直接丢弃」，而不是用它的部分均分参与竞争？</summary>
+      <p>部分均分是在更少、且偏向失败条目的 minibatch 上得到的，与全量候选不可比：一个候选可能在前 10 条失败偏倚样本上表现好，但在剩余条目上很差。允许截断分数参赛会系统性奖励「早期运气好」的候选，破坏选择器与 builder 之间的信息隔离。HarnessKG 的做法是把「是否爬完全部折」当作硬资格条件，只有全 V 打分的候选进入按 V<sub>sel</sub> 收缩均值排序的池子；种子候选保证池子非空。</p>
+    </details>
+    <details>
+      <summary>4. 跨执行器迁移 +27.0 pp 说明什么？它与「记忆里可能有执行器怪癖」的担忧如何共存？</summary>
+      <p>说明选出的超图编码的是任务层面的判别结构（哪些线索区分哪些标签、哪些标签容易混），而不是对 gpt-oss-120b 的提示词魔法。它原样喂给 DeepSeek-V4-Flash 仍在三个任务上全部提升，九个 seed 的精确 McNemar 都显著。但两者并不矛盾：记忆仍可能<strong>部分</strong>携带作者执行器的偏好，作者同时做了 self-authoring 实验（builder 与 executor 同为 gpt-oss-120b），恢复大部分收益但在难任务上落后，说明强 builder 仍有价值。稳妥的结论是「知识可迁移，作者质量仍重要」，而不是「记忆与模型完全无关」。</p>
+    </details>
+    <details>
+      <summary>5. （开放题）如果把这个思路用到长程 coding agent 的上下文工程，哪些部分会失效？</summary>
+      <p>最直接的问题是搜索预算：这里的 B=9|V| 是几百次「一次分类调用」，而 coding agent 一次评估要跑仓库与测试，代价高几个数量级，successive halving 的折数必须压缩，可能需要用静态分析 / 单测子集做廉价代理。其次是产物形态：分类任务的标签清单封闭，specification 可以枚举标签块；coding 任务的「标签」是开放动作空间，超图的节点类型要重新设计（文件、符号、依赖、失败模式）。第三是反馈口径：这里用 item-level 0/1 或 atomic F1，coding 要处理部分通过、回归与随机性，必须像 <a href="daily-2026-12-14-harness-assay.html">ASSAY</a> 那样做同状态 on/off 配对。可迁移的是「外置可检查资产 + 冻结执行器上的预算化搜索 + 作者折/选择折分离」这套骨架。</p>
+    </details>
+
+    <h2>参考链接</h2>
+    <ul>
+      <li><a href="https://arxiv.org/abs/2612.19018" target="_blank" rel="noopener">arXiv:2612.19018 · HarnessKG: Evolving Hypergraph Memory for LLM Context Engineering（Vieira / Carvalho / Aguiar；AAAI-27 扩充稿）</a></li>
+      <li>相关方法脉络（未给编号者均为论文正文中以作者与年份引用，此处不猜 arXiv 号）：ACE、MCE、Meta-Harness、GraphRAG、HyperGraphRAG、LightRAG、HippoRAG、SAGE；builder：Claude Sonnet 5，执行器：gpt-oss-120b，迁移执行器：DeepSeek-V4-Flash。</li>
+      <li>站内：
+        <a href="daily-2026-11-27-harness-home-memory-harness.html">HoMe：Git 式记忆 harness</a> ·
+        <a href="daily-2026-12-04-harness-longmemos.html">LongMemOS</a> ·
+        <a href="daily-2026-12-01-harness-model-driven-context.html">模型自管理上下文</a> ·
+        <a href="daily-2026-12-14-harness-assay.html">ASSAY</a> ·
+        <a href="daily-2026-11-20-harness-meta2.html">Meta²</a> ·
+        <a href="daily-2026-10-30-harness-spine.html">Spine</a> ·
+        <a href="daily-2026-12-10-harness-evoskillqa.html">EvoSkillQA</a></li>
+    </ul>
+  </article>
+
+  <footer>
+    <p>© 2026 Xuanbo Guo · Built with ♥ and hosted on GitHub Pages</p>
+  </footer>
+
+  <script src="../assets/main.js"></script>
+  <script src="../assets/glossary.js"></script>
+</body>
+</html>

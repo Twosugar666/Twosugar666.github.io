@@ -1,0 +1,186 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>一线追踪｜Unison：RL 后训练的权重同步不是「传输」而是「共享」——CXL 内存池里的一份规范权重副本同时充当 trainer 的 offload 层与 rollout 的分享层，trainer 原地更新、worker 只读自己的分片或变更元素；全量同步快 4.0× / 5.2×、稀疏同步快 7.8× / 109×，72B 的 trainer stall 从 6.79–15.7 s 降到 0.066 s · Xuanbo Guo</title>
+  <link rel="stylesheet" href="../assets/style.css" />
+</head>
+<body>
+  <nav class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="../index.html">Xuanbo&nbsp;Guo</a>
+      <div class="nav-links">
+        <a href="../index.html#blog">Blog</a>
+        <button id="theme-toggle" aria-label="切换主题">◐</button>
+      </div>
+    </div>
+  </nav>
+
+  <article class="post-body">
+    <a class="back-link" href="../index.html#blog">← 返回博客列表</a>
+    <h1>一线追踪｜Unison：RL 后训练的权重同步不是「传输」而是「共享」——CXL 内存池里的一份规范权重副本同时充当 trainer 的 offload 层与 rollout 的分享层，trainer 原地更新、worker 只读自己的分片或变更元素；全量同步快 4.0× / 5.2×、稀疏同步快 7.8× / 109×，72B 的 trainer stall 从 6.79–15.7 s 降到 0.066 s</h1>
+    <p class="post-meta">2026-12-15 · 收藏夹：Infra / RL · 一线追踪<br />
+      来源：Xi Wang、Yizhuo Liang（共同一作，UC Merced / USC）、Taeyoon Kim（UNIST）、Vinicius Petrucci、Felippe Vieira Zacarias（Micron Technology）、Myeongjae Jeon（POSTECH）、Seo Jin Park（USC）、Dong Li（UC Merced）· <em>Unison: Unifying Weight Synchronization and Weight Offloading for LLM RL Post-Training via CXL Memory Pool</em>（<a href="https://arxiv.org/abs/2612.18092" target="_blank" rel="noopener">arXiv:2612.18092</a>，cs.DC，v1 页眉日期 2026-12-11）。数字均为论文自报：每指标取每次运行 3 个 RL step 的中位数、前 2 次同步预热；「box 小验证」一节为本文用纯 Python 对论文表格与阈值的算术复算，非论文实测。
+      交叉：
+      <a href="daily-2026-12-11-frontline-coroll.html">CoRoll</a>、
+      <a href="daily-2026-12-14-frontline-tree-msa.html">Tree-MSA</a>、
+      <a href="daily-2026-11-25-frontline-arc-rollout-control.html">ARC</a>、
+      <a href="daily-2026-12-07-frontline-grpo-critical-batch-size.html">Critical Batch Size</a>、
+      <a href="daily-2026-12-14-algo-pipetempo.html">PipeTempo</a>、
+      <a href="daily-2026-11-23-algo-expert-parallel.html">专家并行</a>。</p>
+
+    <h2>背景与动机：权重同步搬了三类不该搬的字节</h2>
+    <p>
+      分离式 RL 后训练把 trainer 和 rollout worker 放在不同 GPU 上：trainer 每做一次优化器更新，rollout 侧就要拿到新权重才能生成下一批轨迹。现有系统把这当成<strong>传输问题</strong>——广播（veRL）、点对点（Miles / WeightBridge）、或者把权重写到一个 store 里再单边读（RDMA-Store / TensorHub 式）。论文指出这类设计每次同步搬了三类无效字节：
+    </p>
+    <ul>
+      <li><strong>读者不需要的字节</strong>：trainer 先跨主机收齐完整 FP32 张量再发送，即使 rollout rank 只用其中一片；广播还会把整份权重发给每个 rank。</li>
+      <li><strong>没有变化的字节</strong>：RL 单步更新很小，绝大多数权重元素与上一版逐位相同，但全量协议照发不误。</li>
+      <li><strong>本已 offload 的字节</strong>：store 方案在 trainer 主机内存或独立内存服务器上再放一份权重，并需要端点传输缓冲区；论文引 Meta 的数据称 Llama 4 预训练中这类缓冲区占每张 GPU 约 10 GB。</li>
+    </ul>
+    <p>
+      作者主张换一个抽象：权重同步是<strong>共享问题</strong>而不是传输问题。CXL 内存池让多台主机的 CPU / GPU 用内存语义访问同一份字节可寻址数据，于是「offload 层」和「分享层」可以是<strong>同一份副本</strong>。选择 CXL 而非网络的四个理由都有数字：同等带宽下 CXL 主机适配器约 $210、RDMA NIC 约 $1,745，CXL 交换机约 $5,800、RDMA 交换机约 $16,000（引 Beluga）；64 B 读经 CXL 交换机 490–600 ns、经 RDMA 3,550 ns；在作者自己的池子上 GPU 读一个 cache line 1.53 μs、IBGDA RDMA 9.64 μs；共享副本不需要端点传输缓冲区。
+    </p>
+
+    <h2>机制拆解：一份规范副本 + 三个设计决策</h2>
+    <h3>① 张量放置：逻辑布局与物理布局解耦</h3>
+    <p>
+      CXL 池由多个独立内存设备拼接而成，并发读同一个设备只能拿到<strong>该设备</strong>的带宽：论文 Table 1 实测单设备 26 GB/s，1 个 GPU 读是 26 GB/s，4 台主机上 8 个 GPU 一起读<strong>同一个</strong>设备仍是 26 GB/s；8 个 GPU 各读 8 个不同设备则合计 134 GB/s（5×）。但 GPU DMA 要求张量地址连续，朴素做法会把张量都堆在少数设备上。
+    </p>
+    <p>
+      Unison 把张量的<strong>逻辑布局</strong>（引擎看到的连续地址）和<strong>物理布局</strong>（跨 22 个设备的交错存放）分开：按块轮转把每个张量条带化到所有设备上，GPU 侧仍看到连续的逻辑区间。一个额外的细节是「read rotation」——8 个 GPU 读同一份数据时轮换起始设备，把实测总带宽从 95.3 GB/s 提到 120 GB/s。
+    </p>
+
+    <h3>② 优化器放 GPU 侧：CXL 抹掉了「靠近状态」的局部性</h3>
+    <p>
+      传统 offload 系统把 optimizer step 放 CPU，理由是 CPU 内存紧挨着优化器状态。但在 CXL 池上这个局部性消失了：CPU 和 GPU 都经各自主机的 CXL 链路访问同一份状态，且 GPU 显存放不下状态。作者实测本机 CPU 与 GPU 读一个池设备都是 26 GB/s，所以改用 <strong>GPU 侧 optimizer</strong>；实验平台的 XConn XC50256 是 CXL/PCIe 混合交换机，其 Ultra IO Transformer 可让挂在该交换机上的 GPU 不经宿主 root complex 直接访问池（实现中仍采用保守的经 root complex 拓扑）。
+    </p>
+    <pre><code>训练步的消融（Figure 9，7B / 30B）：
+  ① FSDP2 + CPU offload + CPU 侧 optimizer   基线
+  ② GPU 侧 optimizer        → 训练步 −40~65%（梯度在 GPU 上累加，不再每个 micro-batch 回 CPU 加）
+  ③ trainer state 移入 CXL 池 → +16~23%（optimizer / 反向累加走池，带宽低于 CPU 内存）
+  ④ all-gather / reduce-scatter 从网络移到池 → 再 +12~37%（读放大）
+  ⑤ multicast 消除读放大     → −14~17%（最终 Unison）</code></pre>
+
+    <h3>③ 稀疏同步：在 optimizer step 里找 change set</h3>
+    <p>
+      稀疏同步的关键是「哪些元素变了」。现有系统把检测放在<strong>同步阶段</strong>：AReaL-DTE 反演 AdamW 更新重建旧权重，检测耗时 0.98–8.60 s；NeMo-DCR 拿 CPU 内存里的旧副本逐元素比，耗时 4.37–152 s——在 400 Gbps 下分别占它们同步时间的 75–94%，且随模型增大而增长。Unison 在 optimizer step 内顺手比较更新前后 BF16 位模式，只花 0.02–0.31 s <strong>训练时间</strong>，既不增加 trainer stall 也不增加同步时间；rollout rank 只读变更元素的分片。
+    </p>
+    <p>
+      因为读取由 worker 自己发起、无需建通信组或预定传输计划，扩展性是结构性的：实验中一个 7B rollout worker 在 50 s 时停机再 rejoining，Unison 只需把该 worker 重新加入时的 trainer stall 从 0.10 s 抬到 0.19 s，而 veRL 的 NCCL 广播要重新建组，stall 从 2.76 s 抬到 3.36 s——加入瞬间 stall 相差 6.2×（0.096 vs 0.594 s）。
+    </p>
+
+    <h2>实验设置：真 CXL 池、4 主机、三个模型</h2>
+    <table>
+      <thead><tr><th>项目</th><th>配置</th></tr></thead>
+      <tbody>
+        <tr><td>主机</td><td>4 台，每台 72 核 Intel Xeon 6960P、2× NVIDIA RTX PRO 6000 Blackwell（96 GB）、512 GB DRAM</td></tr>
+        <tr><td>CXL 池</td><td>XConn XC50256 交换机，每主机 1 条 PCIe Gen5 x16 CXL 链路；22 个 256 GB 设备，共 5.5 TB；关 DDIO、地址空间设为 non-cacheable</td></tr>
+        <tr><td>网络对照</td><td>NVIDIA ConnectX-8，400 Gbps（默认）与 ethtool 降到 200 Gbps；4 主机聚合带宽分别 196 / 98.0 GB/s，CXL 为 134 GB/s</td></tr>
+        <tr><td>模型 / 负载</td><td>DeepSeek-R1-Distill-Qwen-7B、Qwen3-30B-A3B、Qwen2.5-72B-Instruct；MATH-500 + GRPO + 规则奖励，batch 128 / 64 / 32</td></tr>
+        <tr><td>并行</td><td>2 主机训练（FSDP2 degree 4）+ 2 主机 rollout；7B/72B TP=2，30B TP=2 + EP=2</td></tr>
+      </tbody>
+    </table>
+
+    <h2>主结果：同步时间、搬运字节与 stall</h2>
+    <p><strong>全量同步（Unison-Dense，Figure 8a）</strong>：400 Gbps 下比 veRL 快 2.0–4.0×、比 Miles 快 1.6–1.9×、比 RDMA-Store 快 1.0–1.4×；200 Gbps 下分别为 3.2–5.2×、2.1–2.4×、1.7–2.6×，对 WeightBridge 也快 1.3–1.6×。带宽明明是网络更高（196 vs 134 GB/s），收益来自<strong>少搬字节</strong>：</p>
+    <table>
+      <thead><tr><th>系统</th><th>路径</th><th>7B</th><th>30B</th><th>72B</th><th>相对 Unison-Dense</th></tr></thead>
+      <tbody>
+        <tr><td>veRL</td><td>网络</td><td>108 GB</td><td>434 GB</td><td>1,034 GB</td><td>1.78×</td></tr>
+        <tr><td>Miles</td><td>网络</td><td>77.6 GB</td><td>310 GB</td><td>739 GB</td><td>1.27×</td></tr>
+        <tr><td>WeightBridge</td><td>网络</td><td>30.9 GB</td><td>124 GB</td><td>295 GB</td><td>0.51×（BF16）</td></tr>
+        <tr><td>RDMA-Store</td><td>网络</td><td>80.2 GB</td><td>251 GB</td><td>792 GB</td><td>1.03–1.36×</td></tr>
+        <tr><td><strong>Unison-Dense</strong></td><td>池</td><td><strong>60.9 GB</strong></td><td><strong>244 GB</strong></td><td><strong>582 GB</strong></td><td>1</td></tr>
+      </tbody>
+    </table>
+    <p>
+      WeightBridge 是唯一例外：它发 BF16、只搬一半字节，但 rollout rank 要等 trainer 从 CPU 内存拷权重并转 BF16，所以 400 Gbps 下同步时间只比 Unison-Dense 慢 7–9%（7B / 30B），72B 反而快 3%。RDMA-Store 单边读只能取连续区间，遇到按列切的分片会读整张张量，因此字节数比 Unison 多 3–36%。
+    </p>
+    <p><strong>稀疏同步（Unison）</strong>：400 Gbps 下比 AReaL-DTE 快至多 7.8×、比 NeMo-DCR 快至多 109×、比用同一 change set 机制的 RDMA-Store+CS 快 1.24×；200 Gbps 下分别为 4.5–7.7×、22–98×、1.1–1.7×。最后一项很有说服力：字节数相同，赢在 CXL 访问延迟低于网络延迟。</p>
+    <table>
+      <thead><tr><th>系统</th><th>7B stall</th><th>30B stall</th><th>72B stall</th><th>400 Gbps / 200 Gbps</th></tr></thead>
+      <tbody>
+        <tr><td>veRL</td><td>3.78 s</td><td>7.62 s</td><td>15.7 s</td><td>200 Gbps 下 72B 达 25.5 s</td></tr>
+        <tr><td>Miles</td><td>1.94 s</td><td>6.12 s</td><td>13.1 s</td><td>200 Gbps 下 72B 17.4 s</td></tr>
+        <tr><td>WeightBridge</td><td>0.321 s</td><td>2.15 s</td><td>6.79 s</td><td>200 Gbps 下 72B 11.0 s</td></tr>
+        <tr><td><strong>Unison-Dense</strong></td><td><strong>0.093 s</strong></td><td><strong>0.054 s</strong></td><td><strong>0.066 s</strong></td><td>200 Gbps 几乎不变（0.093/0.055/0.067 s）</td></tr>
+        <tr><td>NeMo-DCR</td><td>5.09 s</td><td>54.4 s</td><td>163 s</td><td>200 Gbps 下 5.71/48.8/176 s</td></tr>
+        <tr><td><strong>Unison</strong>（稀疏）</td><td>0.178 s</td><td>0.131 s</td><td>0.421 s</td><td>200 Gbps 下 0.112/0.122/0.441 s</td></tr>
+      </tbody>
+    </table>
+    <p>
+      要注意<strong>同步时间快不等于整步快</strong>：72B 上 CXL 池的带宽（2 主机 80.6 GB/s）低于 400 Gbps 网络（98.1 GB/s）， optimizer 从池读 state 每主机 40.3 GB/s 也低于 CPU 内存的 55.5 GB/s，所以 Unison 的 72B RL step 比 AReaL-DTE / RDMA-Store+CS 长 1.26× / 1.32×；但比 veRL / Miles 仍快 1.7–3.1×。训练质量方面，7B 跑 100 步稀疏同步与 veRL 同种子最终奖励 0.562 vs 0.559，逐步差的 std 0.033（两个不同种子 veRL 之间是 0.157）。成本上 4 主机的 400 Gbps RDMA 互连总价位 $41,875、CXL $6,640（6.3×），按端口分摊的交换机成本 $11,342 vs $2,290（5.0×）——论文称最高 6× 便宜且 RL 性能相当。
+    </p>
+
+    <h2>box 小验证：表格算术、stall 倍数与 McNemar 式的「量级感」</h2>
+    <pre><code># /tmp/box_20261215.py 的 BOX A 输出（纯 Python，非论文实测）
+veRL bytes ratio vs Unison-Dense: [1.773, 1.779, 1.777]
+Miles bytes ratio vs Unison-Dense: [1.274, 1.270, 1.270]
+WeightBridge bytes ratio:          [0.507, 0.508, 0.507]
+RDMA-Store bytes ratio:            [1.317, 1.029, 1.361]
+bandwidth 400G/200G/CXL (4 hosts): 196 / 98.0 / 134 GB/s
+stall 72B @400G: 15.7/13.1/6.79/0.066 -> speedup [237.9x, 198.5x, 102.9x]
+cost total 400G/CXL: $41,875/$6,640 = 6.31x ; amortized $11,342/$2,290 = 4.95x
+reward diff 0.562-0.559 = 0.003 ; step-std ratio 0.157/0.033 = 4.76
+change-set detection 0.98~152s vs 0.02~0.31s -> 3.16x ~ 7600x（区间端点，仅示意量级）</code></pre>
+    <p>
+      读法：(1) 字节比例逐行复现论文 Table 4 的 1.78 / 1.27 / 0.51 / 1.03–1.36，说明「少搬字节」这个解释在算术上成立；(2) trainer stall 的三位数量级差异（100–240×）来自<strong>架构</strong>——优化器更新时权重已经写进池，同步阶段 trainer 根本没有发送动作，而基线必须先发后等；(3) change set 检测的 3–4 个数量级差距解释了稀疏同步 109× 的来源，但区间端点相除只是量级示意，不能直接当作论文的加速比；(4) 成本比与奖励 std 比提醒：这一路优化的是系统效率，不是算法样本效率。
+    </p>
+
+    <h2>实践建议</h2>
+    <ul>
+      <li><strong>先问「共享还是传输」</strong>：只要 trainer 与 rollout 同处一个可被内存语义访问的池，就能把通信组、传输计划、端点缓冲区一起省掉；这比调 RDMA 参数更根本。</li>
+      <li><strong>把 change set 检测前移到 optimizer step</strong>：在更新前后比对 BF16 位模式几乎免费；放到同步阶段则要反演优化器或维护旧副本，成本随模型线性涨。</li>
+      <li><strong>注意反例</strong>：如果最大模型远大于池带宽能承载的规模（论文里的 72B），整步时间可能回落；不要只看同步时间曲线。</li>
+      <li><strong>跨步一致性</strong>：原地更新 + 变更元素读取要保持「同一版本」语义，Rollout 侧不能读到半更新状态；这与 <a href="daily-2026-12-11-frontline-coroll.html">CoRoll</a> 的多版本权重链是两种不同取舍。</li>
+      <li><strong>与 rollout 控制互补</strong>：本工作只动权重通路， rollout 的组粒度控制见 <a href="daily-2026-11-25-frontline-arc-rollout-control.html">ARC</a>，分叉轨迹前缀重算见 <a href="daily-2026-12-14-frontline-tree-msa.html">Tree-MSA</a>，它们优化的是同一条 RL step 的不同段。</li>
+    </ul>
+
+    <h2>思考题</h2>
+    <details>
+      <summary>1. 400 Gbps 网络的聚合带宽（196 GB/s）高于 CXL 池（134 GB/s），为什么全量同步 Unison 反而更快？</summary>
+      <p>因为加速比的分母不是链路带宽，而是有效字节数与关键路径。veRL 先跨主机收齐完整 FP32 张量再广播给每个 rank，搬运 1.78× Unison 的字节；Miles 虽按分片发但仍要 trainer 先收齐，搬 1.27×；RDMA-Store 单边读遇到按列切的分片会把整张张量读过来，搬 1.03–1.36×。Unison 的每个 rollout rank 直接从池里 DMA 自己那一片，字节数最小，且 trainer 在 optimizer step 里已把新权重写入池、同步阶段不再参与。因此即使链路更慢，端到端同步时间仍更短。WeightBridge 是反例里的反例：它搬 0.51× 字节（BF16），但把转换与拷贝放在 trainer 的关键路径上，所以只和 Unison 打平。</p>
+    </details>
+    <details>
+      <summary>2. 为什么 AReaL-DTE / NeMo-DCR 的稀疏同步会被「找变更元素」拖垮？Unison 的改动为什么能省掉这部分？</summary>
+      <p>两者都在<strong>同步阶段</strong>找变更：AReaL-DTE 反演 AdamW 更新重建旧权重（0.98–8.60 s），NeMo-DCR 与 CPU 内存里的旧副本逐元素比（4.37–152 s）。这段工作既在关键路径上，又随参数量线性增长，占其同步时间的 75–94%。Unison 把检测嵌进 optimizer step：更新前后各读一次 GPU 显存里的 BF16 位模式比较，成本 0.02–0.31 s 且属于本来就存在的训练时间，不改变 trainer stall 或同步时间。关键洞察是「变更集合」是优化器的副产品，不该到同步时才重建。</p>
+    </details>
+    <details>
+      <summary>3. 72B 模型上同步快 109×，为什么 RL step 反而比两个基线慢？这个反例说明评测指标要怎么选？</summary>
+      <p>同步时间只是 RL step 的一段。72B 的训练步被跨主机 all-gather / reduce-scatter 和从 offload 层读 trainer state 主导；池的带宽（2 主机 80.6 GB/s）低于 400 Gbps 网络（98.1 GB/s），每主机从池读 state 40.3 GB/s 低于 CPU 内存 55.5 GB/s，所以这一段变慢，压过了同步收益。论文如实报告 72B 上 Unison 的 RL step 比 AReaL-DTE / RDMA-Store+CS 长 1.26× / 1.32×。启示：系统论文应同时报告「局部指标」（同步时间、trainer stall）和「端到端指标」（RL step、每步成本），并注明失效区间；只挑最好看的指标容易误导。</p>
+    </details>
+    <details>
+      <summary>4. 为什么说 Unison 天然支持弹性 rollout？如果 worker 中途加入，为什么不需要 trainer 参与？</summary>
+      <p>广播 / 点对点方案需要预先定义通信组和传输计划：新 worker 加入要重建 NCCL 组、重新协商对端，trainer 必须参与。Unison 里权重是一份可被所有主机内存语义访问的共享副本，新 worker 只要知道池地址和张量逻辑布局，就能自己读走全部所需分片，trainer 完全不感知。实验中 worker 重加入时 Unison 的额外 stall 仅 0.096 s（广播 0.594 s，6.2×），同步时间 3.25 vs 4.06 s，恢复服务 58.0 vs 60.3 s（其中 44.7 s 是推理引擎启动）。</p>
+    </details>
+    <details>
+      <summary>5. （开放题）如果集群没有 CXL 池，这篇论文的哪些思想仍然可以迁移？</summary>
+      <p>可迁移的部分有三层：(1) 抽象层——把「同步」重述为「共享 + 只读所需」，即使底层是 RDMA，也可以让每个 rank 只读自己的分片（RDMA-Store+CS 就是沿这个方向的对照）；(2) 时序层——把变更集合检测前移到 optimizer step，任何 RL 框架都可以通过在权重同步时比较前后位模式实现；(3) 布局层——把引擎逻辑布局与底层物理布局解耦，按访问模式交错存放以减少读写放大。不可迁移的是「零端点缓冲、无通信组、字节级低延迟」这组性质，它们依赖 CXL 的共享内存语义。另一个现实问题是成本口径：论文的总价估算排除了 CXL 内存机柜与 DRAM，实际采购需要把这些算进去。</p>
+    </details>
+
+    <h2>参考链接</h2>
+    <ul>
+      <li><a href="https://arxiv.org/abs/2612.18092" target="_blank" rel="noopener">arXiv:2612.18092 · Unison: Unifying Weight Synchronization and Weight Offloading for LLM RL Post-Training via CXL Memory Pool（Wang / Liang / Kim et al.，UC Merced / USC / UNIST / Micron / POSTECH）</a></li>
+      <li>相关（编号均经 arXiv 摘要页核对）：<a href="https://arxiv.org/abs/2402.03300" target="_blank" rel="noopener">GRPO / DeepSeekMath (2402.03300)</a> · <a href="https://arxiv.org/abs/2501.12948" target="_blank" rel="noopener">DeepSeek-R1 (2501.12948)</a> · <a href="https://arxiv.org/abs/2409.19256" target="_blank" rel="noopener">HybridFlow / veRL (2409.19256)</a> · <a href="https://arxiv.org/abs/2412.19437" target="_blank" rel="noopener">DeepSeek-V3 (2412.19437)</a></li>
+      <li>站内：
+        <a href="daily-2026-12-11-frontline-coroll.html">CoRoll：混合版本 rollout</a> ·
+        <a href="daily-2026-12-14-frontline-tree-msa.html">Tree-MSA：分叉轨迹前缀去重</a> ·
+        <a href="daily-2026-11-25-frontline-arc-rollout-control.html">ARC：组粒度 rollout 控制</a> ·
+        <a href="daily-2026-12-07-frontline-grpo-critical-batch-size.html">Critical Batch Size</a> ·
+        <a href="daily-2026-12-14-algo-pipetempo.html">PipeTempo</a> ·
+        <a href="daily-2026-11-23-algo-expert-parallel.html">专家并行</a> ·
+        <a href="daily-2026-10-30-algo-pipeline-parallel.html">流水线并行</a> ·
+        <a href="daily-2026-09-01-kv-cache.html">KV Cache</a></li>
+    </ul>
+  </article>
+
+  <footer>
+    <p>© 2026 Xuanbo Guo · Built with ♥ and hosted on GitHub Pages</p>
+  </footer>
+
+  <script src="../assets/main.js"></script>
+  <script src="../assets/glossary.js"></script>
+</body>
+</html>
