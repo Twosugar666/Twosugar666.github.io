@@ -1,0 +1,190 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>一线追踪｜QwenKeep：Agentic RL rollout 的「何时记住」——短上下文先堆 decode 并发、长上下文改成 cache-first 保护工作集，Qwen3.5-397B 上 1.76× / 3.71× / 2.02× / 1.08× · Xuanbo Guo</title>
+  <link rel="stylesheet" href="../assets/style.css" />
+</head>
+<body>
+  <nav class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="../index.html">Xuanbo&nbsp;Guo</a>
+      <div class="nav-links">
+        <a href="../index.html#blog">Blog</a>
+        <button id="theme-toggle" aria-label="切换主题">◐</button>
+      </div>
+    </div>
+  </nav>
+
+  <article class="post-body">
+    <a class="back-link" href="../index.html#blog">← 返回博客列表</a>
+    <h1>一线追踪｜QwenKeep：Agentic RL rollout 的「何时记住」——短上下文先堆 decode 并发、长上下文改成 cache-first 保护工作集，Qwen3.5-397B 上 1.76× / 3.71× / 2.02× / 1.08×</h1>
+    <p class="post-meta">2026-12-16 · 收藏夹：Infra / RL / Agent · 一线追踪<br />
+      来源：Tianqi Xu、Yi Cao、Lu Lv（共同一作，Qwen Business Unit of Alibaba；Xu 兼 Carnegie Mellon University）、Wenjie Huang（Qwen + 浙江大学）等 11 位作者 · <em>When to Remember: Working-Set Scheduling for Agentic RL Rollouts</em>（<a href="https://arxiv.org/abs/2612.22039" target="_blank" rel="noopener">arXiv:2612.22039</a>，cs.AI，v1 页眉日期 2026-12-14）。表格数字均为论文自报；「box 小验证」一节是本文用纯 Python 对论文表格比值、阈值与双预算准入做的算术复算，非论文实测。
+      交叉：
+      <a href="daily-2026-12-15-frontline-unison.html">Unison</a>、
+      <a href="daily-2026-12-14-frontline-tree-msa.html">Tree-MSA</a>、
+      <a href="daily-2026-12-11-frontline-coroll.html">CoRoll</a>、
+      <a href="daily-2026-11-25-frontline-arc-rollout-control.html">ARC</a>、
+      <a href="daily-2026-09-01-kv-cache.html">KV Cache</a>、
+      <a href="daily-2026-10-22-harness-cache-engineering.html">缓存工程</a>。</p>
+
+    <h2>背景：同步 rollout 里，同一批轨迹的上下文会一起变长</h2>
+    <p>
+      多轮 agent RL 的一条轨迹是「模型调用 → 工具执行 → 模型调用」的循环。同步 rollout 把一批轨迹放在同一个节奏里推进，而轨迹的<strong>平均上下文长度随执行进程单调增长</strong>。这带来一个随时间反转的取舍：早期短上下文时，多塞几条轨迹进 engine 能把 decode batch 填满，别的轨迹跑工具也不耽误 GPU；晚期长上下文时，每多留一条轨迹就要占更多 KV，被驱逐后重建前缀的 prefill 代价迅速上升，而多一条并发 decode 的边际收益已经很小。
+    </p>
+    <p>
+      混合模型把问题再推一层：Qwen3.5-397B 这类架构除了 KV cache，还有<strong>固定大小的循环状态</strong>（recurrent state）。论文的 Figure 3 给出了两者的交叉——短上下文时循环状态槽位是更紧的约束，长上下文时 KV 变成更紧的约束，两条约束全程都生效，只是主导者换了。于是「该留谁」不能只看 token 数，也不能只按固定槽位数 admission。
+    </p>
+
+    <h2>方法拆解：一个单向开关 + 两个预算</h2>
+    <h3>① Decode-first：不等缓存，先把 GPU 喂满</h3>
+    <p>
+      QwenKeep 的第一阶段不设固定工作集上限，允许轨迹自由进入 engine，宁可承受缓存被替换，也要维持高的 decode 并发。就绪队列内部按 <strong>LPM（longest-prefix-match）</strong>排序：在目标 worker 上已缓存前缀 token 更多的请求优先，平分时按到达顺序；没有缓存驻留观测的请求按零匹配处理。配套 <strong>thin waiting</strong>：每个 worker 只留一个小等待额度 s_j 用来在反馈/调度延迟期间补位，其余就绪请求留在 controller 而不是堆进 backend 队列。初始派发上限取 2R̂_j 快速灌满，engine 上报运行数后切换为 R̂_j+s_j；薄队列还有一个关键作用——切换时不需要中断在途请求， backlog 能很快自然收缩。
+    </p>
+
+    <h3>② 切换判据：省下的 prefill 是否大于丢掉的 decode</h3>
+    <p>
+      作者不拍一个固定切换时刻，而是在 decode-first 的每个有效观测窗比较两阶段对<strong>同一批 token 工作负载</strong>的服务成本。T_pf^D、T_dec^D 是 backend 计数器实测的 prefill / decode 时间；router 用满足双预算的候选工作集 W_j 估出 cache-first 下的 T_pf^C、T_dec^C（论文式 1）：
+    </p>
+    <pre><code>切换条件：T_pf^D − T̂_pf^C  &gt;  T̂_dec^C − T_dec^D
+           └── prefill 节省 ──┘   └── decode 并发损失 ──┘
+
+估算方式（论文式 5/6）：
+  B̂_j^C   = α · |W_j|                     # 工作集 → 有效 decode batch
+  ĉ_i^C   = max{c_i, ⌊(1−ρ) h_i⌋}          # 继承上一轮前缀的保留比例
+  P̂_pf^C  = Σ_{i∈R} (p_i − ĉ_i^C)          # 同一观测窗的 prefill token
+
+切换是单向的：逐 worker 等当前调用自然结束 → 以在途轨迹种子构建 W_j
+→ 按缓存前缀长度从热候选 H_j 补位 → Adopt 暂停其余轨迹。
+DeskWork-Bench 上实际在 223.4 s 触发，整段 1,269.6 s；
+固定 240 s 切换得到 1,266.0 s，差距仅 0.3%。</code></pre>
+
+    <h3>③ Cache-first：工作集要同时过 KV 与循环状态两道闸</h3>
+    <p>
+      第二阶段限制新准入，把状态留给一个跨轮工作集 W_j。执行工具的轨迹<strong>仍留在工作集里</strong>——它的状态占着容量，下一轮模型调用可能还要额外 KV。两条约束（论文式 2）为：
+    </p>
+    <pre><code>Σ_{i∈W_j} [ k_ij(t) + b_i^future(t) ] ≤ C_j^KV     # 共享前缀页只计一次
+Σ_{i∈W_j} m_j^state                    ≤ C_j^state  # 每条固定状态份额
+
+⇒ |W_j| ≤ min{ N_j^KV(t), N_j^state }             # 论文式 3，先紧者说了算
+
+b_i^future(t)（论文式 4）：
+  模型执行中 → [ b̂_dec − n_i^out(t) ]₊            # 剩余输出预留，流式反馈递减
+  工具执行中 → b̂_tool + b̂_dec                    # 工具结果增长 + 下一轮输出
+  这两个均值都在线更新，不依赖离线长度分布。</code></pre>
+    <p>
+      router 侧决定「谁被保护」，engine 侧的 LRU 却不知道这件事：一条跑工具的轨迹前缀可能被踢掉，刚完成的轨迹反而留着。QwenKeep 用 cache retention hints 打通两层——工作集内（含工具执行中）提高保留优先级，pause 降权，完成则释放引用；KV 条目与循环状态用同一套 hint 逻辑。默认 KV 规划容量留出 5% headroom；预算超限则暂停选中轨迹释放容量，完成后同样释放记账。
+    </p>
+
+    <h2>实验设置：回放真实轨迹，四个基准两种模型</h2>
+    <table>
+      <thead><tr><th>项目</th><th>配置</th></tr></thead>
+      <tbody>
+        <tr><td>模型</td><td>主表 Qwen3.5-397B（混合）；附录 C.1 另有全注意力 Qwen3-235B</td></tr>
+        <tr><td>推理</td><td>native MTP：3 个投机步、4 token 验证预算；每 worker 640 个循环状态槽、KV 容量约 237 万 token</td></tr>
+        <tr><td>负载</td><td>Qwen-DeskWork-Bench（1,600 轨迹 / 16,972 次模型调用）、SWE-bench（500 / 30,846）、Terminal-Bench（1,250）、τ²-bench Telecom（2,000）</td></tr>
+        <tr><td>回放协议</td><td>四个系统回放同一逐轮输入、记录的输出 token 与工具延迟，只让调度改变时序与缓存复用；预热并重置缓存后测 makespan / P90 / token 加权命中率</td></tr>
+        <tr><td>基线</td><td>SGLang Model Gateway（cache-aware routing）、ThunderAgent（程序感知 TR 模式）、Continuum（FCFS + 临时缓存 pin）</td></tr>
+      </tbody>
+    </table>
+
+    <h2>主结果：四个基准的 makespan / P90 / 命中率全面领先</h2>
+    <p>论文 Table 1（Qwen3.5-397B，括号内为相对 QwenKeep 的劣化）：</p>
+    <table>
+      <thead><tr><th>基准</th><th>系统</th><th>Time (s) ↓</th><th>P90 (s) ↓</th><th>Hit (%) ↑</th></tr></thead>
+      <tbody>
+        <tr><td rowspan="4">DeskWork-Bench</td><td>SGLang</td><td>2,228.5 (+75.5%)</td><td>1,863.5 (+79.6%)</td><td>66.34 (−28.78)</td></tr>
+        <tr><td>ThunderAgent</td><td>1,702.7 (+34.1%)</td><td>1,342.7 (+29.4%)</td><td>87.18 (−7.95)</td></tr>
+        <tr><td>Continuum</td><td>1,603.1 (+26.3%)</td><td>1,256.4 (+21.1%)</td><td>88.45 (−6.67)</td></tr>
+        <tr><td><strong>QwenKeep</strong></td><td><strong>1,269.6</strong></td><td><strong>1,037.8</strong></td><td><strong>95.12</strong></td></tr>
+        <tr><td rowspan="4">SWE-bench</td><td>SGLang</td><td>4,331.9 (+270.8%)</td><td>4,070.3 (+322.7%)</td><td>48.14 (−47.07)</td></tr>
+        <tr><td>ThunderAgent</td><td>1,632.4 (+39.7%)</td><td>1,471.3 (+52.8%)</td><td>85.69 (−9.53)</td></tr>
+        <tr><td>Continuum</td><td>2,081.3 (+78.2%)</td><td>1,799.8 (+86.9%)</td><td>80.68 (−14.53)</td></tr>
+        <tr><td><strong>QwenKeep</strong></td><td><strong>1,168.2</strong></td><td><strong>963.0</strong></td><td><strong>95.21</strong></td></tr>
+        <tr><td>Terminal-Bench</td><td>SGLang → QwenKeep</td><td>4,378.8 → <strong>2,165.1</strong></td><td>2,745.8 → <strong>1,258.2</strong></td><td>54.15 → <strong>92.56</strong></td></tr>
+        <tr><td>τ²-bench</td><td>SGLang → QwenKeep</td><td>606.6 → <strong>560.0</strong></td><td>485.9 → <strong>424.8</strong></td><td>85.47 → <strong>93.72</strong></td></tr>
+      </tbody>
+    </table>
+    <p>
+      相对 SGLang 的加速即摘要里的 1.76× / 3.71× / 2.02× / 1.08×；相对<strong>每个基准最快的外部基线</strong>，makespan 缩短 6.4%–30.7%。τ²-bench 提升最小（8.3%），论文的解释是它的 prompt / output 最短，缓存重建本来就便宜。
+    </p>
+
+    <h2>消融：切换时机、双预算与 hint 各自值多少</h2>
+    <table>
+      <thead><tr><th>对比</th><th>DeskWork-Bench makespan</th><th>命中率</th><th>结论</th></tr></thead>
+      <tbody>
+        <tr><td>Cache only（全程 cache-first）</td><td>1,386.0 s (+9.2%)</td><td>96.09 (+0.97)</td><td>缓存最好但早期并发不足</td></tr>
+        <tr><td>Decode only（全程 decode-first）</td><td>1,747.3 s (+37.6%)</td><td>88.44 (−6.68)</td><td>为并发付出大量重复 prefill</td></tr>
+        <tr><td>QwenKeep（在线切换 223.4 s）</td><td><strong>1,269.6 s</strong></td><td>95.12</td><td>兼得两端</td></tr>
+        <tr><td>去掉 KV 预算</td><td>1,350.6 s (+5.9%)</td><td>94.68 (−0.28)</td><td>该配置 KV 宽裕，影响较小</td></tr>
+        <tr><td>去掉循环状态预算</td><td>1,444.6 s (+13.2%)</td><td>90.69 (−4.27)</td><td>混合模型里这一道闸更紧</td></tr>
+        <tr><td>两道预算都去掉</td><td>2,128.4 s (+66.8%)</td><td>71.78 (−23.18)</td><td>工作集失控，退化最严重</td></tr>
+        <tr><td>去掉 cache hints</td><td>1,315.3 s (+3.1%)</td><td>94.68 (−0.28)</td><td>router 与 engine 的保留优先级脱钩</td></tr>
+      </tbody>
+    </table>
+    <p>
+      一个反直觉的注意点：把 KV 容量压到每 worker 180 万 token 时，去掉 KV 预算的代价会显著放大（附录 C.3）；上表的「影响较小」是特定容量配置下的结论，不是普遍规律。增长预留估计也有讲究——Mean / P50 / P75 的 makespan 相近（1,386.0 / 1,390.5 / 1,381.8 s），而 P95 / Max 预留过多反而涨到 1,865.2 / 2,001.5 s 且命中率下降。
+    </p>
+
+    <h2>Box 小验证：纯 Python 复算比值、消融与双预算准入</h2>
+    <p>脚本用 <code>random.Random(20261216)</code>，无 numpy 依赖，输出为本文自算、<strong>不是论文实测</strong>：</p>
+    <pre><code>seed 20261216
+
+[BOX A] QwenKeep
+speedups vs SGLang: [1.7553, 3.7082, 2.0224, 1.0832]
+hit deltas pp: [28.78, 47.07, 38.41, 8.25]
+ablation slowdown %: {'w/o KV': 5.9, 'w/o state': 13.2,
+                      'w/o both': 66.8, 'w/o hints': 3.1}
+toy admitted 2 kv used 780 / 1000 state used 2 / 3
+transition gain prefill 38.0 decode cost 45.0 switch? False</code></pre>
+    <p>
+      前四行逐项对上 Table 1 和摘要的四组加速比；消融百分比与 Table 3 逐项一致（受论文四舍五入影响）。玩具准入例子里四条轨迹的 KV 需求是 310/260/410/290，预留 90/120/60/100，KV 预算 1,000、状态预算 3 条：贪心只放进 2 条，KV 用 780、状态用 2/3——第三条 KV 上还放得下，但状态槽已经用完，直观展示了 <code>min{N^KV, N^state}</code> 为什么会「浪费」一种资源。最后一行演示切换判据的反例：若预估 prefill 节省 38 而 decode 损失 45，就不该切。
+    </p>
+
+    <h2>常见疑问</h2>
+    <details>
+      <summary>1. 为什么早期要「浪费」缓存去换并发？这不是把后面要重算的 token 又搬了一遍吗？</summary>
+      <p>是，但早期上下文短，重算一段前缀的绝对代价小；而此时 decode batch 没填满，GPU 算力被浪费的机会成本更高。论文的核心不是「缓存永远重要」，而是用实测 prefill / decode 时间比较两侧成本，在第一个满足式 1 的窗口才切换。晚期上下文变长后，prefill 重算按 token 数线性变贵、多一条并发 decode 的边际收益递减，开关自然翻面。</p>
+    </details>
+    <details>
+      <summary>2. 混合模型的「循环状态预算」和 KV 预算为什么不能合并成一个 token 数？</summary>
+      <p>KV 占用随上下文长度增长，循环状态是每条轨迹固定份额；二者的容量瓶颈会随 rollout 进程互换（Figure 3）。合并成一个「等效 token 数」需要人为设定换算率，且无法表达「短上下文时状态先满、长上下文时 KV 先满」。论文式 2 直接列两条约束，工作集取两者允许的最小值，避免把结构性差异压成一个标量。</p>
+    </details>
+    <details>
+      <summary>3. 切换时机靠观测窗估计，会不会因流量抖动来回切？</summary>
+      <p>不会，切换是<strong>单向</strong>的：只在 decode-first 阶段检查式 1，切到 cache-first 后不再回退。逐 worker 交接还要求先等在途模型调用自然结束，避免打断 engine 内部已排队的请求；thin waiting 把 backend backlog 压小，正是为了让这段「自然收缩」足够短。DeskWork-Bench 上在线切换点 223.4 s，与扫描得到的固定最优点 240 s 只差 0.3% 的 makespan。</p>
+    </details>
+    <details>
+      <summary>4. 这篇和 Tree-MSA、CoRoll、Unison 有什么分工？</summary>
+      <p>都在优化 agent RL 的 rollout，但层次不同：Tree-MSA 改<strong>注意力算子</strong>，让分叉轨迹共享公共前缀不必重算；CoRoll 改<strong>权重版本传输</strong>，用混合版本 rollout 减少同步字节；Unison 改<strong>权重存储抽象</strong>，用 CXL 共享副本替代搬运；QwenKeep 改的是<strong>调度准入</strong>——哪条轨迹在哪个 worker 上被保护、什么时候保护。它与前两者正交：即便底层支持前缀复用，仍要决定被驱逐的代价是否值得多留一条并发。</p>
+    </details>
+    <details>
+      <summary>5. 结论有哪些边界？</summary>
+      <p>主结果回放固定轨迹，改变的是时序和缓存复用，没有重新采样 RL 轨迹，因此证明的是「同一批工作负载跑得更快」，不是「训练效果更好」；τ²-bench 只有 1.08×，说明短上下文负载收益有限。cache hint 依赖 engine 暴露保留优先级接口，循环状态预算依赖混合后端能按轨迹记账；换成纯全注意力模型时第二道闸 inactive（论文式 3 已明说）。</p>
+    </details>
+
+    <h2>参考链接</h2>
+    <ul>
+      <li><a href="https://arxiv.org/abs/2612.22039" target="_blank" rel="noopener">arXiv:2612.22039 · When to Remember: Working-Set Scheduling for Agentic RL Rollouts（Xu / Cao / Lv et al.，Qwen Business Unit of Alibaba + CMU + 浙江大学，v1 2026-12-14）</a></li>
+      <li>相关（编号均经 arXiv 摘要页核对）：<a href="https://arxiv.org/abs/2312.07104" target="_blank" rel="noopener">SGLang (2312.07104)</a> · <a href="https://arxiv.org/abs/2409.19256" target="_blank" rel="noopener">HybridFlow / veRL (2409.19256)</a> · <a href="https://arxiv.org/abs/2402.03300" target="_blank" rel="noopener">GRPO / DeepSeekMath (2402.03300)</a> · <a href="https://arxiv.org/abs/2506.07982" target="_blank" rel="noopener">τ²-Bench (2506.07982)</a></li>
+      <li>站内：
+        <a href="daily-2026-12-15-frontline-unison.html">Unison：CXL 权重共享</a> ·
+        <a href="daily-2026-12-14-frontline-tree-msa.html">Tree-MSA：分叉前缀去重</a> ·
+        <a href="daily-2026-12-11-frontline-coroll.html">CoRoll：混合版本 rollout</a> ·
+        <a href="daily-2026-11-25-frontline-arc-rollout-control.html">ARC：组粒度 rollout 控制</a> ·
+        <a href="daily-2026-12-07-frontline-grpo-critical-batch-size.html">GRPO 临界 batch size</a> ·
+        <a href="daily-2026-09-01-kv-cache.html">KV Cache</a> ·
+        <a href="daily-2026-10-22-harness-cache-engineering.html">缓存工程</a></li>
+    </ul>
+  </article>
+
+  <footer>
+    <p>© 2026 Xuanbo Guo · Built with ♥ and hosted on GitHub Pages</p>
+  </footer>
+
+  <script src="../assets/main.js"></script>
+  <script src="../assets/glossary.js"></script>
+</body>
+</html>

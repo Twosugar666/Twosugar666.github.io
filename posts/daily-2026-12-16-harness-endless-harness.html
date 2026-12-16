@@ -1,0 +1,165 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>学习笔记｜Endless-Harness：把「记笔记」交给并行后台 agent——Context Manager 边跑边剪上下文、Skill Router 按需加载 41 张技能卡，四个长程基准平均 +11.6% / +8.9% / +11.8%，成本最高 +24.4% · Xuanbo Guo</title>
+  <link rel="stylesheet" href="../assets/style.css" />
+</head>
+<body>
+  <nav class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="../index.html">Xuanbo&nbsp;Guo</a>
+      <div class="nav-links">
+        <a href="../index.html#blog">Blog</a>
+        <button id="theme-toggle" aria-label="切换主题">◐</button>
+      </div>
+    </div>
+  </nav>
+
+  <article class="post-body">
+    <a class="back-link" href="../index.html#blog">← 返回博客列表</a>
+    <h1>学习笔记｜Endless-Harness：把「记笔记」交给并行后台 agent——Context Manager 边跑边剪上下文、Skill Router 按需加载 41 张技能卡，四个长程基准平均 +11.6% / +8.9% / +11.8%，成本最高 +24.4%</h1>
+    <p class="post-meta">2026-12-16 · 收藏夹：Harness / Agent · 学习笔记<br />
+      来源：Yan Wang（在 Endless Frontier 任 Technical Advisor 期间完成）、Guo Chen、Yijun Lu、Yichen Xiong、Ziyue Wang、Yifu Xu、Linfeng Zhang、Siheng Chen；机构栏标 Endless Frontier / Independent Researcher · <em>Endless-Harness: Parallel Context Management and On-Demand Skill Routing for Long-Horizon Agents</em>（<a href="https://arxiv.org/abs/2612.22220" target="_blank" rel="noopener">arXiv:2612.22220</a>，cs.AI，v1 页眉日期 2026-12-14，技术报告）。分数、token 与成本均为论文自报；「box 小验证」一节为本文用纯 Python 复算相对增益与成本，非论文实测。
+      交叉：
+      <a href="daily-2026-12-15-harness-harnesskg.html">HarnessKG</a>、
+      <a href="daily-2026-12-14-harness-assay.html">ASSAY</a>、
+      <a href="daily-2026-12-11-harness-harnessweaver.html">HarnessWeaver</a>、
+      <a href="daily-2026-12-01-harness-model-driven-context.html">模型自管上下文</a>、
+      <a href="daily-2026-10-30-harness-spine.html">Spine</a>、
+      <a href="daily-2026-09-07-harness-compaction.html">Compaction</a>。</p>
+
+    <h2>问题：主 agent 没空判断「哪些证据以后还有用」</h2>
+    <p>
+      论文用热传导的例子开场：agent 很早确定杆的一端绝热，几十步后要把解析解和数值模拟对照；如果此时误把该端当成固定温度，验的就是另一道题。现有做法是让主 agent 自己调用记忆工具或自动 compaction——写笔记会打断主循环，还要求它<strong>预先猜到</strong>未来的需求；而被它忽略的细节，可能正好在压缩时消失。反过来，若要保留 32K token 的精确证据，仅把它们原样生成一遍就要解码至少 32K token。
+    </p>
+    <p>
+      Endless-Harness 的答案是把这件事交给一个<strong>并行的长寿命子 agent</strong>：主 agent 解题时，Context Manager 读消息与工具结果、记 finding、跟踪 claim 的状态、必要时提醒；需要腾空间时它选冗余段落做摘要，原文归档并用链接保留，主 agent 随时能按 id 取回。另一个插件 Skill Router 则让主 agent 在任务过程中按需加载专门流程卡，而不是开局把所有方法都塞进提示。
+    </p>
+
+    <h2>机制拆解：提醒、笔记、剪枝三条线并行</h2>
+    <h3>① Advice：每 8 步看一次，提醒作为 user 消息插进下一请求</h3>
+    <p>
+      Context Manager 默认每 <strong>8 步</strong>检查当前推理，读最近至多 30 条消息与工具结果、上限 24,000 字节；发现需要改道时给出建议，harness 过滤重复后以 user-role 消息附加到下一次模型请求。论文里的例子是直接提醒「先检查 A=0，再求逆」。关键设计是 advice 追加在请求<strong>末尾</strong>，前缀不变，因此不破坏 KV cache 复用。
+    </p>
+
+    <h3>② Memory 与 Claim：事实和「可能失效的断言」分开存</h3>
+    <p>
+      memory note 记可复用的事实，claim note 记状态会变的断言，各自是磁盘上的 Markdown 文件；例如「A=0 是允许的」标 <code>[memory/verified]</code>，而「所有可行 A 可逆」标 <code>[claim/invalidated]</code>，claim log 单独维护。笔记在活动历史增长满上下文窗口的 1/8 后才允许改写；主 agent 的提示前缀里只放有界的 note index，需要全文时按 id 打开文件。这个分层让「已确认」与「待验证」不会在压缩中被抹平成同一句话。
+    </p>
+
+    <h3>③ Pruning：25% / 70% 触发，78% 才允许卡住主循环</h3>
+    <pre><code>触发：距上次 checkpoint 的新历史 ≥ 25% 窗口   或   活动历史 ≥ 70% 窗口
+      （两者都不计 system 前缀与 note index）
+保护：用户指令、最近 1/4 消息、工具调用及其结果
+编辑：manager 给出 (first, last, summary, 逐字保留的证据)
+      拒绝区间重叠、以及不省空间的替换
+时序：等所有工具结果返回 → 检查区间仍连续 → 归档原文 → 下次请求前应用
+兜底：占用到 78% 时 harness 可以延迟下一次请求，等剪枝完成
+
+KV 视角：advice 追加 → 前缀完整 → 缓存可复用
+        note index 靠近开头 → 一改就使后续历史失效
+        ⇒ 笔记写入合并成批，和剪枝在同一个 checkpoint 刷新</code></pre>
+    <p>
+      这里的工程取舍很清楚：绝大多数时候剪枝发生在主 agent 的两个模型调用之间，用户看不到停顿；只有在上下文逼近 78% 的硬边界时才牺牲一点延迟。原文按跨度归档、用 P2 这类链接指回，等价于给压缩操作加了一个"撤销指针"，与本站此前写过的 <a href="daily-2026-10-30-harness-spine.html">Spine</a> 的 scope 裁剪思路互补。
+    </p>
+
+    <h2>Skill Router：41 张卡，时机由主 agent 自己决定</h2>
+    <p>
+      每张技能卡用 Markdown 写清「何时用、怎么用、提交前检查什么」。任务开始时插件给路由指令和符合条件的卡目录（例如闭卷任务排除需要外部检索的卡）；下一步明确就直接做，不明确才搜卡描述并调用 skill 工具加载；用户要求变化或出现子问题时可以再次选择。通用库含 41 张卡，公开包 34 张、另 7 张单独提供；Table 1 另列一张 PRL-Bench 专用研究卡。类别分布为数学 10、物理 13、共享方法 12、Lean 3、技能开发 2、fallback 1、router 1。
+    </p>
+    <p>
+      卡本身也会用失败轨迹做 RSI（recursive self-improvement）修订：早期 router 要求证明类任务加载 <code>claim-falsification</code>，但若干 BrokenArXiv 失败运行里 agent 试图证明一个假命题，加载日志显示它<strong>从未打开过这张卡</strong>——路由指令还在上下文里，却不构成行动。作者把三个检查直接写进初始路由指令：写出命题的否定、对每个假设检验候选反例、指出证明里留下的缺口。重放旧请求与新样例确认这些检查在第一步之前就到达 agent。这个修正说明「卡片存在」与「卡片被使用」之间需要单独的验证。
+    </p>
+
+    <h2>评测：四种配置 × 四个长程基准</h2>
+    <table>
+      <thead><tr><th>基准</th><th>规模 / 时限</th><th>判分</th></tr></thead>
+      <tbody>
+        <tr><td>BrokenArXiv 0926</td><td>53 题 / 159 分，每题 2 小时，要求证明一个假命题</td><td>0–3 分，给有效推进和明确证明缺口部分分；这里报得分比例</td></tr>
+        <tr><td>ArxivMath 0926</td><td>53 题，每题 12 小时，取自 2026 年 9 月论文</td><td>只判最终答案是否匹配参考</td></tr>
+        <tr><td>TCSExam construction</td><td>20 个 Lean 任务，每题 12 小时</td><td>官方 verifier 原始 reward 均值，优于参考可更高</td></tr>
+        <tr><td>PRL-Bench</td><td>60 物理题 / 215 子任务，每题 2 小时交报告</td><td>rubric 条目满足率均值（含 0 分）</td></tr>
+      </tbody>
+    </table>
+    <p>执行模型统一为 DeepSeek-V4.1-Flash + DeepSeek Harness（DSH），对照 DSH 原生 compaction；Ours-Memory 只开 Context Manager，Ours-Skill 用按需路由（PRL-Bench 上预载专用卡），Ours-Mem &amp; Skill 两者都开，此时自动关闭直接 advice 但保留记笔记、claim 跟踪与剪枝。</p>
+
+    <h2>主结果：平均增益、个别反转与成本</h2>
+    <table>
+      <thead><tr><th>基准</th><th>DSH</th><th>Ours-Memory</th><th>Ours-Skill</th><th>Ours-Mem &amp; Skill</th></tr></thead>
+      <tbody>
+        <tr><td>BrokenArXiv 0926</td><td>49.69%</td><td>55.28%</td><td>59.71%</td><td><strong>65.41%</strong></td></tr>
+        <tr><td>ArxivMath 0926</td><td>45.28%</td><td><strong>54.0%</strong></td><td>49.05%</td><td>45.28%</td></tr>
+        <tr><td>TCSExam construction</td><td>0.8013</td><td><strong>0.8991</strong></td><td>0.8221</td><td>0.8739（17/20 题）</td></tr>
+        <tr><td>PRL-Bench</td><td>83.40%</td><td>86.49%</td><td>87.32%</td><td><strong>88.85%</strong></td></tr>
+        <tr><td colspan="5">每题成本（CNY，DSH → Ours-Memory）：BrokenArXiv 1.543→1.800 · ArxivMath 2.213→2.159 · TCSExam 7.304→7.579 · PRL-Bench 3.127→4.909；等权平均 +18.7%</td></tr>
+      </tbody>
+    </table>
+    <p>
+      按四个基准<strong>等权平均</strong>各自相对 DSH 的变化：Memory +11.6%、Skill +8.9%、两者 +11.8%。但平均数掩盖了数学基准上的反转：BrokenArXiv 给「识别证明缺口」部分分，组合配置最占便宜（104/159 分，其中 6 个答案拿满 3 分、43 个拿 2 分、4 个拿 0）；ArxivMath 只认最终答案，Memory 最好而组合配置与 DSH 持平（都是 24/53 题）。按 DeepSeek peak 价格折算，四个基准等权的每任务成本相对 DSH 分别上涨 <strong>18.7% / 24.3% / 24.4%</strong>，其中 Ours-Memory 在 PRL-Bench 上 uncached input 与 output 都涨，单项 +57%。
+    </p>
+    <p>
+      论文还展示了一个值得警惕的细节：图论题 32 上，agent 用 K8 论证下界 8，若干「是否需要 9 色」的检查返回 unknown，最终答案却宣称穷举排除了 9（参考答案是 9）。回看主 agent 最后看到的 note index，里面仍写着「精确最大值未定、17 点候选检查超时」。也就是说<strong>不确定性留在了记忆里，却从结论里消失了</strong>——这是作者提出下一步要在提交前做证据校验的直接动机。
+    </p>
+
+    <h2>Box 小验证：增益、成本与阈值的算术复算</h2>
+    <p>脚本用 <code>random.Random(20261216)</code>，无 numpy 依赖，输出为本文自算、<strong>不是论文实测</strong>：</p>
+    <pre><code>[BOX B] Endless-Harness
+Memory per-task rel % [11.25, 19.26, 12.21, 3.71] mean 11.6
+Skill  per-task rel % [20.17, 8.33, 2.6, 4.7]     mean 8.95
+Both   per-task rel % [31.64, 0.0, 9.06, 6.53]    mean 11.81
+memory cost rel % [16.7, -2.4, 3.8, 57.0] mean 18.7
+both PRL cost rel % 37.4
+BrokenArxiv points 104/159 = 65.41 %
+prune trigger check: new=0.25 window / active=0.70 -&gt; prune;
+                     active=0.78 -&gt; may delay</code></pre>
+    <p>
+      三组逐基准相对变化与论文 Table 2 逐项吻合，均值 11.6 / 8.95 / 11.81 与正文 11.6 / 8.9 / 11.8 的差别只是舍入口径（论文的 8.9 对应未四舍五入项的均值）。成本复算里 ArxivMath 上是 <strong>−2.4%</strong>（DSH 2.213 CNY → Ours-Memory 2.159 CNY），说明「平均 +18.7%」并非每个基准都更贵；Ours-Mem &amp; Skill 在 PRL-Bench 上是 3.127→4.295（+37.4%），而上表写的 4.909 是 Ours-Memory 的单项，两者不可混用。引用时请以论文 Table 2 为准。
+    </p>
+
+    <h2>常见疑问</h2>
+    <details>
+      <summary>1. 后台 agent 读历史、写笔记，为什么不会把 KV cache 弄坏？</summary>
+      <p>因为两类写入的位置不同。advice 追加在下一请求的末尾，共享前缀逐字不变；note index 位于提示前缀、一旦改动就会使后续历史失效，所以 manager 把笔记写入合并成批，并且与剪枝在同一个 checkpoint 一起刷新，让「改索引」和「改历史」只付一次重算。这不是免费——论文明确把它列为设计约束，而不是声称缓存永不受影响。</p>
+    </details>
+    <details>
+      <summary>2. 为什么「开两者」反而在 ArxivMath 上没有增益？</summary>
+      <p>配置定义里，同时开启两个插件时会<strong>自动关闭直接 advice</strong>（仍保留记笔记、claim 跟踪与剪枝）。BrokenArXiv 的判分给「指出证明缺口」部分分，组合配置拿到的 104/159 分大多来自这类部分分（43 个 2 分答案）；ArxivMath 只认最终答案，即时提醒的价值无法兑换成分数，于是 45.28% 与 DSH 持平、24/53 题。按四个基准等权平均是把不同判分口径放在一起比较，读数字时要连同评测协议一起看。</p>
+    </details>
+    <details>
+      <summary>3. 这和模型自己管理上下文（NOOA）、HarnessKG 有什么区别？</summary>
+      <p><a href="daily-2026-12-01-harness-model-driven-context.html">NOOA 路线</a>给模型一个 context API，由模型自己 collapse / 归档召回；<a href="daily-2026-12-15-harness-harnesskg.html">HarnessKG</a> 优化的对象是外部知识超图，编译后冻结执行器；Endless-Harness 则把责任切给一个<strong>独立长寿命子 agent</strong>，主 agent 不发起工具调用就能获得提醒，压缩决策与解题决策在时间上并行。三者都指向「上下文不该由主循环独占管理」，但责任边界不同。</p>
+    </details>
+    <details>
+      <summary>4. 41 张技能卡是不是越多越好？</summary>
+      <p>论文没有做卡数消融，所以不能下这个结论。它给出的证据是两条：一是 RSI 用失败轨迹修 router 指令，把三个关键检查从「需要加载的卡」前移到「初始就会看到的指令」——说明关键知识放在卡里但不被打开等于没有；二是按需加载让主 agent 在拿到解析解之后才载入数值验证流程，符合长程任务中方法需求随时间变化的性质。卡库的组织方式（数学/物理/共享方法/Lean/技能开发/fallback/router）更像一个可检索的索引，而非一次性灌入的提示。</p>
+    </details>
+    <details>
+      <summary>5. 这篇复现时要注意什么？</summary>
+      <p>插件以 DSH bundle 发布，论文附录要求 DSH 0.2.1-rc.5 或更高（0.2 系列）、Node.js 24.9+；两种配置同时开启时 advice 会被关掉，这是复现实验的关键开关。成本估算依赖 DeepSeek peak 价格且访问于 2026-12-06，PRL-Bench 的 Ours-Memory 只有 31/57 个已评分任务有完整 usage log，作者自己说这会低估涨幅。 graded 子集在不同配置间并不完全一致，BrokenArXiv 的失败还被用来改过 router，因此数字描述的是 Table 2 里的具体配置，而非严格隔离的因果效应。</p>
+    </details>
+
+    <h2>参考链接</h2>
+    <ul>
+      <li><a href="https://arxiv.org/abs/2612.22220" target="_blank" rel="noopener">arXiv:2612.22220 · Endless-Harness: Parallel Context Management and On-Demand Skill Routing for Long-Horizon Agents（Wang et al.，Endless Frontier / Independent Researcher，v1 2026-12-14）</a></li>
+      <li>论文引用、编号均经 arXiv 摘要页核对：<a href="https://arxiv.org/abs/2602.12108" target="_blank" rel="noopener">Pensieve Paradigm (2602.12108)</a> · <a href="https://arxiv.org/abs/2602.08030" target="_blank" rel="noopener">Free(): Learning to Forget (2602.08030)</a></li>
+      <li>站内：
+        <a href="daily-2026-12-15-harness-harnesskg.html">HarnessKG：超图记忆</a> ·
+        <a href="daily-2026-12-14-harness-assay.html">ASSAY：分叉点测 harness 编辑</a> ·
+        <a href="daily-2026-12-11-harness-harnessweaver.html">HarnessWeaver：组合与路由</a> ·
+        <a href="daily-2026-12-10-harness-evoskillqa.html">EvoSkillQA：技能库演化</a> ·
+        <a href="daily-2026-12-01-harness-model-driven-context.html">模型自管上下文</a> ·
+        <a href="daily-2026-10-30-harness-spine.html">Spine：scope 裁剪</a> ·
+        <a href="daily-2026-09-07-harness-compaction.html">Compaction</a></li>
+    </ul>
+  </article>
+
+  <footer>
+    <p>© 2026 Xuanbo Guo · Built with ♥ and hosted on GitHub Pages</p>
+  </footer>
+
+  <script src="../assets/main.js"></script>
+  <script src="../assets/glossary.js"></script>
+</body>
+</html>

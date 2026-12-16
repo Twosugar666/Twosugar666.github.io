@@ -1,0 +1,169 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>学习笔记｜BCA 双向因果注意力：缓存仍是 append-only，早先 token 的 key 却持续吸收右上下文——段式线性注意力 + attention folding 把 O(n²) 段状态压成一次前缀扫描，计算效率 1.15–1.26×、128K 反向大海捞针 89.2% · Xuanbo Guo</title>
+  <link rel="stylesheet" href="../assets/style.css" />
+</head>
+<body>
+  <nav class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="../index.html">Xuanbo&nbsp;Guo</a>
+      <div class="nav-links">
+        <a href="../index.html#blog">Blog</a>
+        <button id="theme-toggle" aria-label="切换主题">◐</button>
+      </div>
+    </div>
+  </nav>
+
+  <article class="post-body">
+    <a class="back-link" href="../index.html#blog">← 返回博客列表</a>
+    <h1>学习笔记｜BCA 双向因果注意力：缓存仍是 append-only，早先 token 的 key 却持续吸收右上下文——段式线性注意力 + attention folding 把 O(n²) 段状态压成一次前缀扫描，计算效率 1.15–1.26×、128K 反向大海捞针 89.2%</h1>
+    <p class="post-meta">2026-12-16 · 收藏夹：算法 / Infra · 学习笔记<br />
+      来源：Bailin Wang、Chong Wang（MRS Research at Meta）· <em>BCA: Bidirectional Causal Attention</em>（<a href="https://arxiv.org/abs/2612.22625" target="_blank" rel="noopener">arXiv:2612.22625</a>，cs.CL，v1 页眉日期 2026-12-14，CC BY 4.0）。公式、表格与数字均来自论文原文；「box 小验证」一节为本文用纯 Python 随机向量检验 folding 恒等式并复算比值，非论文实测。
+      交叉：
+      <a href="daily-2026-12-07-algo-linear-attention-lie.html">非归一化线性注意力</a>、
+      <a href="daily-2026-11-20-algo-gated-deltanet.html">Gated DeltaNet</a>、
+      <a href="daily-2026-11-26-algo-mamba-selective-ssm.html">Mamba 选择性 SSM</a>、
+      <a href="daily-2026-10-08-algo-flashattention.html">FlashAttention</a>、
+      <a href="daily-2026-12-15-algo-treecode-attention.html">树码注意力</a>、
+      <a href="daily-2026-10-13-algo-rope.html">RoPE</a>。</p>
+
+    <h2>问题重述：因果约束的是 query，不是被读的 key</h2>
+    <p>
+      双向注意力（BERT 式）让每个 token 看全序列，表征能力强；因果注意力（GPT 式）每个位置只算一次 key/value，训练时跨 query 共享、解码时从冻结 KV cache 读取，因而高效。论文指出二者的真正分界<strong>不是因果性本身，而是复用方式</strong>：在时刻 t，因果性只限制 query t 不能看未来，但并不禁止位置 i 的 key 在读的时候吸收「i 之后、t 之前」已经观察到的 token。作者把这种能力命名为 <strong>bidirectional decoding</strong>。
+    </p>
+    <p>
+      为什么以前做不到？若让每个早先 key 都带一个右上下文状态，位置 i 就有 O(n²) 个 (i,t] 段要维护，每来一个新 token 要更新所有早先段的状态，整序列 O(n²) 次更新；若干脆每步重编码前缀，则放弃 KV cache 复用。BCA 的突破口是：用<strong>段式线性注意力</strong>表达右上下文，线性性让每段状态变成两个共享前缀状态之差；再把分数因子化，折进标准注意力的 query/key 维度。结果是一个自更新但<strong>存储上 append-only</strong> 的缓存：存进去的 key 不变，呈现给 query 的 key 却能持续吸收右上下文。
+    </p>
+
+    <h2>推导主线：从 O(n²) 段状态到一次因果扫描</h2>
+    <h3>① 段式线性注意力（SLA）：早先 token 发起查询</h3>
+    <p>
+      对位置 i 的 key 和当前 query t，令 i &lt; s ≤ t 的 token 是它的右上下文。BCA 把右上下文项定义为一次 SLA 读取（论文式 1）：key i 发出 SLA query a_i（r 维），后面的每个 token s 贡献 SLA key b_s（r 维）与 value c_s（d_k 维），段状态 S_{i,t} = Σ_{i&lt;s≤t} b_s c_sᵀ，右上下文项 r_{i,t} = S_{i,t}ᵀ a_i，呈现给 query 的 key 是 k_i^t = k_i + r_{i,t}。方向是反的：<strong>早先 token 查询，后面 token 供 key/value</strong>；因为只用到 t 为止的 token，整个构造仍是因果的。
+    </p>
+    <p>
+      朴素实现里 S_{i,t} 按段独立递推，每步要写 O(t) 个状态。论文式 2 的关键是：状态是 rank-1 写入之和，所以 S_{i,t} = S_t − S_i，其中 S_t = Σ_{s≤t} b_s c_sᵀ 只依赖一个位置。O(n²) 个段状态由 n 个前缀状态决定，<strong>一个都不用显式存</strong>：新 token 到来时只更新一次 S_{t+1} = S_t + b_{t+1}c_{t+1}ᵀ，所有以它为右端点的段同时前进。
+    </p>
+
+    <h3>② Attention folding：把段状态折成标准注意力的额外维度</h3>
+    <p>
+      把 S_{i,t} = S_t − S_i 代进 score = ⟨q_t, k_i^t⟩，右上下文项裂成 query 侧与 key 侧两半（论文式 3）：a_iᵀ S_t q_t = ⟨u_t, a_i⟩，其中 u_t = S_t q_t 是<strong>每个 query 一个 r 维向量</strong>；a_iᵀ S_i q_t = ⟨z_i, q_t⟩，其中 z_i = S_iᵀ a_i 只依赖 i，写入缓存时扣一次即可。于是（论文式 4）：
+    </p>
+    <pre><code>q̂_t = [ q_t ;  u_t ]          ∈ R^(d_k + r)
+k̂_i = [ k_i − z_i ; a_i ]     ∈ R^(d_k + r)
+score(t,i) = ⟨ q̂_t , k̂_i ⟩     # 标准点积，softmax 尺度仍为 1/√d_k
+
+c = 0（SLA value 全零）时 k̂ 退化为 [k_i; a_i]、u_t=0
+⇒ BCA 精确退化为 full attention。
+
+复杂度：训练 = 一次 chunked 因果扫描 + 一遍 FlashAttention 式注意力；
+        解码 = 每 token 更新一次共享状态 O(1) + 常规 O(t) 注意力，
+               分数只多 r+m 维，缓存条目写一次就不再改。</code></pre>
+
+    <h3>③ 门控选择：为什么是向量门而不是 delta rule</h3>
+    <p>
+      SLA 状态可以加可学习门控提高表达力。论文比较了向量门（GLA 式，沿 SLA value 维衰减）与 delta rule（沿 SLA key 维更新），两者都能保持共享前缀形式并折回标准注意力，但折后宽度差得离谱：在 d_k=128、r=8、低秩 value 维 m=32 时，向量门的折后宽度是 d_k+r+m = <strong>168</strong>，而 delta rule 需要 d_k+r+r²m = <strong>2,184</strong>，宽 13×，且要求每个转移可逆。折后的头要跑标准注意力 kernel，宽度直接决定能否高效融合。因此作者选向量门；早期实验里它也优于无门控 SLA。解码分数（论文式 7）用相对衰减 Π(i,t)=exp(Λ_i−Λ_t) ∈ (0,1]，避免全局指数溢出。
+    </p>
+
+    <h2>实验设计：Delphi 计算最优阶梯 + 混合局部/全局骨架</h2>
+    <table>
+      <thead><tr><th>项目</th><th>配置</th></tr></thead>
+      <tbody>
+        <tr><td>阶梯</td><td>Delphi 的 8 档 Qwen3 架构稠密模型，3×10¹⁸ – 10²¹ FLOPs；AdamH 优化器；ClimbMix（分布内）与 Paloma（分布外）评测</td></tr>
+        <tr><td>四种模型</td><td>Full（全层 RoPE 全注意力）、Full ++ SWA、BCA ++ SWA（仅全局层换 BCA）、BCA ++ SW-BCA（全局与局部层都换）</td></tr>
+        <tr><td>混合骨架</td><td>每 4 层一个全局层；局部滑动窗口 512（SWA 的超参扫描 128–2048 后选定，SW-BCA 同窗口做公平对照）；混合模型全局层 NoPE、局部层窗口内 RoPE</td></tr>
+        <tr><td>指标</td><td>Compute Efficiency：Full 的 scaling law L(C)=A·C^(−γ)+E 反解出达到该 loss 所需算力 ÷ 本模型算力；BCA 模型额外计入 SLA 投影与共享扫描的 FLOPs</td></tr>
+      </tbody>
+    </table>
+
+    <h2>主结果：算力效率、反向检索与 128K 长上下文</h2>
+    <p>
+      在八个 rung 上，两个 BCA 变体在三种指标上都高于 Full 与 Full ++ SWA；BCA ++ SW-BCA 的 CE 为 <strong>1.15–1.26</strong>，即 full attention 要多花 15–26% 算力才能追平它的 loss。对照组 Full ++ SWA 的 CE 停在 1 附近——单纯把局部层开窗、全局层改 NoPE 并不省算力；收益来自"在 key 里加入右上下文"这件事本身。BCA ++ SWA 与 Full ++ SWA 骨架、位置编码完全一致，只差全局层注意力机制，因此这条对比最干净。
+    </p>
+    <p>
+      诊断任务更能说明机制差异。作者把 RULER 的单针 needle 从「K 是: V」改成「V is one of the special magic numbers for K」，其余（haystack、位置、K、V）全部相同，测 value-before-key 的 reverse induction。3.4B 模型在 128K 训练后、从 4K 到 128K 逐长度评测：
+    </p>
+    <table>
+      <thead><tr><th>长度</th><th>正序 Full</th><th>正序 Full++SWA</th><th>正序 BCA++SW-BCA</th><th>反序 Full</th><th>反序 Full++SWA</th><th>反序 BCA++SW-BCA</th></tr></thead>
+      <tbody>
+        <tr><td>4K</td><td>99.8%</td><td>95.6%</td><td>100.0%</td><td>98.0%</td><td>31.8%</td><td><strong>100.0%</strong></td></tr>
+        <tr><td>32K</td><td>99.2%</td><td>98.0%</td><td>100.0%</td><td>93.2%</td><td>7.6%</td><td><strong>99.2%</strong></td></tr>
+        <tr><td>128K</td><td>63.6%</td><td>72.4%</td><td>99.4%</td><td>23.2%</td><td>2.6%</td><td><strong>89.2%</strong></td></tr>
+      </tbody>
+    </table>
+    <p>
+      两个发现：其一，标准因果注意力在正序上很强，反序却很脆——Full++SWA 在 4K 正序 95.6%，反序只有 31.8%，说明失败特定于 value-before-key 而不是检索本身；其二，在同一骨架上仅把全局层换成 BCA，反序准确率每个长度提高 <strong>40–76 个百分点</strong>。直觉解释是：正序时 V 的表示能提前编码 K，一次匹配即可取回；反序时标准因果路径只能把 V 预先存进 K 的 value，而 BCA 让问题到来时 K 直接进入 V 的 key，重新变成一次 induction 式的单跳匹配。
+    </p>
+    <p>
+      RULER（8 个生成任务均值，Table 3）上，4K 预训练后未做长上下文训练时，Full 在 8K 只有 15.6、32K 起归零，BCA ++ SW-BCA 还有 8K 45.3 / 32K 27.4；128K 训练后 128K 处 BCA ++ SW-BCA 37.9 vs Full 19.8，领先 <strong>18.1 分</strong>，且领先随长度增长。
+    </p>
+
+    <h2>效率账本：kernel、端到端训练与解码缓存</h2>
+    <table>
+      <thead><tr><th>场景</th><th>相对 Full</th><th>说明</th></tr></thead>
+      <tbody>
+        <tr><td>全局 BCA kernel（H100，r=8, m=32）</td><td>16K–128K：时间 0.93–1.11×，峰值显存 1.76–2.11×；4K：1.28× / 1.14×</td><td>计入共享扫描与全部输入梯度；128K 时 0.99× / 1.76×</td></tr>
+        <tr><td>3.4B 端到端训练步时（4×H100）</td><td>4K：与 Full ++ SWA 比 1.07× 时间、1.24× 显存；128K：0.94× 时间、1.44× 显存</td><td>26 层里只有 7 层用全局 BCA kernel，另 19 层是窗口 512 的 SW-BCA，开销被稀释；相对 Full 在 128K 只用约 1/3 步时</td></tr>
+        <tr><td>解码 cache</td><td>每 token 每 KV head 多 r+2m = 72 个值（base K/V 为 256）；BCA++SW-BCA 在 128K 上 cache = Full 的 0.35×，Full++SWA 的 1.28×</td><td>只有全局层保留全长缓存；GQA 同组 query head 共享 SLA 状态与 key 侧特征</td></tr>
+      </tbody>
+    </table>
+
+    <h2>Box 小验证：folding 恒等式与论文比值复算</h2>
+    <p>脚本用 <code>random.Random(20261216)</code>，无 numpy 依赖，输出为本文自算、<strong>不是论文实测</strong>：</p>
+    <pre><code>[BOX C] BCA folding
+score original -0.665444490866 folded -0.665444490866 abs err 1.44e-15
+cache overhead (r+2m)/256 = 72/256 = 28.1 %
+CE 1.15 =&gt; full needs + 15.0 % compute; BCA saves 13.0 %
+CE 1.26 =&gt; full needs + 26.0 % compute; BCA saves 20.6 %
+reverse NIAH 128K Full++SWA 2.6 -&gt; BCA++SW-BCA 89.2 = + 86.6 pp
+RULER 128K after training 19.8 -&gt; 37.9 = + 18.1 pp</code></pre>
+    <p>
+      恒等式检验用 r=3、d_k=5 的随机向量（seed 20261216）：按式 1 直接算 ⟨q, k_i + (S_t−S_i)ᵀa_i⟩，与按式 4 算 ⟨[q;u_t], [k_i−z_i; a_i]⟩，误差 1.44×10⁻¹⁵，说明"把右上下文折进额外维度"不是近似而是代数恒等。调试时要注意两点：z_i = S_iᵀa_i 落在 d_k 维（不是 r 维），折后 key 里的 k_i 是<strong>原始 key</strong>，不能再加一次右上下文项，否则会重复计入。其余各行是 Table 2、Table 3 与正文 CE 数字的算术复算；CE=1.15 对应 BCA 少花 1−1/1.15 = 13.0% 算力，而不是简单的 15%。
+    </p>
+
+    <h2>常见疑问</h2>
+    <details>
+      <summary>1. 「自更新缓存」和重新编码前缀到底差在哪？</summary>
+      <p>重新编码类方法（encoder-only next-token prediction、sleep 等）会改写已经写下的 key/value，代价是每步或周期性对前缀再做一遍双向注意力。BCA 存进去的条目 (k, v, a, z, Λ) 写一次就不动；所谓"更新"发生在<strong>读取</strong>时——当前 query 拿共享状态 u_t 与相对衰减 Π(i,t)，从固定条目里算出"此刻应呈现的 key"的分数。状态更新 O(1)/token，缓存追加写，这是它能保住 KV 复用和左到右生成的关键。</p>
+    </details>
+    <details>
+      <summary>2. 为什么 fold 之后的注意力还是标准的？softmax 尺度怎么办？</summary>
+      <p>因为右上下文项被重排成 query 侧向量 u_t 与 key 侧向量 a_i 的内积，可以直接拼到 q、k 后面形成宽度 d_k+r 的点积；论文式 4 明确 softmax 尺度仍用 1/√d_k（按原始 d_k 计，不按加宽后的维度）。SLA value 全零时加宽维度贡献为零，模型精确回到 full attention。门控版多一个衰减因子块，宽度变成 d_k+r+m，仍然能落进 FlashAttention 式的流式 score tile 计算；论文 D 节用两级数值 tile（16 token 小 tile 控指数范围、大 attention tile 提算术强度）解决全局 exp 溢出。</p>
+    </details>
+    <details>
+      <summary>3. 和 GLA / DeltaNet / Mamba 这些线性注意力有什么关系？</summary>
+      <p>它们给<strong>同一个位置沿时间方向</strong>的状态更新加门控或 delta 写；BCA 用线性注意力做的是<strong>跨位置、指向右上下文</strong>的段读取，再把结果折回 softmax 注意力。Table 1 显示三种状态转移（plain、向量门、delta rule）都能嵌进 BCA，只是折后宽度不同，作者因 kernel 效率选了向量门。本站此前写过的 <a href="daily-2026-11-20-algo-gated-deltanet.html">Gated DeltaNet</a> 解决的是"精准覆写但不能快速清空"，<a href="daily-2026-11-26-algo-mamba-selective-ssm.html">Mamba</a> 解决的是"选择性保留"，与 BCA 的"早先 key 吸收后续 context"是不同轴向。</p>
+    </details>
+    <details>
+      <summary>4. 效率数字该怎么读：kernel 1.11×、端到端 0.94×、缓存 0.35× 冲突吗？</summary>
+      <p>不冲突，口径不同。Table 6(a) 是单个全局 BCA kernel 对 JAX_FLASH 的前反向比值：16K–128K 时为 0.93–1.11× 时间、1.76–2.11× 峰值显存（4K 是 1.28×/1.14×）。Table 6(b) 是 3.4B 整模型四卡 H100 的训练步：BCA ++ SW-BCA 相对同骨架 Full ++ SWA 为 4K 的 1.07× 与 128K 的 0.94×，峰值显存 1.24× / 1.44×——因为 26 层里只有 7 层用全局 kernel，其余 19 层是 window-512 的 SW-BCA，开销被稀释。解码缓存的 0.35× 是相对 Full（全层全长缓存），相对 Full ++ SWA 其实是 1.28×：BCA 每 token 每 KV head 多存 r+2m=72 个值（key+value 是 256），但只有全局层保留全长缓存。</p>
+    </details>
+    <details>
+      <summary>5. 结论的边界在哪？</summary>
+      <p>阶梯用 Delphi 的现成配置，作者明说这些配置是为 Full 的 IsoFLOP  sweep 选的，对其他模型不公平（偏向 Full），在这个前提下 BCA 仍赢。表 3 的 RULER 是 8 项生成任务均值，反向 needle 是自建的诊断任务，两者都不能替代真实长文本任务。位置编码上，混合模型全局层 NoPE、局部层窗口内 RoPE，所以"Full ++ SWA"与标准 Full 不只在注意力机制上有差别；作者用 Full ++ SWA 与 BCA ++ SWA 的同骨架对比隔离机制，但 headline CE 仍是相对标准 RoPE Full。数值实验止于 3.4B 与 10²¹ FLOPs，更大规模的外推未验证。</p>
+    </details>
+
+    <h2>参考链接</h2>
+    <ul>
+      <li><a href="https://arxiv.org/abs/2612.22625" target="_blank" rel="noopener">arXiv:2612.22625 · BCA: Bidirectional Causal Attention（Bailin Wang / Chong Wang，MRS Research at Meta，v1 2026-12-14）</a></li>
+      <li>相关（编号均经 arXiv 摘要页核对）：<a href="https://arxiv.org/abs/2205.14135" target="_blank" rel="noopener">FlashAttention (2205.14135)</a> · <a href="https://arxiv.org/abs/2312.06635" target="_blank" rel="noopener">Gated Linear Attention (2312.06635)</a> · <a href="https://arxiv.org/abs/2406.06484" target="_blank" rel="noopener">DeltaNet (2406.06484)</a> · <a href="https://arxiv.org/abs/2412.06464" target="_blank" rel="noopener">Gated DeltaNet (2412.06464)</a> · <a href="https://arxiv.org/abs/2111.00396" target="_blank" rel="noopener">S4 (2111.00396)</a> · <a href="https://arxiv.org/abs/2404.06654" target="_blank" rel="noopener">RULER (2404.06654)</a></li>
+      <li>站内：
+        <a href="daily-2026-12-07-algo-linear-attention-lie.html">线性注意力 Lie 代数</a> ·
+        <a href="daily-2026-11-20-algo-gated-deltanet.html">Gated DeltaNet</a> ·
+        <a href="daily-2026-11-26-algo-mamba-selective-ssm.html">Mamba 选择性 SSM</a> ·
+        <a href="daily-2026-10-08-algo-flashattention.html">FlashAttention</a> ·
+        <a href="daily-2026-12-15-algo-treecode-attention.html">树码注意力</a> ·
+        <a href="daily-2026-10-13-algo-rope.html">RoPE</a></li>
+    </ul>
+  </article>
+
+  <footer>
+    <p>© 2026 Xuanbo Guo · Built with ♥ and hosted on GitHub Pages</p>
+  </footer>
+
+  <script src="../assets/main.js"></script>
+  <script src="../assets/glossary.js"></script>
+</body>
+</html>
