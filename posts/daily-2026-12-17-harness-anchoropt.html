@@ -1,0 +1,211 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>学习笔记｜AnchorOpt：把 harness 优化拆成运行时锚点——边界限定信号与动作、信号/策略交替搜索、控制器逐个准入，BFCL MiniMax +4.0 pp、τ-bench pass^4 0→35% · Xuanbo Guo</title>
+  <link rel="stylesheet" href="../assets/style.css" />
+</head>
+<body>
+  <nav class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="../index.html">Xuanbo&nbsp;Guo</a>
+      <div class="nav-links">
+        <a href="../index.html#blog">Blog</a>
+        <button id="theme-toggle" aria-label="切换主题">◐</button>
+      </div>
+    </div>
+  </nav>
+
+  <article class="post-body">
+    <a class="back-link" href="../index.html#blog">← 返回博客列表</a>
+    <h1>学习笔记｜AnchorOpt：把 harness 优化拆成运行时锚点——边界限定信号与动作、信号/策略交替搜索、控制器逐个准入，BFCL MiniMax +4.0 pp、τ-bench pass^4 0→35%</h1>
+    <p class="post-meta">2026-12-17 · 收藏夹：Harness / Agent · 学习笔记<br />
+      论文来源：Wei Sun、Linh Tran（IBM Research）、Tenzin Gyaltsen、Ruofeng Liu（MIT）· <em>AnchorOpt: Structured Runtime Optimization in Agent Harnesses</em>（<a href="https://arxiv.org/abs/2612.25069" target="_blank" rel="noopener">arXiv:2612.25069</a>，v1 2026-12-15，cs.AI）。
+      对照方法：GEPA（<a href="https://arxiv.org/abs/2507.19457" target="_blank" rel="noopener">arXiv:2507.19457</a>）、Self-Harness（开放源码级修改）、原生 harness H<sub>0</sub>；评测 BFCL v4 Agent Memory、AppWorld、τ-bench（<a href="https://arxiv.org/abs/2406.12045" target="_blank" rel="noopener">arXiv:2406.12045</a>，链接为 τ-bench 原文，已在 abs 页核对）、CCTU。
+      论文数字取自 abs 页与 HTML 全文表格；「box 小实验」为本文自写的准入规则玩具模拟与论文数字算术复算，非论文实测。
+      交叉：
+      <a href="daily-2026-12-16-harness-endless-harness.html">Endless-Harness</a>、
+      <a href="daily-2026-12-07-harness-sensitivity-audit.html">harness 敏感性审计</a>、
+      <a href="daily-2026-12-02-harness-model-or-scaffold.html">Model or Scaffold?</a>、
+      <a href="daily-2026-11-25-harness-agent-kernel-sgr.html">Agent-Kernel</a>、
+      <a href="daily-2026-10-30-harness-spine.html">Spine</a>。</p>
+
+    <h2>问题：harness 优化为什么不能「一把梭」</h2>
+    <p>
+      Agent harness 管的是工具调用、持久状态改写、错误恢复这些有后果的运行时决策。它们互相耦合：一次不当的 memory write 可能在五步之后才表现为检索失败；一个看起来合理的恢复动作可能恶化后续轨迹。再加上执行本身有随机性、动作空间大、horizon 长，<strong>责任决策发生在很早、失败却在很晚可见</strong>，让端到端搜索变得很贵。
+    </p>
+    <p>
+      之前的<a href="daily-2026-12-07-harness-sensitivity-audit.html">敏感性审计</a>告诉我们「换工具顺序、乱序、静默空结果都会悄悄改变分数」，<a href="daily-2026-12-02-harness-model-or-scaffold.html">Model or Scaffold?</a> 又量化了脚手架本身的贡献。AnchorOpt 往前走一步：不优化提示词整体，也不开放整个源码搜索，而是把搜索空间限制在<strong>运行时边界上的局部控制器</strong>。
+    </p>
+
+    <h2>核心抽象：锚点 A = (ℓ, φ, μ)</h2>
+    <h3>① 三类边界决定「能看到什么、能做什么」</h3>
+    <p>控制器 A 由三元组定义：ℓ 是边界位置，φ 是把运行时观测压成信号的表示，μ 是在该信号上决定干预的策略。边界同时约束可观测信息与可执行动作，先排除物理上不可行的信号–动作组合：</p>
+    <table>
+      <thead><tr><th>边界 ℓ</th><th>可用信息</th><th>可执行控制</th><th>不能做什么</th></tr></thead>
+      <tbody>
+        <tr><td>生成前</td><td>当前上下文与持久状态，还不知道即将调用什么</td><td>改写 / 增广上下文，或要求重新生成</td><td>无法检查未来的 proposed call</td></tr>
+        <tr><td>生成后 / 执行前</td><td>拟议响应或工具调用及其参数，加上当前状态</td><td>放行、要求再思考、抑制或替换待执行调用</td><td>不能事后撤销已执行动作</td></tr>
+        <tr><td>执行后</td><td>真实工具结果 / 错误与更新后的状态</td><td>路由恢复，或变换给后续决策的观察 / 状态</td><td>不能靠「抑制」撤销已发生的执行</td></tr>
+      </tbody>
+    </table>
+    <p>
+      这就是它和 Self-Harness 式开放源码编辑最大的区别：候选必须先说清 <strong>在哪一刻、依据什么可见信号、做什么可执行动作</strong>，运行时自己检查激活条件并强制执行控制流；优化模型只负责提出候选，不用自己的判断给候选打分。
+    </p>
+
+    <h3>② 三步分解：定位 → 交替搜索 → 顺序准入</h3>
+    <pre><code># AnchorOpt 的一次搜索（论文 §3.2，式 (1)(2)(3)；伪码非原文逐字）
+P = []                                   # 已安装控制器 portfolio
+while budget_left:
+    residuals = run(host, H0 ⊕ P)         # 在当前 incumbent 下重新采轨迹
+    ℓ = backward_localize(residuals)      # 从残余失败反推有后果的决策点
+    # 第一步：信号固定，搜局部策略；搜不动才扩信号（block-coordinate 风格）
+    while not accepted and budget_left:
+        A = propose(ℓ, φ_current, μ)      # 必须满足 ℓ 处可观测 / 可执行约束
+        Δ_train = J_hat_train(P ⊕ A) − J_hat_train(P)
+        Δ_dev   = J_hat_dev(P ⊕ A)   − J_hat_dev(P)
+        if Δ_train &gt; 0 and Δ_dev &gt;= 0:        # 式 (3)：train 严增、dev 不降
+            P = P ⊕ A; accepted = True   # 安装后重采轨迹，重新挖残余失败
+        else:
+            φ_current = expand_signals(φ_current)   # 只在卡住时扩表示
+# 部署：host model + runtime adapter + 冻结的 P；优化核心与优化模型都不在推理路径上</code></pre>
+    <p>
+      注意「换边界」与「扩信号」是两回事：前者改变局部决策问题本身，后者只是让当前问题里可检查的信息更丰富。论文明确说这里的 block-coordinate 是离散交替搜索，不是连续坐标下降。准入规则刻意保守——train 必须严格为正、dev 不能为负，因此看到「T4 扩了信号但 portfolio 未变」是正常结果，不是 bug。
+    </p>
+    <p>
+      对高方差模型（Gemma、MiniMax），每个候选跑 5 次取均值；贪心解码的 Granite 跑 1 次。这个差异会显著影响成本口径，后面读 token 数时要小心。
+    </p>
+
+    <h2>结果：任务分数、可靠性、成本三本账</h2>
+    <h3>① BFCL v4 Agent Memory 严格成功率（TEST，%）</h3>
+    <table>
+      <thead><tr><th>host model</th><th>H<sub>0</sub></th><th>GEPA</th><th>Self-Harness</th><th>AnchorOpt</th><th>关键读法</th></tr></thead>
+      <tbody>
+        <tr><td>MiniMax M2.5</td><td>42.7</td><td><strong>58.7</strong>（+16.0）</td><td>H<sub>0</sub> retained</td><td>46.7（+4.0）</td><td>全局 prompt 更强，但本地控制器是另一个可叠加维度</td></tr>
+        <tr><td>Qwen3.6-35B-A3B</td><td>19.1</td><td><strong>35.7</strong>（+16.7）</td><td>H<sub>0</sub> retained</td><td>H<sub>0</sub> retained</td><td>这一 host 上 AnchorOpt 没找到可准入候选</td></tr>
+        <tr><td>Gemma 4 12B</td><td>19.0</td><td>29.8（+10.8）</td><td>H<sub>0</sub> retained</td><td><strong>30.0</strong>（+11.0）</td><td>五次匹配运行均值；本地略胜全局</td></tr>
+        <tr><td>Opus → Granite 4.1-8B</td><td>16.7</td><td>19.1（+2.4）</td><td>19.8（+3.1）</td><td><strong>21.4</strong>（+4.8）</td><td>优化模型强于 host 时仍能找到有效局部控制</td></tr>
+        <tr><td>Granite 4.2-8B</td><td>19.0</td><td>H<sub>0</sub> returned</td><td>H<sub>0</sub> retained</td><td><strong>28.6</strong>（+9.6）</td><td>GEPA 原样退回提示词，本地控制有效</td></tr>
+        <tr><td>Granite 4.2-30B</td><td>25.0</td><td>35.7（+10.7）</td><td><strong>38.1</strong>（+13.1）</td><td>34.5（+9.5）</td><td>六种比较里 Self-Harness 唯一明显赢的一次</td></tr>
+      </tbody>
+    </table>
+    <p>
+      AppWorld（TGC）上，Granite 4.1-30B 从 26.7 提到 <strong>30.0</strong>（+3.3），Self-Harness 保留原生；MiniMax M2.5 从 54.4 到 61.7（+7.2），但 GEPA 的 55.2 与 Self-Harness 的 62.8 也在同一量级。换句话说，AnchorOpt 不是全面碾压，而是<strong>在开放源码编辑找不到有效修改、或全局 prompt 有 backend 副作用时，提供一条更稳的路径</strong>。
+    </p>
+
+    <h3>② 全局 + 本地可以叠加，但幅度受小样本限制</h3>
+    <p>
+      Granite 4.2-30B 的 84 道 BFCL TEST 题：H<sub>0</sub> 21 对、GEPA 30、AnchorOpt 29、两者组合 <strong>36</strong>；Gemma 4 12B 是 11 / 25 / 27 / <strong>38</strong>。方向清楚——本地运行时控制和全局 prompt 优化不是替代关系。不过 84 题下 29 vs 30 的差不足一道题，组合 +7 也只是 6–7 道题，别把它读成稳定效应。
+    </p>
+    <p>
+      更有说服力的是 backend 层面的反例：Qwen 上 GEPA 把 TEST 从 19.1 抬到 35.7，但拆开看是 recursive-summary 7/20→17/20、vector 6/40→11/40，<strong>key–value 却 3/24→2/24</strong>。同一个全局 prompt 对不同 memory backend 的符号相反，聚合数字掩盖了这一点；这也正是按状态条件在边界上做局部干预的动机。
+    </p>
+
+    <h3>③ 可靠性与约束：不只看「答对一次」</h3>
+    <table>
+      <thead><tr><th>设置</th><th>指标</th><th>H<sub>0</sub></th><th>AnchorOpt</th><th>变化</th></tr></thead>
+      <tbody>
+        <tr><td>τ-bench 航空任务，Granite 4.1-30B，n=20</td><td>pass<sup>1</sup></td><td>0.188</td><td>0.350</td><td>+16.2 pp</td></tr>
+        <tr><td>同上</td><td>pass<sup>4</sup>（四次全对）</td><td>0.000</td><td>0.350</td><td>+35.0 pp（7/20 vs 0/20）</td></tr>
+        <tr><td>CCTU 训练集，Qwen3.6-35B</td><td>总违规数</td><td>3,726</td><td>3,294</td><td>−11.6%</td></tr>
+        <tr><td>CCTU 测试集</td><td>总违规数</td><td>1,866</td><td>1,702</td><td>−8.8%</td></tr>
+        <tr><td>CCTU 测试集</td><td>solve rate / perfect solve rate</td><td>3.33 / 3.33</td><td>3.33 / 3.33</td><td>不变：只做了选择性约束缓解</td></tr>
+      </tbody>
+    </table>
+    <p>
+      CCTU 的控制器在「生成后 / 执行前」拦下超长草稿，再按工具使用状态选干预。一个很重要的负面结果：<strong>干预越频繁不等于越好</strong>。训练集中每个分支每 episode 只触发一次，减少 188 次长度违规、只引入 23 次冗余重复工具调用；每次合格 turn 都触发则减少 326 次违规，却引入 <strong>409 次</strong>冗余调用——后者的边际成本远高于边际收益，solve rate 两者都没变。
+    </p>
+
+    <h3>④ 成本账：4 μs 的检查时间不是端到端延迟</h3>
+    <table>
+      <thead><tr><th>host</th><th>方案</th><th>TEST 成功率</th><th>调用/题</th><th>输入 token/题（query 阶段）</th></tr></thead>
+      <tbody>
+        <tr><td>Granite 4.2-8B</td><td>H<sub>0</sub> / GEPA</td><td>19.0</td><td>1.61</td><td>5.1k</td></tr>
+        <tr><td>Granite 4.2-8B</td><td>AnchorOpt</td><td>28.6</td><td>3.17</td><td>10.8k</td></tr>
+        <tr><td>Granite 4.2-30B</td><td>H<sub>0</sub> / GEPA / Self-Harness / AnchorOpt</td><td>25.0 / 35.7 / 38.1 / 34.5</td><td>3.08 / 3.45 / 3.93 / 5.20</td><td>10.4k / 14.6k / 16.7k / 24.7k</td></tr>
+        <tr><td>Gemma 4 12B</td><td>H<sub>0</sub> / GEPA / AnchorOpt</td><td>14.3 / 25.6 / 32.7</td><td>1.13 / 1.58 / 2.67</td><td>3.8k / 6.3k / 10.2k</td></tr>
+      </tbody>
+    </table>
+    <p>
+      判断激活条件本身约 4 μs/次，几乎可忽略；真正成本来自触发后的检索 / 验证模型调用。Granite 4.2-8B 上 query 阶段输入 token 5.1k→10.8k（+112%），但把「把历史对话写进持久记忆」也算进完整工作流后，三个 host 的总输入 token 只涨 18–43%——因为前缀复用摊掉了大部分。Self-Harness 在 4.2-30B 上完整工作流涨 135%，原因是它的指令在历史处理时反复出现。
+    </p>
+    <p>
+      优化侧成本也要算：Granite 4.2-8B 上 AnchorOpt 用 337.7M token 拿到 28.6% TEST，GEPA 用 442.7M 却原样退回；Gemma 4 12B 上 AnchorOpt 778.1M / 32.7%，GEPA 257.4M / 25.6%，Self-Harness 135.0M / 16.7%。把重复评估归一化到一次后，Self-Harness / AnchorOpt / GEPA 约 67.5M / 157M / 257M——作者明说这是成本等价估计，不是按同预算重跑的搜索。
+    </p>
+
+    <h2>box 小实验：准入规则与数字复算</h2>
+    <pre><code># 纯 Python，规则按论文式 (2)(3)：Δ_train &gt; 0 且 Δ_dev &gt;= 0 才安装；论文数字逐项复算
+capacity recovery            d_train=+0.036 d_dev=+0.024 -&gt; ACCEPT  incumbent=0.036
+missing-id recovery          d_train=+0.010 d_dev=+0.000 -&gt; ACCEPT  incumbent=0.046
+duplicate suppression        d_train=+0.040 d_dev=+0.036 -&gt; ACCEPT  incumbent=0.086
+expand signals (no policy)   d_train=+0.000 d_dev=+0.000 -&gt; REJECT  incumbent=0.086
+no-tool-call recovery        d_train=+0.036 d_dev=+0.036 -&gt; ACCEPT  incumbent=0.122
+weak-retrieval response      d_train=+0.050 d_dev=+0.081 -&gt; ACCEPT  incumbent=0.172
+
+MiniMax BFCL TEST AnchorOpt        46.7 - 42.7 =  +4.0 pp
+Gemma BFCL TEST AnchorOpt          30.0 - 19.0 = +11.0 pp
+Granite4.2-8B BFCL TEST            28.6 - 19.0 =  +9.6 pp
+Granite4.2-30B AppWorld TGC        30.0 - 26.7 =  +3.3 pp
+Qwen BFCL TEST GEPA                35.7 - 19.1 = +16.6 pp
+tau pass1 0.350 - 0.188 = +16.2 pp ; pass4 0.350 - 0.000 = +35.0 pp
+CCTU train (3726-3294)/3726 = 11.59% ; test (1866-1702)/1866 = 8.79%
+one-per-episode 188 violations / 23 redundant = 8.2 violations per redundant call
+every-turn      326 violations / 409 redundant = 0.797 violations per redundant call
+calls 1.61 -&gt; 3.17 = 1.97x ; input 5.1k -&gt; 10.8k = +111.8%</code></pre>
+    <p>
+      读法：(1) 上面六个候选的 Δ 是我编的，只为演示「逐个准入 + 扩信号不算候选」的规则；(2) 论文表里 Qwen GEPA 的 35.7−19.1 按显示值是 +16.6，论文写 +16.7，来源是未取整的计数（84 题下 16.6 与 16.7 差不到一道题），这里照原文标注而不是强行对齐；(3) 每违规冗余调用比从 8.2 掉到 0.797，直接说明「多拦不一定划算」。
+    </p>
+
+    <h2>落地建议</h2>
+    <ul>
+      <li><strong>先画边界表再谈优化</strong>：把 agent loop 里所有「生成前 / 执行前 / 执行后」点列出来，逐点写清可见信号与可执行动作。写不出来的候选，别交给优化模型去猜。</li>
+      <li><strong>保留全局 prompt 优化</strong>：先跑 GEPA 类全局搜索拿到一个基线，再在其上叠加本地控制器；论文的组合配置最好，但要承担成本与小样本不确定性。</li>
+      <li><strong>dev 不降是硬闸门</strong>：Δ<sub>train</sub>&gt;0 且 Δ<sub>dev</sub>≥0 才安装，避免把训练集的偶然收益写进生产 harness；高方差模型用多次匹配评估。</li>
+      <li><strong>给干预次数设预算</strong>：CCTU 的对照说明，「违规数下降」和「任务完成」不是一回事，冗余工具调用本身是成本。把干预次数写进目标函数，而不只是看违规计数。</li>
+      <li><strong>跨 host 迁移要单独验证</strong>：Granite 4.2-30B 学到的 BFCL 控制器零样本迁移到 Gemma 4 12B 能把 TEST 从 19.0 提到 38.0（+19.0），但迁到 Qwen3.6-35B 是 32.1→32.1（+0.0），别默认「结构约束 = 天然可迁移」。</li>
+      <li><strong>把成本写进报告</strong>：优化 token、query 阶段 token、完整工作流 token 是三本账；混淆它们会把 4 μs 的检查时间误当成「几乎零成本」。</li>
+    </ul>
+
+    <h2>思考题</h2>
+    <details>
+      <summary>1. 为什么「扩信号」要放在策略搜索卡住之后，而不是一开始就给最大信号集？</summary>
+      <p>信号越多，可行策略空间越大，候选评估成本越高，也越容易过拟合 train/dev。AnchorOpt 采取 block-coordinate 风格：先在现有信号下把策略搜到底，确实没有可准入候选且残余失败仍「有后果」时，才扩一次可检查信号。这样把「表示学习」与「策略搜索」分开，避免每轮都重启一次无约束联合搜索；论文 T4 就是扩了信号但 portfolio 不变的例子。</p>
+    </details>
+    <details>
+      <summary>2. 为什么 pass^4 从 0 到 35% 比 pass^1 从 18.8% 到 35% 更能说明 harness 的价值？</summary>
+      <p>pass<sup>1</sup> 只测单次能不能蒙对；pass<sup>4</sup> 要求同一任务四次执行全对，直接度量运行时控制是否把随机性管住。原生 harness 下 20 个任务没有一个能四次全对，安装控制器后 7 个可以，而且单次成功率恰好也是 35%——说明这 7 个任务从「偶尔对」变成了「稳定对」。这与 <a href="daily-2026-12-07-harness-sensitivity-audit.html">harness 敏感性审计</a>里「静默空结果成功里 20–40% 缺证据」是同一类可靠性问题。</p>
+    </details>
+    <details>
+      <summary>3. GEPA 在 Qwen 上总分涨 16.7 点，为什么不能据此说「全局 prompt 优化比本地控制更好」？</summary>
+      <p>因为总分掩盖了 backend 异质性：recursive-summary 7/20→17/20、vector 6/40→11/40，但 key–value 3/24→2/24，三个符号相加才接近抵消或上涨。同一 host 上 AnchorOpt 没找到准入候选，说明它更保守，而不是全局方法全面占优；在 Gemma 上本地控制 30.0 反而略高于 GEPA 29.8，组合配置又高于两者。比较要落到「哪个 backend、哪类失败」的粒度。</p>
+    </details>
+    <details>
+      <summary>4. 如果只有一次在线机会、没有 dev 集，还能用 AnchorOpt 吗？</summary>
+      <p>严格按论文规则不行：准入需要 Δ<sub>dev</sub>≥0。降级做法是把一部分 train 留作 dev、用更保守的重复评估次数，并提高「最小可接受 Δ」阈值；或者只部署那些在多个 host / 多个 backend 上同号的条件控制器。参考 <a href="daily-2026-12-14-harness-assay.html">ASSAY</a> 的思路：在 agent 真正失败的地方做配对验证，比在全量轨迹上找平均收益更省预算。</p>
+    </details>
+
+    <h2>参考链接</h2>
+    <ul>
+      <li><a href="https://arxiv.org/abs/2612.25069" target="_blank" rel="noopener">arXiv:2612.25069 · AnchorOpt: Structured Runtime Optimization in Agent Harnesses（Sun / Gyaltsen / Liu / Tran，IBM Research / MIT，2026-12-15）</a></li>
+      <li><a href="https://arxiv.org/abs/2507.19457" target="_blank" rel="noopener">arXiv:2507.19457 · GEPA: Reflective Prompt Evolution Can Outperform Reinforcement Learning</a></li>
+      <li><a href="https://arxiv.org/abs/2406.12045" target="_blank" rel="noopener">arXiv:2406.12045 · τ-bench: A Benchmark for Tool-Agent-User Interaction in Real-World Domains</a></li>
+      <li><a href="https://arxiv.org/abs/2407.18901" target="_blank" rel="noopener">arXiv:2407.18901 · AppWorld（评测环境原文）</a></li>
+      <li>站内：
+        <a href="daily-2026-12-16-harness-endless-harness.html">Endless-Harness</a> ·
+        <a href="daily-2026-12-07-harness-sensitivity-audit.html">harness 敏感性审计</a> ·
+        <a href="daily-2026-12-02-harness-model-or-scaffold.html">Model or Scaffold?</a> ·
+        <a href="daily-2026-11-25-harness-agent-kernel-sgr.html">Agent-Kernel</a> ·
+        <a href="daily-2026-12-14-harness-assay.html">ASSAY</a> ·
+        <a href="daily-2026-10-30-harness-spine.html">Spine</a> ·
+        <a href="daily-2026-12-17-frontline-morl.html">今日一线：MORL / D-MORL</a></li>
+    </ul>
+  </article>
+
+  <footer>
+    <p>© 2026 Xuanbo Guo · Built with ♥ and hosted on GitHub Pages</p>
+  </footer>
+
+  <script src="../assets/main.js"></script>
+</body>
+</html>

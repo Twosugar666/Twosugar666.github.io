@@ -1,0 +1,200 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>一线追踪｜MORL / D-MORL：别把 ReAct 当默认脚手架——五种编排共享一个策略做 GRPO，D-UCB 每 query 选 3/5 臂动态调配 rollout，7B Search QA 49.5% EM、比 ReAct+RL 高 7.0 点 · Xuanbo Guo</title>
+  <link rel="stylesheet" href="../assets/style.css" />
+</head>
+<body>
+  <nav class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="../index.html">Xuanbo&nbsp;Guo</a>
+      <div class="nav-links">
+        <a href="../index.html#blog">Blog</a>
+        <button id="theme-toggle" aria-label="切换主题">◐</button>
+      </div>
+    </div>
+  </nav>
+
+  <article class="post-body">
+    <a class="back-link" href="../index.html#blog">← 返回博客列表</a>
+    <h1>一线追踪｜MORL / D-MORL：别把 ReAct 当默认脚手架——五种编排共享一个策略做 GRPO，D-UCB 每 query 选 3/5 臂动态调配 rollout，7B Search QA 49.5% EM、比 ReAct+RL 高 7.0 点</h1>
+    <p class="post-meta">2026-12-17 · 收藏夹：RL / Agent · 一线追踪<br />
+      一线来源：Zijing Zhang（Peking University，实习于 Microsoft Research Asia）、Xufang Luo、Zhiyuan He、Dongsheng Li、Yuqing Yang（Microsoft Research Asia）· <em>Breaking the Orchestration Monoculture: Training Generalizable LLM Agents via Multi-Orchestration RL</em>（<a href="https://arxiv.org/abs/2612.24687" target="_blank" rel="noopener">arXiv:2612.24687</a>，v1 2026-12-15，cs.LG；代码见论文页所列仓库）。
+      方法基线：GRPO（<a href="https://arxiv.org/abs/2402.03300" target="_blank" rel="noopener">arXiv:2402.03300</a>）、ReAct（<a href="https://arxiv.org/abs/2210.03629" target="_blank" rel="noopener">arXiv:2210.03629</a>）、Search-R1（<a href="https://arxiv.org/abs/2503.09516" target="_blank" rel="noopener">arXiv:2503.09516</a>）、D-UCB（<a href="https://arxiv.org/abs/0805.3415" target="_blank" rel="noopener">arXiv:0805.3415</a>）。
+      论文数字取自 abs 页与 HTML 全文表格；「box 小实验」一节为本文自写的纯 Python 玩具模拟与表格算术复算，非论文实测。
+      交叉：
+      <a href="daily-2026-09-16-algo-grpo.html">GRPO 笔记</a>、
+      <a href="daily-2026-12-07-frontline-grpo-critical-batch-size.html">GRPO 临界 batch</a>、
+      <a href="daily-2026-11-20-frontline-reverse-curriculum.html">反向课程</a>、
+      <a href="daily-2026-12-02-frontline-envopt.html">EnvOpt</a>、
+      <a href="daily-2026-12-07-harness-sensitivity-audit.html">harness 敏感性审计</a>。</p>
+
+    <h2>问题：编排不是中性的包装纸</h2>
+    <p>
+      过去做 agent RL，常见流程是先选一个 orchestration（ReAct、Reflexion、Plan-and-Solve……），然后整个训练期都固定它。论文把这种做法叫 <strong>orchestration monoculture</strong>：编排决定了问题怎么拆、什么时候搜、看到冲突证据怎么办，它编码了不同的归纳偏置，不是换个 system prompt 那么简单。更麻烦的是，编排的「训练价值」会随着策略变强而漂移——早期最稳的那条路，可能恰恰是把能力天花板压低的那条。
+    </p>
+    <p>
+      作者的切入点是：<strong>不动编排池，只动 rollout 预算在池子里的分配</strong>。这跟之前写过的 <a href="daily-2026-11-20-frontline-reverse-curriculum.html">能力区课程</a>和 <a href="daily-2026-12-07-frontline-grpo-critical-batch-size.html">批大小诊断</a>属于同一类问题——RL 训练里「哪些样本该被多看几遍」往往比 loss 公式更决定上限。
+    </p>
+
+    <h2>方法：一个共享策略，五个独立 GRPO 组</h2>
+    <h3>① 五个编排共享动作接口，只在推理结构上不同</h3>
+    <p>Search QA 的池子 P = {ReAct, SelfAsk, StepBack, Verify, Breadth}，全部共用 <code>&lt;search&gt;</code> / <code>&lt;answer&gt;</code> 工具接口与同一个奖励，差异只在 system prompt  imposed 的推理结构：</p>
+    <table>
+      <thead><tr><th>编排</th><th>推理结构</th><th>偏置 / 适用场景</th><th>3B 单训均分</th></tr></thead>
+      <tbody>
+        <tr><td>ReAct</td><td>Think → Act → Obs 循环</td><td>通用检索、单跳；最接近基座预训练格式</td><td>37.2</td></tr>
+        <tr><td>SelfAsk</td><td>Sub-Q → search → ans 链</td><td>组合式多跳，检索前显式拆子问题</td><td>38.1</td></tr>
+        <tr><td>StepBack</td><td>抽象检索 → 具体检索</td><td>背景先行、实体消歧</td><td>39.2</td></tr>
+        <tr><td>Verify</td><td>search → 一致性检查 → ans</td><td>证据冲突消解</td><td><strong>39.9</strong></td></tr>
+        <tr><td>Breadth</td><td>2–3 路查询扇出 → 综合</td><td>歧义 query 的广覆盖</td><td>38.9</td></tr>
+        <tr><td>Best single</td><td>逐 benchmark 取单训最优</td><td>测试时选路的上界参照</td><td>40.4</td></tr>
+      </tbody>
+    </table>
+    <p>
+      关键细节：<strong>五种编排共用同一个策略 π<sub>θ</sub></strong>，不是训五个模型。每个 query 按编排采样，每种编排内部各自维护 GRPO 组（组大小 N=4，M=5），组内 advantage 用该编排自己采到的轨迹做归一化，再汇总到同一个策略更新。训练用 verl + AdamW，lr 1×10<sup>−6</sup>，KL系数 0.01；Search QA 最多 500 步，ALFWorld / WebShop 最多 300 步。
+    </p>
+    <pre><code># MORL：固定池 + 每组独立 GRPO（论文 §3.3–3.4 / 附录 C）
+for step in range(T):
+    for query q in batch:
+        for orchestration O_i in pool:            # 均匀时 M=5 条路全采
+            rollouts = [pi_theta(q, O_i) for _ in range(N=4)]
+            A_i = group_normalize(rewards_i)       # 组内归一化，跨编排不混算
+            grad += sum(A_i[k] * grad log pi_theta(rollout_k | q, O_i))
+    theta -= lr * grad                             # 所有编排写回同一个 theta</code></pre>
+
+    <h3>② 「早期赢家陷阱」：搜索调用会在 30 步内饿死</h3>
+    <p>
+      小模型上 ReAct 起步奖励最高，看起来最安全，但它恰恰是会崩的那条：早期搜到的段落多是噪声，模型学会压制检索，平均每条轨迹的 search 调用在<strong>前 30 步就衰减到接近 0</strong>，自我强化成「不会用工具」的失效模式。作者在训练动态图里对比 1.5B 的 ReAct-only 与 MORL：前者工具调用饿死，后者稳步上升。这正是把固定脚手架当超参的最大代价——它把早期信号当成了长期价值。
+    </p>
+
+    <h2>D-MORL：把编排选择做成非平稳 bandit</h2>
+    <h3>③ 折扣统计：让编排的「当前价值」可跟踪</h3>
+    <p>
+      D-MORL 不改池子，只学一个课程 ω<sub>c,t</sub>：对任务类型 c 的 query，在 t 时刻按分数选 top-K 个编排。每个编排是一只臂，奖励随 π<sub>θ</sub> 漂移，所以用<strong>折扣 UCB</strong>（Garivier & Moulines，<a href="https://arxiv.org/abs/0805.3415" target="_blank" rel="noopener">arXiv:0805.3415</a>）跟踪近期表现，而不是累计全历史。
+    </p>
+    <pre><code># 论文式 (6)(7)：折扣计数 / 折扣均值 / D-UCB 分数
+n~(c,i) = Σ_{s≤t} γ^(t-s) · 1[O_i 被选给类型 c]
+μ~(c,i) = Σ_{s≤t} γ^(t-s) · r_i(s) · 1[...] / n~(c,i)
+D-UCB(O_i,c) = μ~(c,i) + α · sqrt(2 ln t_c / n~(c,i))
+
+默认：M=5, K=3, N=4/臂, γ = 1 − 1/sqrt(T) ≈ 0.955 (T=500), α = 1.0
+注意：γ=1 退回普通 UCB，无法跟漂移；K=5 退回均匀 MORL</code></pre>
+    <h3>④ 份额漂移：从早期赢家到后期覆盖</h3>
+    <p>
+      折扣让旧奖励指数衰减，UCB bonus 保证暂时掉队的臂仍会被偶尔采样——这是<strong>容错</strong>而不是「淘汰」：ReAct 退化时 μ̃ 下降、份额被自动挪走，但探索项留住恢复机会。作者还对比了随机 3-of-5、全历史 UCB、50 步滑窗 UCB：3B Search QA 均分分别是 43.7 / 43.9 / 44.4 / <strong>44.7</strong>（D-UCB），滑窗与 D-UCB 都明显好于不遗忘的两种，说明「及时忘记早期收益」才是关键，指数 forgetting 只是比滑窗再稳一点。
+    </p>
+
+    <h2>结果：七基准 + 两种环境，数字逐项看</h2>
+    <h3>① 主结果与跨任务一致性</h3>
+    <p>下表为 rollout 预算匹配口径（论文 Table 1 / 2），EM 或 SR 均为百分数：</p>
+    <table>
+      <thead><tr><th>模型 / 任务</th><th>ReAct + RL</th><th>最佳单编排 RL</th><th>MORL</th><th>D-MORL</th><th>MORL − ReAct+RL</th></tr></thead>
+      <tbody>
+        <tr><td>Qwen2.5-3B / Search QA 7 基准均分</td><td>38.0</td><td>38.2（Plan&amp;Exec）</td><td><strong>43.3</strong></td><td><strong>44.7</strong></td><td>+5.3</td></tr>
+        <tr><td>Qwen2.5-7B / Search QA 7 基准均分</td><td>42.5</td><td>42.9（Plan&amp;Exec）</td><td><strong>49.5</strong></td><td><strong>50.4</strong></td><td>+7.0</td></tr>
+        <tr><td>3B / MuSiQue（OOD 多跳）</td><td>18.8</td><td>—</td><td>19.0</td><td><strong>23.5</strong></td><td>+0.2（D-MORL +4.7）</td></tr>
+        <tr><td>3B / Bamboogle（OOD 多跳）</td><td>35.6</td><td>—</td><td>38.5</td><td><strong>39.0</strong></td><td>+2.9</td></tr>
+        <tr><td>1.5B / ALFWorld SR</td><td>77.4</td><td>82.8（Plan&amp;Exec）</td><td><strong>86.2</strong></td><td><strong>86.8</strong></td><td>+8.8</td></tr>
+        <tr><td>1.5B / WebShop SR</td><td>70.1</td><td>70.1（ReAct）</td><td><strong>76.6</strong></td><td><strong>77.5</strong></td><td>+6.5</td></tr>
+        <tr><td>7B / ALFWorld SR</td><td>85.5</td><td>88.8（Reflexion）</td><td><strong>91.7</strong></td><td><strong>92.3</strong></td><td>+6.2</td></tr>
+      </tbody>
+    </table>
+    <h3>② OOD 增益的基线口径</h3>
+    <p>
+      摘要里两个抢眼数字要标清口径：相对 <strong>GiGPO</strong>，3B 的 MuSiQue +5.7（13.3→19.0）、Bamboogle +7.8（30.7→38.5）来自论文 §5.3 的明确对照，不是相对 ReAct。相对 ReAct+RL 的平均提升才是 3B +5.3、7B +7.0。D-MORL 在 3B 上比均匀 MORL 再 +1.4 均分（43.3→44.7），在 7B 上 +0.9（49.5→50.4），收益主要来自把预算从退化臂挪到有用臂。
+    </p>
+    <p>
+      调度动态也能对上直觉：3B 上 ReAct 的 rollout 份额从 0–49 步的约 29% 降到 300–400 步的约 20%，其它四路向 20% 靠拢；1.5B 上 ReAct 一路被压到末段约 12%，剩下四路各约 22%。同一套机制在「后期均衡」和「早期赢家塌方」两种 regime 下都自适应到了合理分配。
+    </p>
+
+    <h2>为什么不是「测试时挑最好的脚手架」</h2>
+    <p>
+      这是本文最值得记住的消融。作者在 3B 上比较单训每条路、MORL 五路推理取平均、以及逐 query 的 oracle 最好路（MORL best）：
+    </p>
+    <table>
+      <thead><tr><th>口径</th><th>均分</th><th>含义</th></tr></thead>
+      <tbody>
+        <tr><td>Best single（逐 benchmark 取单训最优）</td><td>40.4</td><td>测试时选路能摸到的上界</td></tr>
+        <tr><td>MORL（avg，五路平均推理）</td><td><strong>43.3</strong></td><td>共享策略被联合训练后的真实能力</td></tr>
+        <tr><td>MORL（best，逐 query oracle 选路）</td><td>46.5</td><td>还叠加了测试时选路的额外收益</td></tr>
+      </tbody>
+    </table>
+    <h3>③ 与测试时选路的严格切割</h3>
+    <p>
+      关键在于 MORL(avg) <strong>超过 Best single 2.9 点</strong>。如果联合训练只是学会了「测试时挑哪条路」，任何一条路都不会比单训时更强，五路平均不可能超过逐 benchmark 的单训最优。所以这 2.9 点是真正的跨编排迁移：不同拆解方式在同一个策略里互相补强。Bamboogle +5.3、PopQA +4.9、MuSiQue +3.5（相对 Best single）都来自这一项。
+    </p>
+    <p>
+      超参消融同样解释了「为什么是 3/5 而不是全开」：K=1/2/3/4/5 的均分是 41.5 / 43.7 / <strong>44.7</strong> / 44.4 / 43.3。K=5 就退回均匀 MORL；K=1 太赌；K=3 在覆盖与聚焦之间最稳。α 从 1.0 加到 4.0 均分掉到 41.9，探索过头会稀释预算；γ 从 0.955 放宽到 1.0 掉到 44.1，不遗忘就追不上策略漂移。
+    </p>
+
+    <h2>box 小实验：表格算术与一个玩具 bandit</h2>
+    <pre><code># 纯 Python，seed 20261217；论文数字逐项复算 + toy D-UCB（非论文实测）
+3B SearchQA MORL avg vs ReAct+RL            43.3 - 38.0 =  +5.3 pp
+7B SearchQA MORL avg vs ReAct+RL            49.5 - 42.5 =  +7.0 pp
+3B MORL avg vs Best Single                  43.3 - 40.4 =  +2.9 pp
+3B Bamboogle MORL vs Best Single            38.5 - 33.2 =  +5.3 pp
+AB top-K ablation (Table 8): 41.5 43.7 44.7 44.4 43.3 -> argmax K=3
+
+# toy: ReAct 前 30 步奖励 0.72 后线性衰减；其余臂随步数变强；8% 随机探索
+toy rollout share ReAct     early(0-50)=32.7% late(300-500)= 1.5%
+toy rollout share StepBack  early(0-50)=15.3% late(300-500)=32.5%
+toy rollout share Verify    early(0-50)=17.3% late(300-500)=32.3%
+toy rollout share Breadth   early(0-50)=21.3% late(300-500)=32.3%</code></pre>
+    <p>
+      读法：表格算术逐项吻合论文；玩具 bandit 复现了「早期赢家被降权」的方向，但 1.5% 的末段份额比论文 1.5B 的约 12% 更极端——因为这里只有奖励曲线、没有轨迹级方差、组归一化与工具调用副作用，所以它只能说明机制方向，不能当论文数据的近似值。这里的 γ、α、K 用的是论文默认值，但这些 toy 奖励是我编的，别把它当消融复现。
+    </p>
+
+    <h2>落地建议与边界</h2>
+    <ul>
+      <li><strong>先看你的编排会不会「饿死工具」</strong>：画每条编排的 tool-call/step 曲线。如果某条路在 30 步内调用归零，先别给它更多预算——这正是 D-UCB 会被诱骗的早期赢家。</li>
+      <li><strong>池子要异构但接口要同构</strong>：五个编排共用动作空间与奖励是关键，否则跨编排 advantage 无法写回同一个策略；想加新路，先保证 <code>(SystemPrompt, FormatSpec, InteractionPattern)</code> 三元组里只有第三部分在变。</li>
+      <li><strong>预算匹配要在 rollout 层面做</strong>：论文主表匹配总 rollout 数而不是题数，附录另有 data-budget-matched 表，结论一致；复现时别混用两种口径。</li>
+      <li><strong>K=3 不是普适常数</strong>：它是 M=5、T=500、特定池子的最优；换池子后要重扫 K、γ、α，尤其 γ=1 的退化很容易被误当成「D-UCB 没用」。</li>
+      <li><strong>测试时选路是另一个增益项</strong>：MORL(best) 46.5 与 MORL(avg) 43.3 的 3.2 点来自 oracle 选路，实际部署需要一个不偷看答案的 router，不能把这两个数混着报。</li>
+    </ul>
+
+    <h2>思考题</h2>
+    <details>
+      <summary>1. 为什么每条编排要单独做 GRPO 组归一化，而不是把所有编排的 rollout 混在一个组里算 advantage？</summary>
+      <p>不同编排的奖励分布和收敛速度不同（ReAct 起步高、Verify 后期强）。混在一个组里，早期 ReAct 的高奖励会抬高组内均值，把其它编排的正样本压成负 advantage，等于用早期赢家给整条训练定向；开组后每条路只跟自己的同组比，弱编排也能得到正向学习信号，这正是跨编排迁移的前提。它对应 <a href="daily-2026-09-16-algo-grpo.html">GRPO 笔记</a>里「组内相对奖励」的使用边界。</p>
+    </details>
+    <details>
+      <summary>2. D-UCB  vs 滑窗 UCB，为什么论文更推荐指数折扣？</summary>
+      <p>两者都能忘掉旧奖励：滑窗硬截断 50 步，D-UCB 用 γ≈0.955 的指数权重（有效窗口量级 1/(1−γ)≈22 步、但保留更平滑的尾部）。Table 9 中 D-UCB 均分 44.7、滑窗 44.4，差距不大；论文给出的理由是 D-UCB 的 rollout 份额变化更平滑、对暂时退化臂的恢复路径更连续。实际实现时滑窗是更简单的第一版，两者都远好于全历史 UCB 的 43.9。</p>
+    </details>
+    <details>
+      <summary>3. 「MORL(avg) 超过 Best single 2.9 点」为什么能排除纯测试时选路解释？</summary>
+      <p>测试时选路只能在已经训练好的若干条路之间做选择，因此任一条路的期望分数都不会超过它单训时的水平；把所有路的分数取平均，也不可能超过逐 benchmark 取单训最优的 Best single。MORL(avg)=43.3 &gt; Best single=40.4，说明至少部分路在联合训练后强于自己的单训版本，权重确实发生了跨编排共享。注意 MORL(best)=46.5 用了 oracle，不能拿来当同一个论证。</p>
+    </details>
+    <details>
+      <summary>4. 如果训练环境只有一个固定编排、不能改 prompt 结构，这篇的结论还适用吗？</summary>
+      <p>核心不适用：MORL 的前提是有一个异构编排池。但如果你的「编排」可以换成工具选择策略、memory backend 或分解深度，同样可做「共享策略 + 分组 advantage + 动态预算」。可类比 <a href="daily-2026-12-07-harness-sensitivity-audit.html">harness 敏感性审计</a>：把 scaffold 视作可优化变量时，先量化它对结果的贡献，再决定要不要给它单独一组 advantage。</p>
+    </details>
+
+    <h2>参考链接</h2>
+    <ul>
+      <li><a href="https://arxiv.org/abs/2612.24687" target="_blank" rel="noopener">arXiv:2612.24687 · Breaking the Orchestration Monoculture（Zhang et al., PKU / MSRA，2026-12-15）</a></li>
+      <li><a href="https://arxiv.org/abs/2402.03300" target="_blank" rel="noopener">arXiv:2402.03300 · DeepSeekMath / GRPO</a></li>
+      <li><a href="https://arxiv.org/abs/2210.03629" target="_blank" rel="noopener">arXiv:2210.03629 · ReAct</a></li>
+      <li><a href="https://arxiv.org/abs/2503.09516" target="_blank" rel="noopener">arXiv:2503.09516 · Search-R1</a></li>
+      <li><a href="https://arxiv.org/abs/0805.3415" target="_blank" rel="noopener">arXiv:0805.3415 · On Upper-Confidence Bound Policies for Non-Stationary Bandit Problems（D-UCB 来源）</a></li>
+      <li>站内：
+        <a href="daily-2026-09-16-algo-grpo.html">GRPO 笔记</a> ·
+        <a href="daily-2026-12-07-frontline-grpo-critical-batch-size.html">GRPO 临界 batch</a> ·
+        <a href="daily-2026-11-20-frontline-reverse-curriculum.html">反向课程</a> ·
+        <a href="daily-2026-12-02-frontline-envopt.html">EnvOpt</a> ·
+        <a href="daily-2026-12-07-harness-sensitivity-audit.html">harness 敏感性审计</a> ·
+        <a href="daily-2026-12-16-harness-endless-harness.html">今日前一日 Harness：Endless-Harness</a></li>
+    </ul>
+  </article>
+
+  <footer>
+    <p>© 2026 Xuanbo Guo · Built with ♥ and hosted on GitHub Pages</p>
+  </footer>
+
+  <script src="../assets/main.js"></script>
+</body>
+</html>

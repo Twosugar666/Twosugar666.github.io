@@ -1,0 +1,221 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>学习笔记｜SpillKV：遗忘可以接受，只要能找回——混合线性注意力 LLM 的 L0/L1/L2/L3 四层记忆、8-token 页与连续门控路由、非连续 RoPE 重索引，4M 8/9、O(1) 显存 · Xuanbo Guo</title>
+  <link rel="stylesheet" href="../assets/style.css" />
+</head>
+<body>
+  <nav class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="../index.html">Xuanbo&nbsp;Guo</a>
+      <div class="nav-links">
+        <a href="../index.html#blog">Blog</a>
+        <button id="theme-toggle" aria-label="切换主题">◐</button>
+      </div>
+    </div>
+  </nav>
+
+  <article class="post-body">
+    <a class="back-link" href="../index.html#blog">← 返回博客列表</a>
+    <h1>学习笔记｜SpillKV：遗忘可以接受，只要能找回——混合线性注意力 LLM 的 L0/L1/L2/L3 四层记忆、8-token 页与连续门控路由、非连续 RoPE 重索引，4M 8/9、O(1) 显存</h1>
+    <p class="post-meta">2026-12-17 · 收藏夹：算法 / Infra · 学习笔记<br />
+      论文来源：Yingming Mao（西安交通大学 / 上海人工智能创新中心）、Siyuan Feng（上海人工智能创新中心）· <em>Forgetting Is Affordable When Information Is Recoverable: Unbounded-Context Hybrid LLMs with O(1) GPU Memory</em>（<a href="https://arxiv.org/abs/2612.24831" target="_blank" rel="noopener">arXiv:2612.24831</a>，v1 2026-12-15，cs.LG）。
+      关键组件来源：Gated DeltaNet（<a href="https://arxiv.org/abs/2412.06464" target="_blank" rel="noopener">arXiv:2412.06464</a>）、StreamingLLM（<a href="https://arxiv.org/abs/2309.17453" target="_blank" rel="noopener">arXiv:2309.17453</a>）、RoPE（<a href="https://arxiv.org/abs/2104.09864" target="_blank" rel="noopener">arXiv:2104.09864</a>）、YaRN（<a href="https://arxiv.org/abs/2309.00071" target="_blank" rel="noopener">arXiv:2309.00071</a>）、RULER（<a href="https://arxiv.org/abs/2404.06654" target="_blank" rel="noopener">arXiv:2404.06654</a>）、LongMemEval（<a href="https://arxiv.org/abs/2410.10813" target="_blank" rel="noopener">arXiv:2410.10813</a>）。
+      论文数字取自 abs 页与 HTML 全文表格；「box 小实验」为本文自写的纯 Python 算术复算，非论文实测。
+      交叉：
+      <a href="daily-2026-09-01-kv-cache.html">KV Cache</a>、
+      <a href="daily-2026-11-20-algo-gated-deltanet.html">Gated DeltaNet</a>、
+      <a href="daily-2026-11-30-algo-streaming-llm.html">StreamingLLM</a>、
+      <a href="daily-2026-10-13-algo-rope.html">RoPE</a>、
+      <a href="daily-2026-12-16-algo-bca.html">BCA</a>。</p>
+
+    <h2>问题：混合线性注意力的显存优势，被 KV 吃回去了</h2>
+    <p>
+      3:1 混合骨干（每 3 层 Gated DeltaNet 线性递归配 1 层 GQA）看起来很美：固定递归状态不随 T 增长。但论文实测的两个骨干——Qwen3.5-9B（24 GDN + 8 GQA，固定状态 49.5 MiB，GQA KV <strong>32 KiB/token</strong>）与 Qwen3.6-35B-A3B（30 GDN + 10 GQA，256 experts / 3B 激活，固定状态 61.9 MiB，KV <strong>20 KiB/token</strong>）——在 1M token 上光 GQA KV 就要 32 GiB / 20 GiB。也就是说线性层省下的，全被那 1/4 的注意力层吃回去了。
+    </p>
+    <p>
+      更麻烦的是三个反直觉现象：① <strong>残差反转</strong>——在 4K、K=16 插入事实的多针实验里，GDN 更新残差大的 token 并不是最该保留的事实；② <strong>只训窗口会伤通用能力</strong>——把注意力限制在 256-token 窗口做 LoRA，五基准均分从 82.50 掉到 80.31（9B）；③ <strong>极端位置外推会崩</strong>——16× YaRN 在 4M 配对针上只剩 1/9。这三件事一起构成了 SpillKV 的动机。
+    </p>
+
+    <h2>四层记忆：把「忘掉」和「找回来」拆开定价</h2>
+    <h3>① 一张总表：L0 / L1 / L2 在 GPU，L3 在 host</h3>
+    <table>
+      <thead><tr><th>层</th><th>位置</th><th>内容</th><th>大小</th><th>失效后的恢复方式</th></tr></thead>
+      <tbody>
+        <tr><td>L0</td><td>GPU HBM</td><td>最近 W=256 token + 固定 prompt sinks</td><td>随 W 与 sink 数固定</td><td>滑出后交给 L1 / L2</td></tr>
+        <tr><td>L1</td><td>GPU HBM</td><td>GDN 的固定递归状态 S<sub>t</sub>（compress 旧上下文）</td><td>9B 49.5 MiB / 35B 61.9 MiB</td><td>状态本身不存原文，靠 L2 / L3 补逐字信息</td></tr>
+        <tr><td>L2</td><td>GPU HBM</td><td>学到的逐字段落，8-token 为一页，受 K<sub>L2</sub> 预算约束</td><td>N<sub>max</sub>=768 slots 内</td><td>被 victim cache 淘汰后靠 L3 找回</td></tr>
+        <tr><td>L3</td><td>host 文本</td><td>完整 transcript 明文副本</td><td>每 1M token 约 4–8 MB</td><td>外部搜索 + 重读片段，不做前缀重算</td></tr>
+      </tbody>
+    </table>
+    <p>
+      三层 GPU 内存合计在 prefill 时是 <strong>73.5–76.9 MiB/request</strong>；L3 只是 host 上的普通文本，1M token 约 4–8 MB，相对 9B 的 32 GiB Full-GQA KV 是约 4,000–8,000× 的空间差。论文的核心主张不是「不忘」，而是<strong>把 GPU 上的遗忘变成可恢复的丢失</strong>。
+    </p>
+
+    <h3>② L0 / L1：用双目标 LoRA 唤醒递归状态，又不弄丢基座能力</h3>
+    <p>
+      每个 attention 层钉住一小段 prefix sink（系统指令、工具定义永不驱逐）并保留最近 W=256 token 的滑窗；GDN 层加 rank-16 LoRA（只动输入 / 输出投影）并解冻 decay 参数。35B-A3B 上只多 15.8 MB BF16 参数，占模型 0.023%。训练时用两个老师信号同时对齐原始全注意力模型 π<sup>Full</sup><sub>stock</sub>：
+    </p>
+    <pre><code># 式 (1)：Gated DeltaNet 单头写入（α=exp(g)&lt;1 是衰减，β 是写门）
+S_t = α_t · S_{t-1} + β_t · (v_t − α_t · S_{t-1} · k_t) · k_t^T
+
+# 式 (2)：Dual-Mode Awakening，匹配同一个预训练 teacher 两次
+L_dual = λ_id · KL(π_stock^Full || π_theta^Full)      # 全注意力身份锚
+       + λ_wake · KL(π_stock^Full || π_theta^Win)     # 只看 256 窗口时也要唤醒递归记忆
+       + c_ce · L_CE^Win
+
+# 9B 结果：Dual-Mode Full 五基准均分 84.38（Stock Full 82.50），
+#         训练末 batch 的 L_id = 0.0093；只训窗口则掉到 80.31</code></pre>
+    <p>
+      为什么要「唤醒」？因为基座模型预训练时几乎不靠 GDN 状态做精确回忆，若只训滑窗，递归矩阵的关联能力起不来，而且通用能力受损。双目标让同一组权重在「开全注意力」时保持原模型行为，在「只看 256 窗口」时被迫学会把旧信息压进 S<sub>t</sub>。这与 <a href="daily-2026-11-20-algo-gated-deltanet.html">Gated DeltaNet 笔记</a>里讲的 delta rule 是一脉相承的，只是这里把「何时写、写到哪一层」变成了训练目标。
+    </p>
+
+    <h3>L2：8-token 页 + 连续门控路由</h3>
+    <p>
+      固定大小的 S<sub>t</sub> 终究会被独立事实填满。滑出 L0 的 token 被切成 <strong>B=8 的原子页</strong>，由一个共享 router 决定进不进有界 victim cache。预算公式 K<sub>L2</sub> = ⌊(N<sub>max</sub> − S − W)/B⌋，N<sub>max</sub>=768、W=256：
+    </p>
+    <table>
+      <thead><tr><th>prompt 类型</th><th>sink 数 S</th><th>L2 页数</th><th>L2 token</th><th>总槽位</th><th>瞬时上界（+B−1）</th></tr></thead>
+      <tbody>
+        <tr><td>标准</td><td>4</td><td>63</td><td>504</td><td>764</td><td>771</td></tr>
+        <tr><td>自适应 telemetry</td><td>166</td><td>43</td><td>344</td><td>766</td><td>773</td></tr>
+        <tr><td>多 benchmark 工具</td><td>228</td><td>35</td><td>280</td><td>764</td><td>771</td></tr>
+      </tbody>
+    </table>
+    <p>
+      router 很小（469–731 KB），读取进入第 1 个 GQA block（zero-based layer 7）的 hidden states，拼上 12 个 GDN 写门 / 衰减统计量，过 7 页居中卷积得到一个标量 z<sub>p</sub>。一个关键失败模式是：<strong>离散 straight-through Top-K 在紧预算下把未选中的页权重直接压成 0，128K 检索全崩</strong>。作者改成退火连续 sigmoid：
+    </p>
+    <pre><code># 式 (3)(4)：训练时每页都有 (0,1) 权重，温度从 1.0 线性退火到 0.25
+g_p = σ(z_p / τ_r(s)),   τ_r(s): 1.0 → 0.25
+log(max(g_p, 1e-6)) 加进上层 GQA attention logits，让梯度穿过每一页
+
+L_router = c_ce · L_CE + c_kl · KL(p_Full || p_g)
+         + 35 · ReLU(ḡ − ρ)^2 + 1.8 · ḡ        # 预算惩罚，ḡ 是候选页均值
+
+合成检索 (c_ce, c_kl, ρ)=(2.0,1.2,0.05)；普通散文=(0.5,2.0,0.15)
+推理时再确定性地取 Top-K_L2 页，保持时间顺序</code></pre>
+    <p>
+      消融很直白：Hard STE Top-K（350 步）在 128K S-NIAH / MK-NIAH-4 上都是 0%；连续 sigmoid（500 步、W=128、序列 ≤2048、backbone 冻结）两项都到 100%（n=3 协议）。「训练时软、推理时硬」是这里的精髓——硬选择省显存，软训练保梯度。
+    </p>
+
+    <h3>L2 的位置：非连续页重索引到原生相对距离</h3>
+    <p>
+      保留下来的 L2 页在原文里是非连续的，若按原始位置做 RoPE，相对距离会飙到几十万甚至几百万，YaRN 的极端外推会失真。作者沿用 <a href="daily-2026-11-30-algo-streaming-llm.html">StreamingLLM</a> 的「重算位置」思路，但作用在<strong>非连续的有序页</strong>上：缓存未旋转的 RMSNorm key，每次 attention 只对虚拟连续坐标 0…C−1（缓存）与 C…C+L−1（当前 token）施加<strong>原生 RoPE</strong>（不用 YaRN）：
+    </p>
+    <pre><code># 式 (5)：C = sink + 已选 L2 页 + L0 ring 的当前槽位数
+K~_cache = R_Theta_native([0 … C−1]) · K_raw
+Q~_cur, K~_cur = R_Theta_native([C … C+L−1]) · (Q_cur, K_cur)
+
+# 所有 attention 都发生在 [0 … C+L−1] 的短相对距离内；
+# 一篇隔了一百万 token 被捞回的段落，在注意力眼里可以紧挨着问题</code></pre>
+    <p>
+      这一步的收益在 4M 配对实验里最清楚：9B 上 16× YaRN 只有 <strong>1/9</strong> 边界精确召回，compact pre-RoPE 达到 <strong>8/9</strong>（严格去掉尾随数字是 5/9）。35B-A3B 在 1M / 2M / 4M 三个深度都是 3/3。注意论文没有跑 4M 的 Full-GQA 实测基线，只给了理论 O(T) 显存需求（4M 下 32 GiB 级 KV），所以这里的对比是「有界缓存的位置几何」而不是「谁召回更高」。
+    </p>
+
+    <h2>L3：把遗忘变成可检索</h2>
+    <p>
+      完整 transcript 以纯文本存在 host（每 1M token 约 4–8 MB，相对 9B 的 32 GiB 全 GQA KV 约 4,000–8,000× 小）。查询时模型看到一段白盒状态说明：流长度、文件大小，以及两个从 router logits 直接算出的信号——L2 中当前最低留存分数 z<sup>L2</sup><sub>min</sub>、已被淘汰的正分页数 n<sup>&gt;0</sup><sub>evict</sub>。模型在推理里可以跑标准 shell / Python 搜索，读回片段后<strong>追加进 L0</strong>，不做前缀重算。
+    </p>
+    <p>
+      策略用 LoRA（r=16；9B 29.10M 参数、35B-A3B 8.36M），但 prefill 阶段完全关闭 adapter，GDN 权重、L2 router 与 MoE 路由专家全部冻结——保证 128K–4M 内部记忆零漂移。训练刻意用 8K–13K 的短 prompt（token 外溢率 &gt;90%，序列比 1M 短 80–130×），从每个 prefill 快照采 G=4 条 rollout：
+    </p>
+    <pre><code># 式 (6)：奖励只做「答对 - 查一次 - 格式错」
+R = 1[correct] − λ_tool · n_tool − 0.15 · 1[malformed]
+
+多任务策略：180 组 / 83 更新（9B）、60 组 / 48 更新（35B），λ_tool=0.07, β_KL=0.04
+密度自适应策略：在 9B 上再训 64 组 / 19 更新，加入白盒状态字段，
+  采样 50% 命中(K≤9) / 35% 溢出(K≥60) / 15% 覆写，λ_tool=0.40, β_KL=0.025</code></pre>
+    <p>
+      结果是一个随事实密度移动的策略曲线：1M 流里散落 K=1 条事实时 <strong>0% 查 host</strong>（直接答），K=10 时 0%，K=100/1000/10000 时 70%→100%，而准确率一直是 100%。对照的「冻结滑窗 + L3」靠固定预算 + 永远能查，在同样密度下查询率 100%，查询次数 1.12–2.00；「只加 L2 但不给工具」在 K≥100 直接归零。这说明训练的不是一个「更会搜」的模型，而是一个<strong>知道自己什么时候没记住</strong>的模型。
+    </p>
+
+    <h2>结果：通用能力、长上下文、agent 记忆</h2>
+    <table>
+      <thead><tr><th>设置</th><th>基线</th><th>SpillKV</th><th>口径</th></tr></thead>
+      <tbody>
+        <tr><td>9B 五基准均分</td><td>Stock Full 82.50</td><td><strong>84.38</strong>（Dual-Mode Full）</td><td>n=64/任务；只开 256 窗口掉到 80.31</td></tr>
+        <tr><td>9B 128K S/MK/VT</td><td>冻结滑窗 0/0/—</td><td><strong>100 / 90 / 100%</strong></td><td>n=10/任务，compact pre-RoPE</td></tr>
+        <tr><td>9B 配对 4M（9 深度）</td><td>16× YaRN 1/9</td><td><strong>8/9</strong> 边界精确（5/9 严格）</td><td>4,194,304 token；无 4M Full-GQA 实测</td></tr>
+        <tr><td>35B-A3B LongMemEval</td><td>冻结滑窗 + L3 20.5</td><td><strong>45.3</strong>（+24.8）</td><td>填补到 56.7 无工具 Full-GQA 参考的 68.5% 差距</td></tr>
+        <tr><td>9B LongMemEval</td><td>零样本 L3 26.0</td><td><strong>45.0</strong></td><td>索引 BM25 基线 26.7</td></tr>
+        <tr><td>单 H100 128K 解码</td><td>Full GQA 236.2 tok/s，74.46 GiB</td><td><strong>3,207.6 tok/s，23.23 GiB</strong></td><td>13.58× 合成 cache 聚合吞吐，batch 128 vs 16</td></tr>
+        <tr><td>单 H100 1M 解码</td><td>Full GQA 27.6 tok/s</td><td><strong>3,283.6 tok/s</strong></td><td>119.0×，24.67 GiB</td></tr>
+      </tbody>
+    </table>
+    <p>
+      三组数字要分开读：(1) 通用能力守恒说明「把 GDN 变成可用记忆」不必牺牲全注意力模式；(2) 4M recall 说明位置几何比暴力外推更重要；(3) LongMemEval +24.8 说明选择性记忆对长程 agent 有效——35B-A3B 在 KV≤768 下拿到 45.3，而 100K Full-GQA KV 参考只有 56.7，压缩比约 130×。serving 数据是<strong>单 H100 合成 cache</strong>原型（另有 vLLM V1 单 block 无泄漏测试），不是多机分布式结果；论文也明确列出局限：全仓库级调试仍弱于 O(T) 全注意力（9B ∞Bench Code.Debug 90.0% vs 4 轮 O(1) 搜索 37.5%），公共子集样本量小，多轮 persist 未系统测量。
+    </p>
+
+    <h2>box 小实验：算术复算</h2>
+    <pre><code># 纯 Python；全部为论文数字的算术核对，非论文实测
+S=  4 sinks -> K_L2=63 pages = 504 tokens, total 764 slots (+7 transient = 771)
+S=166 sinks -> K_L2=43 pages = 344 tokens, total 766 slots (+7 transient = 773)
+S=228 sinks -> K_L2=35 pages = 280 tokens, total 764 slots (+7 transient = 771)
+32 GiB / (4..8 MB host text) = 4096..8192 倍
+4M 边界精确 8/9 vs 1/9: +77.8 pp ; 严格口径 5/9
+LongMemEval 20.5 -> 45.3: +24.8，填平 (45.3-20.5)/(56.7-20.5) = 68.5% 的差距
+KV 压缩 100000/768 = 130.2x
+64K 468.6 -> 3216.3 tok/s = 6.86x ; 128K 236.2 -> 3207.6 = 13.58x ; 1M 27.6 -> 3283.6 = 118.97x
+lambda_tool=0.07: 答对+1 次查询 R=0.93, +2 次 R=0.86, 格式错+1 次 R=0.78
+lambda_tool=0.40: 答对+1 次查询 R=0.60, +2 次 R=0.20, 格式错+1 次 R=0.45</code></pre>
+    <p>
+      读法：(1) 页预算公式逐项对上论文，166 sink 时 43 页是「自适应 telemetry」场景，不是通用默认；(2) 68.5% 的填平比例用显示值就能复现，论文用的是未取整计数；(3) λ<sub>tool</sub> 从 0.07 提到 0.40 后，两次查询的奖励从 0.86 掉到 0.20——这正是密度自适应策略在 K=10⁴ 时仍敢查、但在 K=1 时不查的激励基础；(4) 119.0× 比较的是不等 batch（16 vs 128），别当成同 batch 的 kernel 加速。
+    </p>
+
+    <h2>实践建议</h2>
+    <ul>
+      <li><strong>先判断 backbone 是不是混合架构</strong>：这套设计的 L1 依赖 3:1 GDN/GQA 交错层（9B 为 24+8 层、35B-A3B 为 30+10 层），纯 GQA 模型不能直接套。</li>
+      <li><strong>L2 router 一定要软训硬推</strong>：离散 Top-K 训练在紧预算下会让 128K 检索归零；保留退火温度与 logit 加性门控，推理时再确定选页。</li>
+      <li><strong>位置重索引别和 YaRN 混用</strong>：论文的关键增益来自「原生 RoPE + 连续虚拟坐标」，把 L2 页搬到相邻位置后再套极端外推，等于把省下的距离又浪费掉。参见 <a href="daily-2026-10-13-algo-rope.html">RoPE 笔记</a>。</li>
+      <li><strong>host 搜索要给白盒状态</strong>：只告诉模型「可以搜」会导致永远搜；给出 z<sup>L2</sup><sub>min</sub> 与 n<sup>&gt;0</sup><sub>evict</sub> 这类内部过载信号，再配合按调用次数收费的奖励，才会学出 0%→70%→100% 的曲线。</li>
+      <li><strong>用短序列训长上下文策略</strong>：8K–13K prompt 有 &gt;90% token 外溢，训练成本比 1M rollout 低 80–130×；这比「直接在长上下文上 RL」现实得多。</li>
+      <li><strong>报告时分开三种口径</strong>：O(1) 显存、可恢复性、全注意力等价。论文的 4M 8/9 不是「超过 Full GQA」，而是在有界显存下把信息找回来；holistic 代码调试仍是短板。</li>
+    </ul>
+
+    <h2>思考题</h2>
+    <details>
+      <summary>1. 为什么「残差大的 token 重要」这个直觉在 GDN 上会反过来？</summary>
+      <p>论文在 4K 多针流（K=16，适配后的 4B）上发现：让 recurrent state 最「意外」的 token，往往不是后来要回答的 needle，而是噪声或背景变化；按残差大小留页会把预算浪费在 surprise 上。真正有用的是「滑出窗口后仍可能被问到、且状态已经淡去」的原文片段，所以 router 学的是 GDN 写门 / 衰减统计 + 上下文表示的组合，而不是单纯的 prediction error。这也是 L2 要与 L1 分工的原因。</p>
+    </details>
+    <details>
+      <summary>2. 为什么训练时给每页连续权重、推理时却只取 Top-K 页，不会因为分布不一致崩掉？</summary>
+      <p>连续权重只用于把梯度传到 router，并把教师分布蒸进「软保留」的学生注意力；推理时的 Top-K 是在同一个 z<sub>p</sub> 排序上做硬选择，而且预算 penalty 训练的是平均保留率 ρ（合成 0.05、散文 0.15），与最终 K<sub>L2</sub> 的页数预算同轴。消融证据是硬 STE Top-K 从 0% 到连续门控 100%，说明断裂的是「未被选页梯度为零」，而不是「软硬不一致」本身。</p>
+    </details>
+    <details>
+      <summary>3. 为什么被捞回的 L2 页要用原生 RoPE 重索引，而不是保留原始绝对位置？</summary>
+      <p>被保留的页在原文中相隔很远，按原始位置算相对距离会到 10⁵–10⁶ 量级，YaRN 在极端外推下频率失真；重索引把「被选中并按时间排序的页 + sinks + L0 ring」映射到连续虚拟坐标，让每次 attention 只看 [0, C+L−1] 的短相对距离。配对 4M 实验里这一步把 1/9 提到 8/9。代价是丢失了真实时间距离信息——所以作者又用 L1 的 recurrent state 与 L3 的完整文本来补偿。</p>
+    </details>
+    <details>
+      <summary>4. 什么情况下「遗忘可恢复」这个前提不成立？</summary>
+      <p>需要整体上下文的任务：全仓库调试、跨文件因果追踪、要求同时比较分布在几十万 token 里的多个证据，多次「搜一段读一段」拼不回全注意力的一次性比较。论文自报 ∞Bench Code.Debug 上 90.0%（无工具 Full GQA，n=10）对 37.5%（4 轮 O(1) 搜索，n=8）。另外 host 文本检索命中不等于模型会用——零样本模型常常「每道题都搜」，这要靠 frozen-prefill RL 的状态感知策略来纠正。</p>
+    </details>
+
+    <h2>参考链接</h2>
+    <ul>
+      <li><a href="https://arxiv.org/abs/2612.24831" target="_blank" rel="noopener">arXiv:2612.24831 · Forgetting Is Affordable When Information Is Recoverable（Mao / Feng，西安交通大学 / 上海人工智能创新中心，2026-12-15）</a></li>
+      <li><a href="https://arxiv.org/abs/2412.06464" target="_blank" rel="noopener">arXiv:2412.06464 · Gated Delta Networks</a></li>
+      <li><a href="https://arxiv.org/abs/2309.17453" target="_blank" rel="noopener">arXiv:2309.17453 · StreamingLLM / Attention Sinks</a></li>
+      <li><a href="https://arxiv.org/abs/2104.09864" target="_blank" rel="noopener">arXiv:2104.09864 · RoFormer / RoPE</a></li>
+      <li><a href="https://arxiv.org/abs/2309.00071" target="_blank" rel="noopener">arXiv:2309.00071 · YaRN</a></li>
+      <li><a href="https://arxiv.org/abs/2404.06654" target="_blank" rel="noopener">arXiv:2404.06654 · RULER</a></li>
+      <li><a href="https://arxiv.org/abs/2410.10813" target="_blank" rel="noopener">arXiv:2410.10813 · LongMemEval</a></li>
+      <li>站内：
+        <a href="daily-2026-09-01-kv-cache.html">KV Cache</a> ·
+        <a href="daily-2026-10-19-kv-tier-pcp.html">KV 分层</a> ·
+        <a href="daily-2026-11-20-algo-gated-deltanet.html">Gated DeltaNet</a> ·
+        <a href="daily-2026-11-30-algo-streaming-llm.html">StreamingLLM</a> ·
+        <a href="daily-2026-10-13-algo-rope.html">RoPE</a> ·
+        <a href="daily-2026-12-16-algo-bca.html">BCA</a> ·
+        <a href="daily-2026-12-17-harness-anchoropt.html">今日 Harness：AnchorOpt</a></li>
+    </ul>
+  </article>
+
+  <footer>
+    <p>© 2026 Xuanbo Guo · Built with ♥ and hosted on GitHub Pages</p>
+  </footer>
+
+  <script src="../assets/main.js"></script>
+</body>
+</html>
