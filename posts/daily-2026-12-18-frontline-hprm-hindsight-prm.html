@@ -1,0 +1,142 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>一线追踪｜HPRM：让每一步奖励读完整轨迹——两个 scoring token 用改写掩码对齐后见标注，推理 TFLOPs 只有 BiPRM 的 53%，Qwen2.5-1.5B ScienceWorld unseen 34.56%→49.52% · Xuanbo Guo</title>
+  <link rel="stylesheet" href="../assets/style.css" />
+</head>
+<body>
+  <nav class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="../index.html">Xuanbo&nbsp;Guo</a>
+      <div class="nav-links">
+        <a href="../index.html#blog">Blog</a>
+        <button id="theme-toggle" aria-label="切换主题">◐</button>
+      </div>
+    </div>
+  </nav>
+
+  <article class="post-body">
+    <a class="back-link" href="../index.html#blog">← 返回博客列表</a>
+    <h1>一线追踪｜HPRM：让每一步奖励读完整轨迹——两个 scoring token 用改写掩码对齐后见标注，推理 TFLOPs 只有 BiPRM 的 53%，Qwen2.5-1.5B ScienceWorld unseen 34.56%→49.52%</h1>
+    <p class="post-meta">2026-12-18 · 收藏夹：RL / Agent · 一线追踪<br />
+      一线来源：Woogyeol Jin、Juyong Lee（KAIST）、Zhiyuan He、Yuqing Yang（Microsoft Research；二人在 MSR 实习期间完成）、Kimin Lee（KAIST，通讯）· <em>Hindsight Process Reward Modeling for Reinforcement Learning of Multi-turn LLM Agents</em>（<a href="https://arxiv.org/abs/2612.25436" target="_blank" rel="noopener">arXiv:2612.25436</a>，v1 2026-12-15，cs.LG / cs.CL；25 页、10 图、16 表；代码 <a href="https://github.com/WLS04/HPRM" target="_blank" rel="noopener">github.com/WLS04/HPRM</a>）。
+      数字均取自论文 abs 页与 HTML 全文表格；「box 小验证」一节为本文用纯 Python 复算的掩码与表格算术，非论文实测。
+      交叉：
+      <a href="daily-2026-08-13-prm.html">过程奖励模型</a>、
+      <a href="daily-2026-09-16-algo-grpo.html">GRPO 笔记</a>、
+      <a href="daily-2026-12-07-frontline-grpo-critical-batch-size.html">GRPO 临界 batch</a>、
+      <a href="daily-2026-11-26-frontline-rlvb-posterior-reward.html">RLVB 后验过程奖励</a>、
+      <a href="daily-2026-12-08-frontline-veilgrpo.html">VeilGRPO</a>、
+      <a href="daily-2026-12-03-frontline-moe-rl-silencing.html">MoE RL 数值诊断</a>。</p>
+
+    <h2>一句话：过程奖励的「标注视角」和「打分视角」必须一致</h2>
+    <p>
+      多轮 agent 的 RL 训练里，过程奖励模型（PRM）给每一步打步级奖励，再和结果奖励一起进 GRPO 这类组相对策略优化（<a href="daily-2026-09-16-algo-grpo.html">本站 GRPO 笔记</a>）。通常的 PRM 是<strong>因果</strong>的：标注者只看任务指令与到当前步为止的历史 <code>(x, z₁..zₜ)</code>。但「这一步到底有没有用」常常只有看到后面才知道。论文举 ScienceWorld 的 Boiling water 任务：agent 离开厨房走到外面，在当时看是无效导航；后续轨迹发现室外喷泉能取水，这一步才变成关键动作。
+    </p>
+    <p>
+      于是用完整轨迹 <code>τ=(x,z₁..z_T)</code> 打的 <strong>hindsight 标签</strong>信息更足。已有做法的毛病是<strong>视角错配</strong>：BiPRM 用反向流读未来，标注者却按轨迹展开顺序看；causal PRM 干脆不看未来。HPRM（Hindsight Process Reward Model）的做法是：不改轨迹顺序，只在每步插入两个 scoring token，用<strong>改写的注意力掩码</strong>让它们在单次前向里分别拿到历史视图与按正序排列的未来视图，再用 hindsight head 融合二者预测标签。
+    </p>
+
+    <h2>机制拆解</h2>
+    <h3>① 两个视图，一个前向</h3>
+    <p>在第 t 步之后插入两个打分 token：</p>
+    <table>
+      <thead><tr><th>Token</th><th>可见内容</th><th>读取顺序</th><th>用途</th></tr></thead>
+      <tbody>
+        <tr><td><code>cₜ</code>（causal scoring）</td><td>任务指令 x + 当前及之前步骤 <code>z≤ₜ</code></td><td>正序，标准因果掩码</td><td>只看当时的上下文</td></tr>
+        <tr><td><code>fₜ</code>（future scoring）</td><td>任务指令 x + 当前步 <code>zₜ</code> + 未来步骤 <code>z&gt;ₜ</code></td><td><strong>仍是轨迹展开的正序</strong></td><td>用掩码跳过中间历史，直接读未来</td></tr>
+        <tr><td>普通内容 token</td><td>标准因果可见</td><td>正序</td><td>保持 backbone 行为不变</td></tr>
+      </tbody>
+    </table>
+    <p>
+      关键实现细节：<code>cₜ</code> 与 <code>fₜ</code> <strong>不被任何其它 token attend</strong>，避免两个视图互相污染；普通内容 token 仍用标准因果掩码。这样整条轨迹只需要一个流、一次前向，就能算出所有步骤的两个视图分数——而 BiPRM 要再跑一条 reversed stream。论文表 2 给出 PRM backbone 为 Qwen3-1.7B 时的成本：Causal PRM 训练 10.11 / 推理 2.53 TFLOPs，BiPRM 19.69 / 4.92，HPRM 10.44 / 2.59。也就是说 HPRM 推理只多 2.4%，却只有 BiPRM 的 52.6%。
+    </p>
+
+    <h3>② 标签与损失</h3>
+    <p>
+      标注用 <strong>Gemini-3.5-Flash</strong> 看完整轨迹，对每步给 <code>+1 / 0 / −1</code>（Good / Neutral / Bad）；prompt 明确要求「不要用地点的先验知识，只根据轨迹本身判断」，避免标注器把环境常识塞进奖励。训练损失是：
+    </p>
+    <pre><code>L = L(r_t, r̂_t^hind) + λ · ( L(r_t, r̂_t^c) + L(r_t, r̂_t^f) )
+    r̂_t^hind = linear( [ h_t^c ; h_t^f ] )     # 部署时只用这一路
+    r̂_t^c = head(h_t^c),  r̂_t^f = head(h_t^f)  # 辅助头，λ = 0.5
+
+    h_t^c : causal scoring token 的 hidden state
+    h_t^f : future scoring token 的 hidden state（按正序读未来）
+    限制：其它 token 不 attend scoring token → 两个视图不泄漏</code></pre>
+    <p>
+      PRM 训练超参（论文表 7）：学习率 1e-5、AdamW、1 个 epoch、batch 32、cutoff 8192、bfloat16。RL 侧三组环境分别是 ALFWorld（150 步、max prompt 2048 / output 512）、ScienceWorld（150 步、6000 / 1024）、Endless-Terminal（200 步、16384 / 1024）；共同点是 group size G=8、每 rollout 16 组、PRM reward 权重 0.25、训练温度 0.8–1.0。
+    </p>
+
+    <h3>③ 步级标签预测：Macro F1</h3>
+    <p>三个 backbone、三个环境的 PRM 标签预测 Macro F1（%，论文表 1）：</p>
+    <table>
+      <thead><tr><th>PRM / Backbone</th><th>ALFWorld</th><th>ScienceWorld</th><th>Endless-Terminal</th></tr></thead>
+      <tbody>
+        <tr><td>Qwen3-1.7B · Causal</td><td>85.2</td><td>75.6</td><td>68.5</td></tr>
+        <tr><td>Qwen3-1.7B · BiPRM</td><td>93.1</td><td>79.1</td><td>71.4</td></tr>
+        <tr><td><strong>Qwen3-1.7B · HPRM</strong></td><td>92.9</td><td><strong>80.3</strong></td><td><strong>73.5</strong></td></tr>
+        <tr><td>Qwen2.5-1.5B-Instruct · Causal / Bi / HPRM</td><td>86.8 / 93.1 / <strong>93.2</strong></td><td>76.2 / 79.3 / <strong>80.1</strong></td><td>67.6 / 70.0 / <strong>71.1</strong></td></tr>
+        <tr><td>Llama-3.2-3B-Instruct · Causal / Bi / HPRM</td><td>86.7 / 93.2 / <strong>93.6</strong></td><td>77.7 / 79.6 / <strong>81.3</strong></td><td>67.2 / 70.0 / <strong>73.9</strong></td></tr>
+      </tbody>
+    </table>
+    <p>
+      消融（表 3，Qwen3-1.7B）说明「单看未来」和「双向全注意力」都不够：Single view 是 92.6 / 76.2 / 68.7，Bidirectional attention 掉到 85.3 / 72.9 / 64.4，Reversed order 92.2 / 77.2 / 71.9，完整 HPRM 92.9 / 80.3 / 73.5。这直接支持论文的核心判断：<strong>不仅要看未来，还要以标注者的正序视角看未来</strong>。
+    </p>
+
+    <h3>④ 用它做 RL：成功率与抗奖励攻击</h3>
+    <p>把 PRM 奖励按权重 0.25 加进结果奖励后训练策略，测试成功率（%，Avg@8）节选：</p>
+    <table>
+      <thead><tr><th>策略 / 测试集</th><th>Sparse</th><th>HPO</th><th>Causal PRM</th><th>BiPRM</th><th>HPRM</th></tr></thead>
+      <tbody>
+        <tr><td>Qwen2.5-1.5B · ALFWorld Unseen</td><td>68.93</td><td>70.44</td><td>75.65</td><td>77.04</td><td><strong>81.52</strong></td></tr>
+        <tr><td>Qwen2.5-1.5B · ScienceWorld Seen</td><td>36.12</td><td>41.50</td><td>38.11</td><td>46.20</td><td><strong>49.79</strong></td></tr>
+        <tr><td>Qwen2.5-1.5B · ScienceWorld Unseen</td><td>35.57</td><td>38.85</td><td>34.56</td><td>44.20</td><td><strong>49.52</strong></td></tr>
+        <tr><td>Qwen3-14B · Endless-Terminal</td><td>54.19</td><td>53.38</td><td>56.31</td><td>57.40</td><td><strong>61.69</strong></td></tr>
+        <tr><td>Qwen3-14B · TBLite / Terminal-Bench-2.0</td><td>8.28 / 5.32</td><td>6.80 / 7.14</td><td>7.50 / 5.76</td><td>9.60 / 6.08</td><td><strong>11.23 / 7.87</strong></td></tr>
+      </tbody>
+    </table>
+    <p>
+      论文总结 HPRM 相对 Sparse 平均提升 +11.7 个百分点、相对 BiPRM +2.6 个百分点。抗 overoptimization 的证据来自对抗 token 攻击（表 11，攻击成功率 %，优化 / 随机）：ALFWorld 上 k=10 时 Causal PRM 51.5 (0.1)、BiPRM 13.8 (0.1)、HPRM 12.2 (0.1)；ScienceWorld 上分别是 70.4 (0.1)、15.5 (0.1)、11.3 (0.5)。也就是说更贴合标注视角的步级奖励，更难被「喂几个 token 骗高分」。</p>
+
+    <h2>Box：掩码与表格算术的纯 Python 复算</h2>
+    <pre><code># 6 步轨迹，给 t=2 打分（本文玩具实现，非论文代码）
+causal_visible = ['X', 0, 1, 2]          # 指令 + 历史 + 当前
+future_visible = ['X', 2, 3, 4, 5]       # 指令 + 当前 + 未来，按正序
+future reads chronological order: True
+
+BiPRM / HPRM inference TFLOPs = 4.92 / 2.59 = 1.900
+HPRM / Causal inference TFLOPs = 2.59 / 2.53 = 1.024
+Qwen2.5-1.5B ALFWorld unseen: 81.52 - 75.65 = +5.87 pp
+Qwen2.5-1.5B ScienceWorld unseen: 49.52 - 34.56 = +14.96 pp
+ALFWorld adversarial k=10: 12.2 - 51.5 = -39.3 pp</code></pre>
+    <p>
+      这段只验证两件事：一是 future token 的可见集合确实是「跳过历史、保留正序未来」；二是表格里的倍数与百分点能逐项算回来。它不代表论文的模型效果，论文的主结果来自真实环境交互，见上表。脚本用固定种子 20261218，无第三方依赖。
+    </p>
+
+    <h2>边界与我的判断</h2>
+    <ul>
+      <li><strong>标签成本没有消失。</strong>hindsight 标签要 Gemini-3.5-Flash 看完整轨迹，等于把标注从在线片段搬到完整序列；HPRM 省的是 PRM 的推理流（少一条 reversed stream），不是标注调用。</li>
+      <li><strong>两步视图仍然靠模型自己融合。</strong><code>h_t^c</code> 与 <code>h_t^f</code> 拼起来过线性层得到 hindsight label，辅助头只是正则；论文没有给出因果头/未来头各自贡献的严格因果分解。</li>
+      <li><strong>环境范围。</strong>主表集中在 ALFWorld / ScienceWorld / Endless-Terminal 这类可验证步级贡献的任务；对长程软件工程那种「未来很晚才兑现」的轨迹，是否能稳定标注仍要看标注器质量。</li>
+      <li><strong>与已有方向的关系。</strong>本站 <a href="daily-2026-11-26-frontline-rlvb-posterior-reward.html">RLVB</a> 用模拟器精确后验做过程奖励，HPRM 则是在 PRM 结构上对齐观测视角，两者是互补思路；<a href="daily-2026-12-08-frontline-veilgrpo.html">VeilGRPO</a> 从 rollout 观测侧动刀，HPRM 从奖励模型侧动刀。</li>
+    </ul>
+
+    <h2>参考链接</h2>
+    <ul>
+      <li><a href="https://arxiv.org/abs/2612.25436" target="_blank" rel="noopener">arXiv:2612.25436 · Hindsight Process Reward Modeling for Reinforcement Learning of Multi-turn LLM Agents（Jin et al.，KAIST / Microsoft Research）</a></li>
+      <li><a href="https://github.com/WLS04/HPRM" target="_blank" rel="noopener">代码：github.com/WLS04/HPRM</a></li>
+      <li><a href="https://arxiv.org/abs/2402.03300" target="_blank" rel="noopener">arXiv:2402.03300 · DeepSeekMath / GRPO</a></li>
+      <li><a href="https://arxiv.org/abs/2210.03629" target="_blank" rel="noopener">arXiv:2210.03629 · ReAct</a></li>
+      <li>站内：<a href="daily-2026-08-13-prm.html">PRM 早期笔记</a> · <a href="daily-2026-12-07-frontline-grpo-critical-batch-size.html">GRPO 临界 batch</a> · <a href="daily-2026-12-03-frontline-moe-rl-silencing.html">MoE RL 数值诊断</a></li>
+    </ul>
+  </article>
+
+  <footer>
+    <p>© 2026 Xuanbo Guo · Built with ♥ and hosted on GitHub Pages</p>
+  </footer>
+
+  <script src="../assets/main.js"></script>
+</body>
+</html>

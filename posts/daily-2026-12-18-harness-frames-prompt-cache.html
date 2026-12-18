@@ -1,0 +1,191 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>学习笔记｜Frames：把 prompt cache 当上下文第三类——89.9% token 命中缓存却吃掉 54–68% 输入花费，FRAME.md 用字节稳定前缀 + 共享/生命周期策略 + replay 闸门 · Xuanbo Guo</title>
+  <link rel="stylesheet" href="../assets/style.css" />
+</head>
+<body>
+  <nav class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="../index.html">Xuanbo&nbsp;Guo</a>
+      <div class="nav-links">
+        <a href="../index.html#blog">Blog</a>
+        <button id="theme-toggle" aria-label="切换主题">◐</button>
+      </div>
+    </div>
+  </nav>
+
+  <article class="post-body">
+    <a class="back-link" href="../index.html#blog">← 返回博客列表</a>
+    <h1>学习笔记｜Frames：把 prompt cache 当上下文第三类——89.9% token 命中缓存却吃掉 54–68% 输入花费，FRAME.md 用字节稳定前缀 + 共享/生命周期策略 + replay 闸门</h1>
+    <p class="post-meta">2026-12-18 · 收藏夹：Harness / Agent · 学习笔记<br />
+      来源：Bing Dai、Junlin Liu（Google；PDF 首页给出 bingdai@google.com / junlinl@google.com）· <em>Frames: The Prompt Cache as a Third Category of Agent Context, Beside Memory and Skills</em>（<a href="https://arxiv.org/abs/2612.25352" target="_blank" rel="noopener">arXiv:2612.25352</a>，v1 2026-12-15，cs.AI）。
+      数据来自单一开发者生产工作区的 206,753 次模型调用 / 14,022 个 session（2026-07-26 至 11-23，论文声明不含其他用户数据）；「box 小验证」为本文用纯 Python 对论文表格做成本算术复算，非论文实测。
+      交叉：
+      <a href="daily-2026-09-01-kv-cache.html">KV cache</a>、
+      <a href="daily-2026-10-22-harness-cache-engineering.html">Cache Engineering</a>、
+      <a href="daily-2026-09-07-harness-compaction.html">Context Compaction</a>、
+      <a href="daily-2026-12-01-harness-model-driven-context.html">模型自管上下文</a>、
+      <a href="daily-2026-12-16-harness-endless-harness.html">Endless-Harness</a>、
+      <a href="daily-2026-10-30-harness-spine.html">Spine</a>。</p>
+
+    <h2>核心观察：命中率 89.9% 的 agent，钱花在 9.3% 的写入上</h2>
+    <p>
+      过去我们谈 agent 上下文，分两类：<strong>Memory</strong> 管「agent 知道什么」（Generative Agents 的记忆流、MemGPT 的 OS 式分页），<strong>Skills</strong> 管「agent 怎么做事」（Voyager 的技能库、SKILL.md 渐进披露）。二者都决定<strong>什么进入 prompt</strong>，但都不管<strong>这个 prompt 要花多少钱</strong>。
+    </p>
+    <p>
+      Frames 的切入点非常工程：商业 API 对缓存命中和缓存写入的定价差一个数量级——Anthropic 的 5 分钟缓存写入是基准输入价的 1.25×、1 小时是 2.0×，读取只有 0.05–0.10×。而 prompt cache 是<strong>严格前缀匹配</strong>：偏移 k 处改一个字节，后面所有 token 从读变写。于是「语义相同但字节不稳」会让成本差好几倍。论文在一个编码/生产力 agent harness 的生产日志里量到：
+    </p>
+    <table>
+      <thead><tr><th>指标（206,753 calls / 14,022 sessions）</th><th>数值</th></tr></thead>
+      <tbody>
+        <tr><td>从缓存读取的 prompt token</td><td>29.35 B（89.9%）</td></tr>
+        <tr><td>写入缓存的 prompt token</td><td>3.02 B（9.3%）</td></tr>
+        <tr><td>未缓存 prompt token</td><td>0.28 B（0.9%）</td></tr>
+        <tr><td>写入占输入花费（读按 0.10× 基准）</td><td>54.0%</td></tr>
+        <tr><td>写入占输入花费（读按 0.05× 基准）</td><td>68.4%</td></tr>
+      </tbody>
+    </table>
+    <p>
+      换句话说，命中率仪表盘显示「健康」的 agent，大部分输入预算其实被重写吃掉了。这是缓存经济学问题，不是召回率问题——这正是 Memory / Skills 分类的盲区。
+    </p>
+
+    <h2>Frame 是什么：四个字段，一个可版本化的前缀</h2>
+    <h3>① 定义与编译顺序</h3>
+    <p>论文把 Frame 定义成四元组 <code>(Bytes, Policy, Ledger, Eval)</code>：</p>
+    <table>
+      <thead><tr><th>字段</th><th>内容</th></tr></thead>
+      <tbody>
+        <tr><td>Bytes</td><td>按序编译的前缀：tools 声明 + 共享系统块（基础指令、规则、技能目录、pin 的文件）到专用 frame breakpoint，以内容哈希标识</td></tr>
+        <tr><td>Policy</td><td>共享范围（project / job / role / fork / purpose / team）、生命周期（5m / 1h / auto）、块冻结规则、固定的请求参数</td></tr>
+        <tr><td>Ledger</td><td>每次调用的 cache-read / cache-write / uncached token 计数，归属到 Frame 版本，缓存重置时记录分类原因</td></tr>
+        <tr><td>Eval</td><td>在录制的真实流量上给策略变更定价的 replay；若改了 prompt 顺序或 pin 内容还要过质量闸门</td></tr>
+      </tbody>
+    </table>
+    <pre><code>prompt = [ Frame.Bytes ] [ marker ] [ thread-local blocks ] [ history ]
+          └─ 跨 thread 字节稳定、共享     └─ 易变，放断点之后
+
+编译 FRAME.md 做三件事：
+  1. 把声明的 layers 移到 system prompt 顶部，追加 pinned files，插入 frame marker
+  2. 唯一一个 system cache breakpoint 放在 frame 边界（不是 system prompt 末尾）
+     3 个 message breakpoint 仍然留给对话历史
+  3. affinity key = hash(tools, frame_bytes, model)
+     相同 Frame 字节 → 同一 serving replica；不同字节 → 自动换 key
+     每次调用记录 &lt;name&gt;@v&lt;version&gt;-&lt;12-hex-hash&gt;</code></pre>
+    <p>
+      顺序很关键：把易变块放到共享块<strong>下面</strong>。论文 traced 一次会话，17 个系统块里第 15 个 MCP-servers 块更新了 1,513 字节，导致下游 262k token 的历史全部重写——多加 breakpoint 无效，因为断点之后的每个 token 前缀哈希都变了；只有把可变状态移到历史之后（uncached tail）才能消除重写。这也解释了为什么 Frame 不能等同于 working memory：Memory 优化语义相关性，Frame 优化<strong>字节身份</strong>；而且 provider 的 cache key 还包含 reasoning effort 这类非文本参数。
+    </p>
+
+    <h3>② FRAME.md：像技能文件一样由用户拥有</h3>
+    <pre><code>---
+name: agent-harness-eng
+version: 1
+scope: project:&lt;repo&gt;
+layers: [base_instructions, tools, rules, skills_catalog]   # 禁止列入 memory_digest 等线程级块
+pin: [path/to/file_a, path/to/file_b, path/to/file_c]
+lifetime: auto          # 5m / 1h / auto：一小时内见过则升 1h
+---
+Markdown 正文：写给人看的设计理由，不进 prompt。
+
+# 解析器做 scope 安全检查：layers 里出现线程专属块直接拒绝，
+# 否则每个线程算出不同 hash，跨线程共享就失效。</code></pre>
+    <p>
+      论文的实现把 Frame 编译后的完整前缀写到缓存中：一个 220 技能目录、约 59k token 的基础 system prompt，加上 3 个 pin 文件后是 56,604 token 的 Frame（Frame 字节数不含线程尾）。需要注意：论文也承认非文本的 cache-key 参数（reasoning effort、thinking budget）目前靠 harness 策略在 scope 内保持不变，而不是哈希进 affinity key；这是实现边界，不是协议保证。
+    </p>
+
+    <h2>生产归因：59% 的写入发生在前缀还热的时候</h2>
+    <p>
+      论文对每个 cache reset 标注原因（全量按写花费占比；标记窗口为 2026-11-09 起的 27,533 calls）：
+    </p>
+    <table>
+      <thead><tr><th>写入类别（全历史）</th><th>占写入花费</th><th>标注窗口细分 / 机制</th></tr></thead>
+      <tbody>
+        <tr><td>TTL 内热前缀重写</td><td><strong>59%</strong></td><td>交互根线程 30% + 子 agent 29% + compaction 1%</td></tr>
+        <tr><td>增量轮次增长</td><td>14%</td><td>正常追加</td></tr>
+        <tr><td>session 冷启动</td><td>12%</td><td>其中定时任务占冷启动写入的 90%</td></tr>
+        <tr><td>人工等待导致的空闲过期</td><td>11%</td><td>与工具执行空闲 4% 合计 15%</td></tr>
+        <tr><td>工具执行导致的空闲过期</td><td>4%</td><td>—</td></tr>
+      </tbody>
+    </table>
+    <p>
+      也就是说，最大一笔开销不是「用户停太久」，而是「前缀还热却没读到」。标记窗口里热重写的主要可归责原因：<code>lookback</code> 27%（一轮产生的内容块超过 provider 的 20 块回看窗口，老 breakpoint 被挤出）、<code>invalidated:*</code> 11%（tools 数组 / 偏好 / 规则 / memory digest 中途变了）、<code>availability</code> 8%（请求落到没有热条目的 replica）、其余 4%。前两类合计 38% 属于 harness 层面的 Frame 缺陷。
+    </p>
+    <p>
+      非文本参数的影响更极端：turn loop 把子 agent 第 1 次的 reasoning effort 从 <code>xhigh</code> 降到第 2 次的 <code>medium</code>——prompt 字节没变，缓存照样失效。生产日志里 <strong>720/720</strong> 个降 effort 的子 agent 第 2 次调用未命中，保持 effort 不变的 <strong>14/14</strong> 全命中；受控 trace 从 7/9 miss 变成 0/6 miss。固定 effort 后周度第 2 次调用未命中率从 96% 降到 16%，再到 1%。
+    </p>
+
+    <h2>干预的收益与两个负结果</h2>
+    <p>五个前缀稳定化改动各自经 replay 定价，合计把每周缓存写入花费降低约 23%：</p>
+    <table>
+      <thead><tr><th>改动</th><th>净节省（周写入花费）</th><th>代价</th></tr></thead>
+      <tbody>
+        <tr><td>冻结 tools 声明，40 个按需工具用 defer_loading（93 token vs 18,039 token 全量声明）</td><td>~11%</td><td>首次请求某按需工具时多一轮模型调用</td></tr>
+        <tr><td>偏好改动 24h 内以 tail note 送达</td><td>~2.4%</td><td>编辑出现在 prompt 末尾而非 system 头部</td></tr>
+        <tr><td>memory digest 目录 24h 内保持常量（测试周消除全部 10 次中途重渲染）</td><td>~1.3%</td><td>条目计数最多滞后 24h</td></tr>
+        <tr><td>定时任务共享 affinity hint，一小时内复现则升 1h TTL（热启动 8 → 1,043 / 1,419）</td><td>~9%（扣掉 2× 写费）</td><td>一小时内不复现的运行白付 2.0× 写费</td></tr>
+        <tr><td>关闭 keep-alive pings</td><td>消除 6.5× 净亏损</td><td>空闲 &gt;5min 会冷重写</td></tr>
+      </tbody>
+    </table>
+    <p>
+      两个直觉策略反而在亏钱：<strong>keep-alive ping</strong> 14 天发了 1,901 次，ping token 花费是它省下的重写的 6.5 倍——因为 1,107 次长工具等待里有 970 次本来就在 240–300 秒结束，ping 需要卡在约 240 秒触发几乎全是浪费；即便有完美预知也只省 5%。<strong>交互线程全程 1h TTL</strong> 让每周写花费 +31%（第一次过期后才升 1h 也 +20%）：2.0× vs 1.25× 的写费意味着被写 token 必须以 5–60 分钟间隔重读至少 0.65 次才回本，而交互线程平均只有 0.20 次。
+    </p>
+
+    <h2>可观测性与真实实验</h2>
+    <p>
+      论文上线了两个视图：<strong>Cache Bill</strong> 以 Frame 标识和 caller 分类展示「可避免重写占比」而非命中率——7 天生产切片（token 命中率 91.5%）里识别出 37% 的写花费是可避免重写；<strong>Thread X-Ray</strong> 展示某 session 最近 40 次调用的读/写堆叠与重置标记，定位到 308k token 冷启动、276k token 工具表变更、262k token 系统块变更以及两次 compaction（205k / 188k token），同时显示这个 262k 的系统块变更只占全工作区周写花费的 0.3%，不值得专门修。
+    </p>
+    <table>
+      <thead><tr><th>实验（每臂 5–6 个新线程）</th><th>对照</th><th>Frame</th></tr></thead>
+      <tbody>
+        <tr><td>首调缓存命中 token 占比（12 线程，间隔约 1 分钟）</td><td>16.3%</td><td><strong>72.9%</strong></td></tr>
+        <tr><td>首调相对输入成本（读按 0.05×）</td><td>1.00×</td><td><strong>0.39×（−61%）</strong></td></tr>
+        <tr><td>线程间隔 7.1–15.0 分钟，首调成本 vs 固定 5m</td><td>82,239 基准单位</td><td><strong>60,083（−27%，auto）</strong></td></tr>
+        <tr><td>pin 3 个文件后每轮模型调用数</td><td>2.0</td><td><strong>1.0</strong></td></tr>
+        <tr><td>pin 3 个文件后整轮成本 / 墙钟</td><td>28,185 单位 / 17.8s</td><td><strong>16,936（−40%）/ 12.6s（−29%）</strong></td></tr>
+      </tbody>
+    </table>
+    <p>
+      注意口径：首调 −61% 是按 0.05× 读价算的；论文也给出 0.10× 读价下是 −58%。auto 的回本点在第 3 个线程：第 1 个线程冷写，第 2 个线程（12.6 分钟后）以 2.0× 写费升级到 1h 缓存，累计成本一度比 5m 高 25%，第 3、4 个线程各读走 56,604 Frame token 后累计反超 10%、27%。
+    </p>
+
+    <h2>Box：把论文表格里的成本算术跑一遍</h2>
+    <pre><code># 成本单位：base input token equivalents，读 0.10/0.05，写 1.25，未缓存 1.0
+off = (read=58,127, write=295,691, uncached=2,420)
+on  = (read=283,020, write=101,390, uncached=3,910)
+read 0.10: off=377,846  on=158,950  ratio=0.4207 → 省 57.9%
+read 0.05: off=374,940  on=144,798  ratio=0.3862 → 省 61.4%
+
+全量写占比：3.02*1.25 / (29.35*0.10 + 3.02*1.25 + 0.28) = 54.01%
+          3.02*1.25 / (29.35*0.05 + 3.02*1.25 + 0.28) = 68.36%
+
+热重写 59 + 增量 14 + 冷启动 12 + 人工空闲 11 + 工具空闲 4 = 100
+pin 文件回本：11,300 / (4,962 * 0.10) = 22.8 ≈ 23 次热调用</code></pre>
+    <p>
+      这些数字与论文表格的 54.0% / 68.4% / −58% / −61% / 23 次逐项对齐（0.05× 那格是 68.36% 四舍五入到 68.4%）。脚本为纯 Python，固定种子 20261218，无三方依赖；这只是算术复算，不是对生产系统的重测。
+    </p>
+
+    <h2>边界与我会怎么用</h2>
+    <ul>
+      <li><strong>单工作区、单开发者。</strong>206,753 次调用来自一个人的生产工作区，frame 实验只在 34 个新线程上做；跨团队、跨 provider 的价格与 replica 调度行为未必一样。</li>
+      <li><strong>只实现了 project scope。</strong>论文按 3,521 次 session 首调把 caller 分成定时任务（2,763，占首调写入 74.3%）、交互根线程、角色子 agent 等，并提出 job / role / fork 等六种 scope，但实测只做了 project。</li>
+      <li><strong>auto 依赖进程内状态。</strong>「一小时内被服务过」的追踪是 process-local，harness 重启就退回 5m 冷周期；这在生产部署里是个真实的退化路径。</li>
+      <li><strong>和 Harness 优化的主流方向互补。</strong><a href="daily-2026-12-16-harness-endless-harness.html">Endless-Harness</a>、<a href="daily-2026-10-30-harness-spine.html">Spine</a> 都在优化「上下文里放什么」，Frames 优化的是「同一份上下文怎么在字节层面保持不变」；两者应同时进入 harness 设计审查。</li>
+    </ul>
+
+    <h2>参考链接</h2>
+    <ul>
+      <li><a href="https://arxiv.org/abs/2612.25352" target="_blank" rel="noopener">arXiv:2612.25352 · Frames: The Prompt Cache as a Third Category of Agent Context, Beside Memory and Skills（Dai &amp; Liu，Google）</a></li>
+      <li><a href="https://arxiv.org/abs/2310.08560" target="_blank" rel="noopener">arXiv:2310.08560 · MemGPT</a> · <a href="https://arxiv.org/abs/2305.16291" target="_blank" rel="noopener">arXiv:2305.16291 · Voyager</a> · <a href="https://arxiv.org/abs/2304.03442" target="_blank" rel="noopener">arXiv:2304.03442 · Generative Agents</a></li>
+      <li>站内：<a href="daily-2026-09-01-kv-cache.html">KV cache 基础</a> · <a href="daily-2026-10-22-harness-cache-engineering.html">Cache Engineering</a> · <a href="daily-2026-09-07-harness-compaction.html">Context Compaction</a> · <a href="daily-2026-12-01-harness-model-driven-context.html">模型自管上下文</a></li>
+    </ul>
+  </article>
+
+  <footer>
+    <p>© 2026 Xuanbo Guo · Built with ♥ and hosted on GitHub Pages</p>
+  </footer>
+
+  <script src="../assets/main.js"></script>
+</body>
+</html>

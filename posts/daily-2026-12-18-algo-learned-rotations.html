@@ -1,0 +1,157 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>学习笔记｜Learned Rotations：把激活旋到高精度坐标再压缩——11.46× payload 下 45/96 有效奖励组是原基 9 倍，Qwen2.5-Math-1.5B 62.3% 逼近未压缩 63.2%，20 Mbit/s 链路端到端 2.81× · Xuanbo Guo</title>
+  <link rel="stylesheet" href="../assets/style.css" />
+</head>
+<body>
+  <nav class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="../index.html">Xuanbo&nbsp;Guo</a>
+      <div class="nav-links">
+        <a href="../index.html#blog">Blog</a>
+        <button id="theme-toggle" aria-label="切换主题">◐</button>
+      </div>
+    </div>
+  </nav>
+
+  <article class="post-body">
+    <a class="back-link" href="../index.html#blog">← 返回博客列表</a>
+    <h1>学习笔记｜Learned Rotations：把激活旋到高精度坐标再压缩——11.46× payload 下 45/96 有效奖励组是原基 9 倍，Qwen2.5-Math-1.5B 62.3% 逼近未压缩 63.2%，20 Mbit/s 链路端到端 2.81×</h1>
+    <p class="post-meta">2026-12-18 · 收藏夹：算法 / Infra · 学习笔记<br />
+      来源：Paul Janson、Eugene Belilovsky（Concordia University + Mila – Quebec AI Institute，Canada）· <em>Learned Rotations for Low-Bandwidth Pipeline-Parallel GRPO</em>（<a href="https://arxiv.org/abs/2612.25732" target="_blank" rel="noopener">arXiv:2612.25732</a>，v1 2026-12-16，cs.LG；HTML 全文核对机构、公式与表 1–5）。
+      数字取自论文摘要与正文表格：摘要写 62.4% / 21.2% / 63.0%，表 1 的三 seed 均值为 62.3±0.4 / 21.2±3.0 / 63.2±0.4，正文另给五 seed 差 0.66 pp；下文逐处标明口径。
+      「box 小验证」为本文纯 Python 复算 payload、压缩比与玩具旋转搜索，非论文实测。
+      交叉：
+      <a href="daily-2026-10-30-algo-pipeline-parallel.html">流水线并行</a>、
+      <a href="daily-2026-12-14-algo-pipetempo.html">PipeTempo</a>、
+      <a href="daily-2026-09-16-algo-grpo.html">GRPO</a>、
+      <a href="daily-2026-12-07-frontline-grpo-critical-batch-size.html">GRPO 临界 batch</a>、
+      <a href="daily-2026-10-22-algo-mixed-precision.html">混合精度</a>、
+      <a href="daily-2026-10-23-algo-zero.html">ZeRO</a>。</p>
+
+    <h2>问题：在线 RL 不能像监督训练那样猛压通信</h2>
+    <p>
+      流水线并行把模型切成 P 个 stage，boundary 上每个 token 要传中间激活 <code>hℓ ∈ Rᵈ</code>，反向再传梯度 <code>gℓ ∈ Rᵈ</code>；bf16 下每向量 16d bits。低带宽网络（论文系统实验用 20 Mbit/s、50ms 单向延迟）里，这个 payload 直接决定 rollout 和训练的前反向时间。
+    </p>
+    <p>
+      监督训练里激进量化常常还能收敛；<strong>在线 RL 不行</strong>，因为训练数据由当前策略自己 rollout 出来。压缩一旦让 rollout 质量下降，奖励方差同时塌掉，GRPO 的优势 <code>Aᵢ=(rᵢ−r̄)/(sᵣ+ε)</code> 里几乎全是零组，策略就学不动了。论文观察到的正是这个链条：hybrid quantization 在中等压缩比还能保住学习，越激进则 rollout 变差、reward variation 大幅缩水。
+    </p>
+
+    <h2>算法：rotate → 混合量化 → inverse rotate</h2>
+    <h3>① 固定正交基 + top-K int8 + 1-bit remainder</h3>
+    <p>
+      每个 boundary 学一个固定正交矩阵 <code>QᵀQ=I</code>，在压缩前把向量旋到新坐标，解码后旋回：
+    </p>
+    <pre><code>ĥ = C(h Q) Qᵀ        ĝ = C(g Q) Qᵀ      # C = encode + decode，Q 在 GRPO 期间冻结
+
+C 的细节（主设置 d=1536, K=32, B=1）：
+  S = TopK(hQ, 32)          → int8，共享 abs-max scale，传 32 个值 + 32 个 index
+  R = 其余 1504 个坐标      → 1-bit uniform quantizer（带 clipping）+ 自己的 scale
+
+  b_codec = K(8 + ceil(log2 d)) + B(d−K) + 32
+          = 32(8+11) + 1·1504 + 32 = 2,144 bits = 268 bytes
+  compression = 16d / b_codec = 24,576 / 2,144 = 11.46×</code></pre>
+    <p>
+      为什么是「旋转」而不是直接量化原坐标？hybrid codec 按<strong>坐标幅值</strong>分配精度，所以效果取决于激活在哪组基下表达。正交旋转本身不改变范数（<code>hQQᵀ=h</code>），不改模型结构、权重与 payload 大小，却能把能量集中到会被 int8 保护的那 32 个坐标里。
+    </p>
+
+    <h3>② 两阶段拟合：先聚能量，再保预测</h3>
+    <p>
+      第一阶段是<strong>正交字典学习</strong>。取 N 个单位归一化校准激活 <code>H ∈ R^(N×d)</code>，最大化 top-K 受保护能量比例
+      <code>ρ_K(h,Q)=‖TopK(hQ)‖²/‖h‖²</code>，等价于约束优化 <code>min_{Q,S}‖HQ−S‖_F²</code>，其中 <code>QᵀQ=I</code>、<code>‖sᵢ‖₀≤K</code>。解法是交替：对 <code>HQ</code> 逐行 top-K 阈值得到 S；固定 S 后做正交 Procrustes 更新——对 <code>HᵀS=UΣVᵀ</code> 做 SVD，取 <code>Q=UVᵀ</code>。identity 与 PCA 两种初始化都跑，留 protected energy 更高的那个。
+    </p>
+    <p>
+      第二阶段是<strong>预测感知细化</strong>。只保能量不等于保住策略行为：下游模型对同等大小的扰动敏感度不同。论文用 top-K 重建代理 <code>ĥ_Q=TopK(hQ)Qᵀ</code>，在 256 条未压缩 base 模型 rollout（MATH 训练 prompt）上优化 clean 与 surrogate 的下一 token 分布 KL：<code>L_fit(Q)=mean_u D_KL(p₀,u ‖ p_Q,u)</code>。231 条用于拟合、25 条用于 checkpoint 选择；为保持正交性参数化为 <code>Q=Q₀ exp(A−Aᵀ)</code>， Adam 学习率 2e−5、300 步。最终 Q 在 GRPO 全程冻结，forward 的 codec 反向用 identity straight-through。
+    </p>
+    <p>
+      这个两阶段拆解很值得记：<strong>重建误差最小 ≠ 任务行为保持</strong>。论文附录里 PCA 把相对平方重建误差从 22.27% 降到 19.03%，却把下一 token KL 从 0.523 抬到 0.661；而预测感知细化在重建误差只从 11.75% 变到 11.98% 的情况下，把 KL 从 0.254 压到 0.197。
+    </p>
+
+    <h3>③ 为什么看「有效奖励组」而不是只看准确率</h3>
+    <p>
+      GRPO 一组 8 个回答，如果奖励全对或全错，优势就是 0，这一组对策略更新没有信息。论文用「mixed-reward groups」数衡量压缩是否还留得住学习信号：3 个 seed × 32 prompts = 96 组。在 11.46× 下，学出来的基在第一次策略更新前有 <strong>45/96</strong> 组有效，identity 与随机正交基各 <strong>5/96</strong>，未压缩 GRPO 是 <strong>63/96</strong>。45/5 正好 9×——这就是摘要「nine times as many informative reward groups」的来源。它比最终准确率更早暴露问题：原基在极端压缩下先把梯度信号弄没了，再谈收敛已经晚了。
+    </p>
+
+    <h2>实验：压缩比、精度与系统时间</h2>
+    <p>
+      主模型 Qwen2.5-Math-1.5B（<a href="https://arxiv.org/abs/2409.12122" target="_blank" rel="noopener">Qwen2.5-Math 技术报告</a>），切成 4 个 pipeline stage（cut 在 layer 7/14/21）；300 GRPO 步，每步 32 prompts × 8 responses，温度 1、1024 token 上限，评测 MATH-500 avg@8。表 1（%，三 seed 均值 ± 样本标准差）：
+    </p>
+    <table>
+      <thead><tr><th>压缩比 (K,B)</th><th>bits/token</th><th>Learned</th><th>Identity</th><th>Random</th></tr></thead>
+      <tbody>
+        <tr><td>3.82× (112,3)</td><td>6,432</td><td>63.1±0.6</td><td>63.2±0.2</td><td>63.3±0.4</td></tr>
+        <tr><td>4.91× (112,2)</td><td>5,008</td><td>63.0±0.3</td><td>63.4±0.4</td><td>—</td></tr>
+        <tr><td>6.86× (112,1)</td><td>3,584</td><td>63.9±0.3</td><td>62.3±0.2</td><td>—</td></tr>
+        <tr><td>9.04× (64,1)</td><td>2,720</td><td>63.3±0.1</td><td>—</td><td>—</td></tr>
+        <tr><td><strong>11.46× (32,1)</strong></td><td>2,144</td><td><strong>62.3±0.4</strong></td><td><strong>21.2±3.0</strong></td><td><strong>22.1±2.4</strong></td></tr>
+      </tbody>
+    </table>
+    <p>
+      未压缩 GRPO 是 63.2±0.4，base checkpoint 22.2——在 11.46× 下，原基训练后基本回到「没训练」水平（21.2 甚至低于 base 的 22.2），学出来的基只差 0.9 pp。摘要的 62.4% / 21.2% / 63.0% 是另一口径的概括；正文五 seed 给出的说法是「平均只落后未压缩 0.66 pp」。表 2 的跨任务结果同样显示压缩并不必然等比例伤能力：11.46× 下 learned 的 greedy MATH-500 67.7（clean 68.4）、GSM8K 74.6（75.7）、MBPP 38.5（39.3），但 AMC23 greedy 50.0 vs 55.0（−5.0 pp）、HumanEval 30.5 vs 35.0（−4.5 pp），AIME24 greedy 反而 12.2 vs 8.9（+3.3 pp）。
+    </p>
+    <p>
+      拟合目标的消融（表 3，11.46× 离线 rollout）：dictionary learning 7.0% / KL 0.1998；top-K surrogate refinement <strong>14.6% / KL 0.1797</strong>；direct hybrid refinement 12.6% / KL 0.1879。代理目标既比只做字典学习好，也比直接把量化器塞进计算图好。系统侧（表 4，四进程共享一张 L40S，模拟对称无损 20 Mbit/s + 50ms 延迟）：
+    </p>
+    <table>
+      <thead><tr><th>配置</th><th>Generation (s)</th><th>Fwd.+bwd. (s)</th><th>Total (s)</th><th>Speedup</th><th>MB/cut</th></tr></thead>
+      <tbody>
+        <tr><td>11.46× Clean</td><td>314.3</td><td>207.5</td><td>521.8</td><td>1.00×</td><td>1315.9</td></tr>
+        <tr><td>11.46× Rollout only</td><td>156.6</td><td>207.5</td><td>364.1</td><td>1.43×</td><td>689.2</td></tr>
+        <tr><td><strong>11.46× Full compression</strong></td><td><strong>156.6</strong></td><td><strong>29.1</strong></td><td><strong>185.7</strong></td><td><strong>2.81×</strong></td><td><strong>114.8</strong></td></tr>
+      </tbody>
+    </table>
+
+    <h2>Box：payload 公式与一个玩具正交字典学习</h2>
+    <pre><code># payload / 压缩比（精确整数算术）
+d=1536, K=32, B=1 → bits = 32*(8+ceil(log2 1536)) + 1504 + 32 = 2,144
+compression = 16*1536/2144 = 11.4627×
+有效奖励组 45/5 = 9.0×；learned 62.3 − clean 63.2 = −0.9 pp
+identity 21.2 − 63.2 = −42.0 pp；wall 521.8/185.7 = 2.810×
+
+# 玩具版「两阶段」里的第一阶段（seed 20261218，纯 Python，无 numpy）
+# 256 个 8 维合成向量，ρ_2 = top-2 能量占比；对所有坐标对做 Givens 旋转角度网格搜索
+identity ρ_2 = 0.8601  →  learned ρ_2 = 0.9539（4 轮 sweep 后收敛）
+说明：这是本文自写的能量集中演示，维度和数据都不是论文设置，不代表论文结果。</code></pre>
+    <p>
+      玩具实验想验证的只是那个机制：在不改范数、不改架构的前提下，正交坐标变换确实能把更多能量赶到 top-K 坐标里；论文里更严谨的版本是交替 top-K + Procrustes，再由 next-token KL 细化。表格算术则逐项复现了论文的 11.46×、9×、−0.9 pp、2.81×。
+    </p>
+
+    <details>
+      <summary>1. 为什么 |QᵀQ=I| 的旋转不会改变模型输出，却能改变量化损失？</summary>
+      <p>因为解码端会旋回来：<code>ĥ=C(hQ)Qᵀ</code>，在 C 为恒等时 <code>hQQᵀ=h</code>，模型看到的还是原来的 h。变的只是「哪些坐标被 int8 高精度保护、哪些被 1-bit 粗糙表示」——旋转把大幅值成分挪进 top-K 支撑集，等价于按 token 自适应地选子空间，而 PCA 选的是固定子空间。代价是 Q 必须对每个 cut、每个 K 单独拟合，并在 GRPO 前定死；否则 rollout 与更新用不同编码会让训练数据口径漂移。</p>
+    </details>
+    <details>
+      <summary>2. 为什么中等压缩下 identity 基也够用，只有 11.46× 才崩？</summary>
+      <p>表 1 里 3.82×–6.86× 时 K=112，被 int8 保护的坐标足够多，原坐标本身也留存了大部分能量，所以 identity、learned 甚至 random 都在 62–63% 附近。到 11.46× 时 K 只剩 32、remainder 仅 1 bit，原基下预训练模型采样 MATH-500 从 20.2% 跌到 2.8%，有效奖励组从 63 掉到 5；策略分不清好坏回答，300 步后只能回到 base 水平。学出来的基把能量集中到 32 个受保护坐标，才把信号保住。</p>
+    </details>
+    <details>
+      <summary>3. 2.81× 的墙钟加速能直接搬到真实多机训练吗？</summary>
+      <p>不能。表 4 是四个 pipeline 进程共享一张 L40S，用 receiver-side emulation 模拟 20 Mbit/s 无损链路，工作负载是 32 prompts × 8 条 600-token completion；计时包含生成、前后向、打包与传输，不含奖励计算和优化器更新。真实多机还有链路拥塞、丢包、跨节点 affinity、通信库实现差异。论文自己的 packed 实验（step 50）也显示「通过 codec 直接评测」比去掉 codec 评测差很多（greedy 47.8 vs 61.8），说明代理评测与真实端到端仍要分开看。</p>
+    </details>
+
+    <h2>边界与我的判断</h2>
+    <ul>
+      <li><strong>规模较小。</strong>主实验是 1.5B + 4 stage，0.5B 消融在 3.9× 下 32.4% vs clean 32.0%；72B 级别、跨节点真实带宽下是否保持 11.46× 的优势没有验证。</li>
+      <li><strong>只压 activation 与 activation gradient。</strong>权重同步、优化器状态不在本文范围；生产 RL 系统里这些往往也是瓶颈（参见 <a href="daily-2026-10-23-algo-zero.html">ZeRO</a> 与本站流水线并行笔记）。</li>
+      <li><strong>校准成本要摊薄。</strong>256 条 rollout、300 步 KL 细化、每个 cut 每个 K 各拟合一次——如果 RL 任务频繁换模型或换拓扑，这笔离线成本会吃掉通信省下的时间。</li>
+      <li><strong>思路可迁移。</strong>「先看梯度信号是否存在，再看最终指标」的诊断顺序，与 <a href="daily-2026-12-07-frontline-grpo-critical-batch-size.html">GRPO 临界 batch</a> 的噪声分解是同一种工程直觉：RL 训练崩之前，往往先表现为有效 advantage 组数塌缩。</li>
+    </ul>
+
+    <h2>参考链接</h2>
+    <ul>
+      <li><a href="https://arxiv.org/abs/2612.25732" target="_blank" rel="noopener">arXiv:2612.25732 · Learned Rotations for Low-Bandwidth Pipeline-Parallel GRPO（Janson &amp; Belilovsky，Concordia University / Mila）</a></li>
+      <li><a href="https://arxiv.org/abs/2402.03300" target="_blank" rel="noopener">arXiv:2402.03300 · DeepSeekMath / GRPO</a> · <a href="https://arxiv.org/abs/2409.12122" target="_blank" rel="noopener">arXiv:2409.12122 · Qwen2.5-Math 技术报告</a></li>
+      <li>站内：<a href="daily-2026-10-30-algo-pipeline-parallel.html">流水线并行</a> · <a href="daily-2026-12-14-algo-pipetempo.html">PipeTempo</a> · <a href="daily-2026-09-16-algo-grpo.html">GRPO</a> · <a href="daily-2026-10-22-algo-mixed-precision.html">混合精度</a></li>
+    </ul>
+  </article>
+
+  <footer>
+    <p>© 2026 Xuanbo Guo · Built with ♥ and hosted on GitHub Pages</p>
+  </footer>
+
+  <script src="../assets/main.js"></script>
+</body>
+</html>
