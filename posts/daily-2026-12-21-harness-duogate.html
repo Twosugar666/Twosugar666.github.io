@@ -1,0 +1,186 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>学习笔记｜DuoGate：agent「报告成功」不等于「执行成功」——动作闸门 + 上下文准入双分支，把纠错反馈筛进 playbook：AppWorld 任务完成率 60.7%→69.2%、场景完成率 41.7%→54.2% · Xuanbo Guo</title>
+  <link rel="stylesheet" href="../assets/style.css" />
+</head>
+<body>
+  <nav class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="../index.html">Xuanbo&nbsp;Guo</a>
+      <div class="nav-links">
+        <a href="../index.html#blog">Blog</a>
+        <button id="theme-toggle" aria-label="切换主题">◐</button>
+      </div>
+    </div>
+  </nav>
+
+  <article class="post-body">
+    <a class="back-link" href="../index.html#blog">← 返回博客列表</a>
+    <h1>学习笔记｜DuoGate：agent「报告成功」不等于「执行成功」——动作闸门 + 上下文准入双分支，把纠错反馈筛进 playbook：AppWorld 任务完成率 60.7%→69.2%、场景完成率 41.7%→54.2%</h1>
+    <p class="post-meta">2026-12-21 · 收藏夹：Harness / Agent · 学习笔记<br />
+      来源：Han Guo（UC San Diego / AIBuildAI，共同一作）、Mingshi Chen（AIBuildAI）、Pengtao Xie（UC San Diego / AIBuildAI）· <em>DuoGate: Action and Context Control for Reliable Language Agents</em>（<a href="https://arxiv.org/abs/2612.29806" target="_blank" rel="noopener">arXiv:2612.29806</a>，cs.AI / cs.CL / cs.LG，v1 2026-12-18，双盲评审稿）。
+      基准：AppWorld、<a href="https://arxiv.org/abs/2407.18901" target="_blank" rel="noopener">τ²-Bench</a>、Terminal-Bench 2，主模型 MiniMax M2.7 / M3，每项 3 次运行取均值 ± 样本标准差；数字均论文自报，「box 小验证」为本文对论文表格的算术复核（非论文实测）。
+      交叉：
+      <a href="daily-2026-12-17-harness-anchoropt.html">AnchorOpt 运行时锚点</a>、
+      <a href="daily-2026-12-14-harness-assay.html">ASSAY 分叉测试</a>、
+      <a href="daily-2026-12-10-harness-evoskillqa.html">EvoSkillQA 技能准入</a>、
+      <a href="daily-2026-12-02-harness-model-or-scaffold.html">Model or Scaffold</a>、
+      <a href="daily-2026-10-30-harness-spine.html">Spine 子任务树</a>、
+      <a href="daily-2026-12-18-harness-frames-prompt-cache.html">Frames prompt cache</a>。</p>
+
+    <h2>一句话结论</h2>
+    <p>
+      Agent 常「嘴上说成功、手上没做事」；运行时检查抓到这些失败后给出的纠错理由，是一种比最终成败更丰富的学习信号。DuoGate 的核心主张是：<strong>「要不要干预」和「要不要把这次教训记住」是两个独立决策</strong>。它把动作控制（检查 + 恢复）与上下文适配（反思 + 策展 + 准入）拆成两条分支，中间用一道准入闸门隔开——干预不等于留痕。在 AppWorld 上把任务完成率从 60.7% 抬到 69.2%、场景完成率 41.7%→54.2%，且增益来自两支协同而非简单叠加。
+    </p>
+
+    <h2>问题：成功宣称与执行之间的缝</h2>
+    <p>
+      论文开篇指出一个熟悉的现象：LLM agent 可以报告任务完成，却根本没执行任务所需动作。运行时检查（runtime checks）能纠正这类失败，而纠错时给出的解释——「哪一步没做、为什么不对」——本身是额外的学习信号。问题随之变成两个：
+    </p>
+    <ul>
+      <li><strong>什么时候这次交互值得学</strong>：不是每次被纠正都该写进长期指引；有些是偶发抖动，有些才是可复用教训。</li>
+      <li><strong>该保留哪条教训</strong>：把纠错理由直接塞进 prompt，容易把一次性干预固化成错误规则，反而污染后续行为。</li>
+    </ul>
+    <p>
+      现有工作往往只做一侧：或做动作层的检查与护栏（如 AgentTrust、AgentLTL，见 <a href="https://arxiv.org/abs/2605.04785" target="_blank" rel="noopener">arXiv:2605.04785</a>、<a href="https://arxiv.org/abs/2607.02599" target="_blank" rel="noopener">arXiv:2607.02599</a>），或做上下文层的经验沉淀（reflexion / playbook 类）。DuoGate 把两侧连起来，并明确<strong>「动作分支产出纠错理由 → 上下文分支决定是否学 → 准入再筛一遍」</strong>的信号链。
+    </p>
+
+    <h2>机制：两条分支 + 一道准入闸门</h2>
+    <h3>① 动作分支（Action）：检查、定向恢复、保留纠错理由</h3>
+    <p>
+      对 agent 提出的动作，按可用证据做检查；发现缺口后把恢复导向被检出的缺口，而不是笼统地「再试一次」；同时把纠错反馈完整保留下来，供学习分支使用。不同接口的检查对象不同（论文 Table 4）：
+    </p>
+    <table>
+      <thead><tr><th>接口</th><th>动作评估对象</th><th>恢复反馈</th></tr></thead>
+      <tbody>
+        <tr><td>AppWorld</td><td>解析出的 API 调用、任务与对话上下文</td><td>替换掉的 API 调用或纠错指令</td></tr>
+        <tr><td>τ²-Bench</td><td>带类型的 tool 调用、用户意图、对话状态</td><td>纠正后的 tool 调用或回复</td></tr>
+        <tr><td>Terminal-Bench 2</td><td>命令与输出历史、程序状态</td><td>「继续」或「验证」类反馈</td></tr>
+      </tbody>
+    </table>
+    <h3>② 上下文分支（Context）：何时学、学什么</h3>
+    <p>
+      用最终结果与执行信号共同决定一次交互是否触发更新；触发后由 reflection + curation 工作流从交互与纠错理由中提炼候选指引。关键设计是<strong>额外的准入检查（admission checks）</strong>：候选指引先过闸，才进入供后续 prompt 使用的 playbook——所以「这次干预了」不等于「这条教训留下了」。论文给出的执行信号调整项（Table 6）是量化的：
+    </p>
+    <table>
+      <thead><tr><th>检出的条件</th><th>更新资格调整</th><th>检出的条件</th><th>更新资格调整</th></tr></thead>
+      <tbody>
+        <tr><td>重复命令</td><td>−0.20</td><td>上下文压力</td><td>−0.15</td></tr>
+        <tr><td>当前失败</td><td>−0.20</td><td>接近时间预算</td><td>−0.15</td></tr>
+        <tr><td>重复观测</td><td>−0.15</td><td>无完成就请求结束</td><td>−0.20</td></tr>
+        <tr><td>空提案且未完成</td><td>−0.15</td><td>最近的正面验证</td><td>+0.10</td></tr>
+      </tbody>
+    </table>
+    <p>
+      注意「当前失败 −0.20」与「最近正面验证 +0.10」并存：失败本身降低「此刻适合学习」的资格，但正面验证又加分——这体现论文的一个判断，即<strong>学习时机与成败不是简单同向</strong>。这与 <a href="daily-2026-12-10-harness-evoskillqa.html">EvoSkillQA</a> 的「失败提案 + 回归准入」和 <a href="daily-2026-12-17-harness-anchoropt.html">AnchorOpt</a> 的「Δ_train&gt;0 且 Δ_dev≥0 顺序准入」一样，都是把「改了什么」和「该不该留」分开判断。
+    </p>
+
+    <h3>③ 两分支如何协作</h3>
+    <pre><code>动作分支                          上下文分支
+--------                          ----------
+检查提案 vs 证据                   结果 + 执行信号 → 更新资格评分
+  ↓ 发现缺口                         ↓ 触发更新
+定向恢复（改对了什么）              reflection + curation → 候选指引
+  ↓ 保留纠错理由 ──────────────→   准入检查 → playbook → 后续 prompt
+（本次干预）                       （是否留下教训）
+
+不变式：干预 ≠ 留痕。一次纠错可以只修当前动作，不写进长期记忆。</code></pre>
+
+    <h2>实验：三个基准的主结果</h2>
+    <p><strong>τ²-Bench（MiniMax M2.7，3 次运行，论文 Table 1）</strong>——四领域成功率与记录 token：</p>
+    <table>
+      <thead><tr><th>方法</th><th>Airline</th><th>Retail</th><th>Telecom</th><th>Banking</th><th>输入 token (M)</th></tr></thead>
+      <tbody>
+        <tr><td>Base agent</td><td>72.67</td><td>72.51</td><td>92.11</td><td>10.65</td><td>88.84</td></tr>
+        <tr><td>ACE</td><td>80.67</td><td>75.15</td><td>93.27</td><td>5.84</td><td>94.49</td></tr>
+        <tr><td>DuoGate-Action</td><td>76.67</td><td>76.61</td><td>95.32</td><td>6.53</td><td>69.92</td></tr>
+        <tr><td>DuoGate-Context</td><td>74.00</td><td>78.07</td><td>94.74</td><td>8.25</td><td>105.31</td></tr>
+        <tr><td><strong>DuoGate</strong></td><td><strong>81.33</strong></td><td><strong>78.36</strong></td><td><strong>95.91</strong></td><td><strong>12.37</strong></td><td>86.23</td></tr>
+      </tbody>
+    </table>
+    <p>
+      单支各有偏好：Action 支输入 token 最低（69.92M，靠强干预少说话），Context 支在 Retail 上最好但输入 token 最高（105.31M）；完整 DuoGate 在四个领域全部最高，且输入 token（86.23M）明显低于纯上下文支——<strong>动作层的干预本身省掉了上下文层反复试错</strong>。Banking 是难项，DuoGate 12.37% 相对 Base 10.65% 只高 1.72 pp，但相对 ACE 的 5.84% 高 6.53 pp。
+    </p>
+    <p><strong>Terminal-Bench 2（MiniMax M2.7，论文 Table 2）</strong>：DuoGate 成功率 <strong>50.19%</strong>，高于 mini-SWE-agent v2 的 46.82%、ACE 的 47.57%，输入 token 88.46M 为主要方法里较低者。<strong>AppWorld（MiniMax M2.7，摘要口径）</strong>：任务完成率 60.7%→<strong>69.2%</strong>（+8.5 pp），场景完成率 41.7%→<strong>54.2%</strong>（+12.5 pp）。
+    </p>
+
+    <h2>消融：选择 + 准入都要开</h2>
+    <p>论文 Table 3 在 AppWorld 上拆开「更新选择（Always / Selective）」与「准入（Minimal / Full）」：</p>
+    <table>
+      <thead><tr><th>选择 + 准入</th><th>Task</th><th>Scenario</th><th>输入 (M)</th></tr></thead>
+      <tbody>
+        <tr><td>Always + Minimal</td><td>67.26</td><td>44.05</td><td>53.76</td></tr>
+        <tr><td>Selective + Minimal</td><td>68.07</td><td>47.62</td><td>52.99</td></tr>
+        <tr><td>Always + Full</td><td>68.07</td><td>50.60</td><td>53.01</td></tr>
+        <tr><td><strong>Selective + Full</strong></td><td><strong>69.26</strong></td><td><strong>54.17</strong></td><td><strong>51.93</strong></td></tr>
+      </tbody>
+    </table>
+    <p>
+      两个开关各自带来增益且可叠加：场景完成率从 44.05%（全开写、最小准入）一路升到 54.17%（选择性 + 完整准入），同时输入 token 反而从 53.76M 降到 51.93M——<strong>「少写但写对」比「多写」更省更准</strong>。这正是 DuoGate 与朴素 reflexion 的分界：不是把每次纠错都沉淀，而是筛过再留。
+    </p>
+
+    <h2>box 小验证（对论文表格的算术复核）</h2>
+    <pre><code># 用 Python 复算论文表格中的量与差（非论文实测）
+Table3 四配置 Task/Scenario：67.26/44.05, 68.07/47.62, 68.07/50.60, 69.26/54.17
+Selective+Full − Always+Minimal：Task +2.00pp，Scenario +10.12pp
+摘要 AppWorld：Task 60.7→69.2 = +8.5pp；Scenario 41.7→54.2 = +12.5pp
+τ²-Bench Banking：DuoGate 12.37 − Base 10.65 = +1.72pp；− ACE 5.84 = +6.53pp
+τ²-Bench 输入：Context 支 105.31M → 完整 86.23M = 少 (105.31−86.23)/105.31 = 18.1%</code></pre>
+    <p>
+      复核结论：消融里「选择」主要抬任务级完成率、「准入」主要抬场景级一致性（Scenario 从 44.05→50.60 的大头来自 Full 准入），两者叠加才拿到最好结果且 token 最少。需要注意摘要的 60.7→69.2 与 Table 3 的 67.26→69.26 是<strong>不同口径</strong>（前者基线是自适应上下文基线、后者是消融内部配置），不可混引。
+    </p>
+
+    <h2>实践建议</h2>
+    <ul>
+      <li><strong>把「干预」和「记忆」解耦</strong>：在自己的 harness 里，运行时检查触发的修复只作用于当前轨迹；是否写入长期指引另走一条带准入的检查。否则一次偶然纠错会固化成错误规则。这是 DuoGate 相对 <a href="daily-2026-10-30-harness-spine.html">Spine</a>「Close 时提交结果」更谨慎的一步。</li>
+      <li><strong>纠错理由比成败标签更值钱</strong>：保留「哪里不对、如何修」的理由作为学习信号，而不是只用 0/1 奖励。这与 <a href="daily-2026-12-14-harness-assay.html">ASSAY</a> 在 agent 失败处做配对测试、<a href="daily-2026-12-02-harness-model-or-scaffold.html">Model or Scaffold</a> 用归因分辨能力与脚手架，是同一类「拆开信号再学习」的思路。</li>
+      <li><strong>准入要有量化门槛</strong>：论文用重复命令 / 空提案 / 接近预算等负项与正面验证正项打分，比「LLM 自己觉得该记」稳。落地时可直接把这些条件做成规则，再让模型裁决边界案例。</li>
+      <li><strong>注意成本口径</strong>：完整 DuoGate 并不比单支省所有开销——它在 τ²-Bench 的输入 token（86.23M）高于 Action 单支（69.92M）；增益来自正确性，不是省 token。评价 harness 时应同时报完成率与 token，见 <a href="daily-2026-12-18-harness-frames-prompt-cache.html">Frames</a> 对 prompt 成本的账本式分析。</li>
+      <li><strong>双盲稿的复现性</strong>：论文为双盲评审稿，未给代码链接；落地需自行实现检查器与 playbook 准入，注意它依赖接口层的可验证信号（解析 API 调用、typed tool 调用），在无结构日志的环境里收益会打折。</li>
+    </ul>
+
+    <h2>思考题</h2>
+    <details>
+      <summary>1. 为什么说「干预 ≠ 留痕」是 DuoGate 与朴素 reflexion 的关键差别？如果把每次纠错都写进 playbook 会怎样？</summary>
+      <p>朴素 reflexion 把每次失败后的反思都追加进上下文/记忆，风险是：(1) 偶发抖动或一次性环境错误被固化成规则，污染后续；(2) playbook 无限膨胀推高输入 token 与检索噪声；(3) 纠错理由可能只适用于当时的具体状态，泛化后反而误导。DuoGate 用更新资格评分 + 准入检查两步筛选，把「这次修好了」和「这条值得长期保留」分开，因此能在更少 token 下拿到更高完成率（Table 3：Selective+Full 输入 51.93M 最低、Scenario 54.17% 最高）。</p>
+    </details>
+    <details>
+      <summary>2. 为什么 Action 单支的输入 token 最低（69.92M）却不是完成率最高？两支各自补了什么？</summary>
+      <p>Action 支靠强干预把错误当场修掉，减少了后续反复试错，所以 token 低；但缺少上下文层的经验沉淀，同类错误会在不同任务/领域重复犯，完成率不及完整版。Context 支能沉淀教训，但自身不做动作层检查，容易「想对了、做错了」，需要更多往返，输入 token 最高（105.31M）。完整 DuoGate 用动作检查减少无效往返、用筛选过的 playbook 避免重复犯错，所以在四个领域都最高且 token 居中偏低（86.23M）——两支互补而非冗余。</p>
+    </details>
+    <details>
+      <summary>3. Table 3 里「选择」和「准入」各自贡献了什么？为什么场景完成率（Scenario）比任务完成率（Task）提升更明显？</summary>
+      <p>从 Always+Minimal 到 Selective+Minimal：Task +0.81、Scenario +3.57；到 Always+Full：Task +0.81、Scenario +6.55；两者都开则 Task +2.00、Scenario +10.12。可见「选择」和「准入」对 Task 的贡献都小（各约 0.8 pp），但对 Scenario 贡献大且可叠加。原因：Task 级只要求单个任务做对，一次成功干预就能翻转；Scenario 级要求一个场景内多个任务都满足，对「不重复犯错、不引入坏规则」更敏感——这正是准入闸门筛掉坏教训的用武之地。所以衡量上下文管理时，场景级/一致性指标比单任务成功率更能体现记忆质量。</p>
+    </details>
+    <details>
+      <summary>4. 论文的学习资格评分里「当前失败 −0.20」与「最近正面验证 +0.10」并存，看似矛盾。如何解释？</summary>
+      <p>两者衡量的是不同维度：前者说「此刻正处于失败状态，证据还在流动，马上 generalization  risky」，降低学习资格；后者说「最近已有一次正面验证，说明方向对、信号可靠」，提高资格。一个失败的交互如果紧接着有正面验证，净分为 −0.10，仍偏保守但比孤立失败（−0.20）更值得学。这体现设计哲学：学习时机不要在失败最混乱的瞬间，而要在有可靠信号（验证通过）时；上下文分支只在证据质量够时提炼规则，把不稳定的中间态留给动作分支去修。</p>
+    </details>
+
+    <h2>参考链接</h2>
+    <ul>
+      <li><a href="https://arxiv.org/abs/2612.29806" target="_blank" rel="noopener">arXiv:2612.29806 · DuoGate: Action and Context Control for Reliable Language Agents（Guo, Chen, Xie；UC San Diego / AIBuildAI）</a></li>
+      <li>相关：<a href="https://arxiv.org/abs/2407.18901" target="_blank" rel="noopener">AppWorld（2407.18901）</a> · <a href="https://arxiv.org/abs/2406.12045" target="_blank" rel="noopener">τ-bench（2406.12045）</a> · <a href="https://arxiv.org/abs/2605.04785" target="_blank" rel="noopener">AgentTrust（2605.04785）</a> · <a href="https://arxiv.org/abs/2607.02599" target="_blank" rel="noopener">AgentLTL（2607.02599）</a> · <a href="https://arxiv.org/abs/2509.03990" target="_blank" rel="noopener">Meta-Policy Reflexion（2509.03990）</a> · <a href="https://arxiv.org/abs/2507.19457" target="_blank" rel="noopener">GEPA（2507.19457）</a></li>
+      <li>站内：
+        <a href="daily-2026-12-17-harness-anchoropt.html">AnchorOpt</a> ·
+        <a href="daily-2026-12-14-harness-assay.html">ASSAY</a> ·
+        <a href="daily-2026-12-10-harness-evoskillqa.html">EvoSkillQA</a> ·
+        <a href="daily-2026-12-02-harness-model-or-scaffold.html">Model or Scaffold</a> ·
+        <a href="daily-2026-10-30-harness-spine.html">Spine</a> ·
+        <a href="daily-2026-12-18-harness-frames-prompt-cache.html">Frames</a> ·
+        <a href="daily-2026-12-21-frontline-perry-kv-restoration.html">今日一线：Perry KV 恢复</a> ·
+        <a href="daily-2026-12-21-algo-aspire-schur.html">今日算法：ASPIRE / Schur 补</a></li>
+    </ul>
+  </article>
+
+  <footer>
+    <p>© 2026 Xuanbo Guo · Built with ♥ and hosted on GitHub Pages</p>
+  </footer>
+
+  <script src="../assets/main.js"></script>
+  <script src="../assets/glossary.js"></script>
+</body>
+</html>

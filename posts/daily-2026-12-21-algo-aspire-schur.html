@@ -1,0 +1,171 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>学习笔记｜ASPIRE：用 Schur 补把「功能冗余」变成可编程容量——腾空通道既能压缩也能写入新功能，π0.5 去 67.4% 非嵌入参数、3.28× 推理加速且保 95.0% 成功率 · Xuanbo Guo</title>
+  <link rel="stylesheet" href="../assets/style.css" />
+</head>
+<body>
+  <nav class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="../index.html">Xuanbo&nbsp;Guo</a>
+      <div class="nav-links">
+        <a href="../index.html#blog">Blog</a>
+        <button id="theme-toggle" aria-label="切换主题">◐</button>
+      </div>
+    </div>
+  </nav>
+
+  <article class="post-body">
+    <a class="back-link" href="../index.html#blog">← 返回博客列表</a>
+    <h1>学习笔记｜ASPIRE：用 Schur 补把「功能冗余」变成可编程容量——腾空通道既能压缩也能写入新功能，π0.5 去 67.4% 非嵌入参数、3.28× 推理加速且保 95.0% 成功率</h1>
+    <p class="post-meta">2026-12-21 · 收藏夹：算法 / Infra · 学习笔记<br />
+      来源：Ziyang Huang、Xuan Yang、Yubin Guo、Kaiming Xu、Jiachen Zeng、Yifei Tong、Dinglong Fang、Wei Yin、Xun Cao、Xiao-Xiao Long（Nanjing University / LogicOrigin）· <em>ASPIRE: A Weight-Space Programming System via Generalized Schur-Complement Absorption</em>（<a href="https://arxiv.org/abs/2612.29914" target="_blank" rel="noopener">arXiv:2612.29914</a>，cs.AI / cs.LG，v1 2026-12-18，110 页 36 图，项目页 nju3dv-humanoidgroup.github.io/ASPIRE/）。
+      数字均为论文自报（21 组实验）；「box 小验证」为本文对 Schur 补 Absorption 恒等式的独立算例复核（非论文数据）。
+      交叉：
+      <a href="daily-2026-12-11-algo-fce-pruning.html">FCE 结构化剪枝</a>、
+      <a href="daily-2026-11-24-algo-quantization.html">量化三岔路</a>、
+      <a href="daily-2026-12-18-algo-learned-rotations.html">Learned Rotations</a>、
+      <a href="daily-2026-10-21-algo-lora.html">LoRA</a>、
+      <a href="daily-2026-10-20-algo-knowledge-distillation.html">知识蒸馏</a>、
+      <a href="daily-2026-12-10-algo-ngram-ple.html">N-gram PLE</a>。</p>
+
+    <h2>一句话结论</h2>
+    <p>
+      网络能被压小，是因为有<strong>功能冗余</strong>；同一份冗余，换一个用法就能拿来<strong>写入新功能</strong>。ASPIRE 把这件事做成一个统一的线性代数操作：<strong>广义 Schur 补吸收（G-Schur）</strong>——把选定通道的贡献转移到保留通道，腾空它的出权重。腾空后删掉它即压缩，给它接新规则即编辑。论文以此在同一套机制里同时做到：60 道 GSM8K 题上 DeepSeek-R1-Distill-Qwen-7B 少用 23.9% token、答对 49→53；腕部相机黑屏时把操作成功率从 16.0% 恢复到 89.5%（不重训）；π0.5 砍掉 67.4% 非嵌入参数、推理 3.28× 且保持 95.0% 成功率。
+    </p>
+
+    <h2>背景：把「冗余」从缺点变成资源</h2>
+    <p>
+      模型压缩这条线（本站的 <a href="daily-2026-12-11-algo-fce-pruning.html">FCE 剪枝</a>、<a href="daily-2026-11-24-algo-quantization.html">量化</a>、<a href="daily-2026-12-18-algo-learned-rotations.html">Learned Rotations</a>）通常把冗余当「可以安全丢掉的东西」；<a href="daily-2026-10-21-algo-lora.html">LoRA</a> 则是在冻结权重旁另加低秩增量来学新功能。ASPIRE 问的是：既然冗余意味着「某些通道的贡献别人能复现」，那把它腾出来之后，<strong>为什么不直接在原网络里写新东西</strong>，而不加参数、不重训？
+    </p>
+    <p>
+      论文用一个干净的 mental model：两个响应完全相同的神经元，出权重分别是 v₁、v₂。把 <strong>v₁+v₂ 全给第一个、第二个清零</strong>，两者合起来对输出的贡献不变；第二个神经元就<strong>空出来了</strong>，可以改成计算别的东西。这个操作叫 <strong>channel evacuation（通道腾空）</strong>。难点在于真实网络里没有「完全相同」的通道，需要一套数学工具来算「腾空的代价」和「补偿的权重」。
+    </p>
+
+    <h2>核心算法：Schur 补吸收（G-Schur）</h2>
+    <h3>① 单层设定与优化目标</h3>
+    <p>
+      考虑一个投影层 y = W h + b，从 d 个通道映射到 q 个输出。把 N 条校准激活按行堆成 A ∈ ℝ^(N×d)。要腾空通道集合 R、保留集合 S。把 W_R 置零会抹掉 A_R W_Rᵀ 这部分贡献，用保留通道权重的一个增量 U 去近似它，最小二乘目标是（论文式 1）：
+    </p>
+    <pre><code>E(R) = min_U  (1/N) · || A_S Uᵀ − A_R W_Rᵀ ||_F²
+
+其中 A_S ∈ R^(N×|S|)  保留通道的校准激活
+     A_R ∈ R^(N×|R|)  待腾空通道的校准激活
+     W_R ∈ R^(|R|×q)  待腾空通道的出权重
+     U   ∈ R^(q×|S|)  加到保留通道上的补偿</code></pre>
+    <p>
+      直觉：A_S Uᵀ 的每一列都是保留通道响应的线性组合；对输出的每个坐标分别选系数，让它们尽量复现被抹掉的那部分。
+    </p>
+    <h3>② 闭式解：最优转移 = Schur 补公式</h3>
+    <p>
+      令 G = AᵀA / N（协方差 Gram 矩阵），按 R/S 分块。论文命题 3.1 给出（式 2、3）：
+    </p>
+    <pre><code>U*     = W_R · G_RS · G_SS^{-1}          # 最优转移
+W_S'   = W_S + U*                       # 保留通道吸收补偿
+W_R'   = 0                              # 腾空通道出权清零
+
+E(R)   = tr( W_R · (G_RR − G_RS G_SS^{-1} G_SR) · W_Rᵀ )   # 最小误差
+
+括号里的 G_RR − G_RS G_SS^{-1} G_SR 正是 Schur 补：
+它度量「待腾空通道的响应中，无法被保留通道张成的那部分方差」。
+当 (I − Π_S) A_R W_Rᵀ = 0（Π_S = A_S A_S† 为投影算子）时，转移在校准输入上精确、E=0。</code></pre>
+    <p>
+      几个关键点：(1) 用的是 <strong>Moore–Penrose 伪逆</strong> A_S†，所以不要求 A_S 列满秩；(2) 误差是<strong>通道整体</strong>算的——两个大残差可能在输出端互相抵消，两个相同通道一起删又可能丢掉共同响应，所以必须成组评分；(3) 出权重 W_R 决定「有多少贡献真的到了输出」，因此评分必须把激活冗余和出权重一起看，这正是 Schur 补在这里比单独看激活范数更好的原因；(4) 当 G_SS 不可逆时论文给出正则化形式（附录 A）。
+    </p>
+    <h3>③ 从单层到深层：跨层传播与容量预算</h3>
+    <p>
+      G-Schur 推广到深层时需处理两件事：<strong>下游敏感度</strong>（腾空某层通道对其后层的影响要算进来）与<strong>跨层补偿传播</strong>（逐层重排、级联 refit）。论文 §3.2.2 / 附录 B 讨论了联合转移、顺序代价曲线，并给出一个类似 Spectral Law 的<strong>容量预算</strong>：先估每层能无损腾空多少通道，再决定压缩或编辑的分配。这与本站 <a href="daily-2026-12-11-algo-fce-pruning.html">FCE</a> 的「一次性判通道恒零」不同——ASPIRE 的腾空是<strong>带补偿的重构</strong>，不是直接丢弃。
+    </p>
+    <h3>④ 把腾空的通道拿来编程</h3>
+    <p>
+      腾空后若删掉即压缩；若保留，则给它一个新函数：把响应 h(x) 换成检测器 g(x)、把零出权重列换成向量 u，这一层就多出 u·g(x)。为了让规则<strong>只在特定上下文触发</strong>，论文用两件工具：<strong>Half-Space Gating</strong>（用半空间条件判断何时点火）与 <strong>Schur-Bus</strong>（沿一串腾空通道做跨层信号路由，把「这是背景白点还是真的白墙」这类上下文信号送到接收端）。这样写入的行为是 context-dependent 的，而不是无条件叠加。这也解释了论文为何能「不重训」就恢复腕部相机黑屏下的操作——新规则接在腾空通道上，原有权重基本不动。
+    </p>
+
+    <h2>结果：压缩与编辑是同一枚硬币</h2>
+    <table>
+      <thead><tr><th>实验</th><th>模型 / 任务</th><th>结果</th></tr></thead>
+      <tbody>
+        <tr><td>压缩 + 少 token</td><td>DeepSeek-R1-Distill-Qwen-7B，60 道 GSM8K</td><td>token −23.9%，答对 49→53</td></tr>
+        <tr><td>规则写入</td><td>腕部相机黑屏的机器人操作</td><td>成功率 16.0%→89.5%，不重训</td></tr>
+        <tr><td>蒸馏压缩</td><td>π0.5（VLA 策略）</td><td>非嵌入参数 −67.4%，推理 3.28×，成功率 95.0%</td></tr>
+        <tr><td>其它</td><td>流场 PINN / SAM 3 / LeWM</td><td>预测压缩误差、仅用文本给 SAM 3 新词、编辑世界模型</td></tr>
+      </tbody>
+    </table>
+    <p>
+      π0.5 的数字最能说明「压缩与编程同源」：同一个腾空操作，删通道得到 −67.4% 参数 + 3.28× 推理，保住 95.0% 成功率；不删而写规则就得到新行为（如 14.21 ms 内规划、四分之一前馈通道完成推动任务、跌倒后起身少 30.2% 参数）。论文共 21 组实验横跨机器人、LLM、神经场、3DGS、世界模型。需要提醒：这些是论文自报，且多为特定任务/子集（如 GSM8K 仅 60 题），不宜当作大规模通用基准结论。
+    </p>
+
+    <h2>box 小验证：Schur 补吸收恒等式的独立算例</h2>
+    <pre><code># 非退化玩具：N=4 校准样本，保留 2 通道 a1,a2，腾空 1 通道 ar，W_R=2
+a1=[1,1,1,1]  a2=[1,-1,1,-1]  ar=[1,0,0,0]     # ar 有落在 span(a1,a2) 外的分量
+G_SS=[[1,0],[0,1]]   G_RS=[[0.25,0.25]]   G_RR=[[0.25]]
+
+U*   = W_R·G_RS·G_SS^{-1} = [0.5, 0.5]
+Schur 补 = G_RR − G_RS G_SS^{-1} G_SR = 0.25 − (0.25²+0.25²) = 0.125
+E(R) = W_R² · 0.125 = 0.5
+
+暴力最小二乘 min_U (1/N)||A_S Uᵀ − A_R W_Rᵀ||²：
+U=(0.50,0.50)，E=0.5000  → 与闭式解逐位一致，|ΔE|=0
+
+读法：被吸收的是 ar 在 span(保留通道) 上的投影（给出 U*），
+      留下来的残差正是 Schur 补（0.125 > 0，因为 ar 不完全在 span 内）。
+      若 ar 完全在 span 内则 Schur 补=0、转移精确无损。
+论文 headline（非本算例）：GSM8K 49→53 / token −23.9%，腕相机 16.0%→89.5%，
+      π0.5 参数 −67.4% / 3.28× / 95.0% 成功率。</code></pre>
+    <p>
+      这个算例验证了两条核心恒等式：最优补偿 U* 的闭式表达，以及最小误差等于 Schur 补加权的迹。它解释了 ASPIRE 为什么会「挑通道」：选那些<strong>残差小（Schur 补接近 0）</strong>的通道腾空，几乎无损；残差大的通道要么换一组保留通道，要么接受一定重构误差。
+    </p>
+
+    <h2>实践建议</h2>
+    <ul>
+      <li><strong>先做「能不能无损腾空」的预算，再决定压缩 or 编辑</strong>：Schur 补 E(R) 天然是个可解释的代价指标——E≈0 的通道可安全腾空，E 大的通道要么保留、要么扩大保留集合。这比拍脑袋定剪枝率更有依据，和 <a href="daily-2026-12-18-algo-learned-rotations.html">Learned Rotations</a> 先旋到高精度坐标再压缩是同一类「先改善条件数再动手」的思路。</li>
+      <li><strong>校准数据决定转移质量</strong>：G = AᵀA/N 完全由校准激活估计；分布偏移下腾空误差会放大。这与 <a href="daily-2026-11-24-algo-quantization.html">量化</a> 里校准集的代表性问题同构——GPTQ/AWQ 的 Hessian 也来自校准数据。</li>
+      <li><strong>压缩与编辑共用一套工具链</strong>：如果团队的推理栈已在做结构化剪枝 / 蒸馏（<a href="daily-2026-10-20-algo-knowledge-distillation.html">知识蒸馏</a>），ASPIRE 的 G-Schur 可以复用同一批校准激活，额外得到「拿腾空容量写规则」的能力，边际成本低。</li>
+      <li><strong>注意适用边界</strong>：G-Schur 针对的是线性投影层的输出重构； transformer 的注意力路径、归一化、跨 token 交互需要 §3.2.2 的跨层机制与额外工程。论文 110 页、21 组实验多为概念验证与特定任务，距离通用的「模型编程 IDE」还有距离。</li>
+      <li><strong>与 LoRA 的分工</strong>：<a href="daily-2026-10-21-algo-lora.html">LoRA</a> 是外加低秩增量、不改原权重；ASPIRE 是重排原权重腾出容量。前者训练便宜、可插拔，后者不增参数、可压缩，两者并不互斥。</li>
+    </ul>
+
+    <h2>思考题</h2>
+    <details>
+      <summary>1. 为什么 Schur 补 G_RR − G_RS G_SS^{-1} G_SR 能度量「腾空代价」？它和投影残差是什么关系？</summary>
+      <p>G_RS G_SS^{-1} G_SR 是待腾空通道响应在保留通道张成子空间上的「可解释部分」（投影能量），G_RR 是它的总能量，二者之差就是无法被保留通道复现的残差能量。式 1 的最小二乘解就是把 A_R W_Rᵀ 投影到 col(A_S) 上，投影残差 (I−Π_S)A_R W_Rᵀ 的 Frobenius 范数平方取迹后正是 tr(W_R·Schur·W_Rᵀ)。所以 Schur 补越小，腾空越接近无损；为零时转移在校准集上精确成立。box 算例里 ar 有 0.125 的残差能量，E=2²×0.125=0.5，与暴力最小二乘一致。</p>
+    </details>
+    <details>
+      <summary>2. 为什么必须把通道「成组」评分，而不能逐个独立判断冗余？</summary>
+      <p>两个原因：(1) 输出端可能抵消——两个通道各自残差很大但方向相反，合起来对输出影响很小，逐个判断会误删可腾空的资源；(2) 共同响应丢失——两个完全相同的通道各自看都可被对方替代（单独腾空 E=0），但同时腾空后那份共同响应若不在保留通道张成空间里，误差就很大。所以 E(R) 是对集合 R 计算的矩阵量，评分要按组做，选择过程是在「腾空集合」上做组合搜索（论文用容量预算与顺序代价曲线来控制搜索规模）。</p>
+    </details>
+    <details>
+      <summary>3. 既然腾空后权重清零，为什么说这个操作既「压缩」又「编程」，而不是两件不同的事？</summary>
+      <p>因为两者的前半段完全一样——都是用 G-Schur 把选定通道的贡献转移到保留通道、使其出权重归零。区别只在后半段：压缩把清零的列和对应输入删掉（参数变少、推理变快）；编程保留这个空位，写入新的响应函数 g(x) 与出权重 u，并可用 Half-Space Gating / Schur-Bus 让它条件触发（参数不变、行为变多）。论文据此主张「让网络变小的冗余」与「让它获得新功能的容量」是同一份资源，压缩与编辑统一在同一个线性代数操作里。</p>
+    </details>
+    <details>
+      <summary>4. π0.5 去掉 67.4% 非嵌入参数却保持 95.0% 成功率，这对「参数量 ≈ 能力」的直觉提出了什么修正？</summary>
+      <p>它说明预训练网络里存在大量「功能冗余」——不是参数没用，而是多个通道的贡献可由其它通道重构。G-Schur 正是把这种重构关系显式算出来并做补偿，所以能在几乎不损能力的条件下移除大部分通道。修正是：能力不只取决于参数数量，还取决于参数之间的功能重叠度与补偿结构；一个 100% 参数的密集网络和一个经补偿后的 32.6% 网络可以在特定任务上等价。但要小心外推边界：这是在特定 VLA 任务与成功率口径下的结果，不等于任意任务都可用同样比例压缩；校准分布、任务覆盖度都会影响可压缩上限。</p>
+    </details>
+
+    <h2>参考链接</h2>
+    <ul>
+      <li><a href="https://arxiv.org/abs/2612.29914" target="_blank" rel="noopener">arXiv:2612.29914 · ASPIRE: A Weight-Space Programming System via Generalized Schur-Complement Absorption（Huang, Yang, Guo, Xu, Zeng, Tong, Fang, Yin, Cao, Long；Nanjing University / LogicOrigin）</a> · 项目页：nju3dv-humanoidgroup.github.io/ASPIRE/</li>
+      <li>经典基础：<a href="https://arxiv.org/abs/1412.6980" target="_blank" rel="noopener">Adam（1412.6980）</a> · <a href="https://arxiv.org/abs/1512.03385" target="_blank" rel="noopener">ResNet（1512.03385）</a> · <a href="https://arxiv.org/abs/1503.02531" target="_blank" rel="noopener">知识蒸馏（1503.02531）</a> · <a href="https://arxiv.org/abs/2106.09685" target="_blank" rel="noopener">LoRA（2106.09685）</a> · <a href="https://arxiv.org/abs/2101.03961" target="_blank" rel="noopener">Switch Transformer（2101.03961）</a></li>
+      <li>站内：
+        <a href="daily-2026-12-11-algo-fce-pruning.html">FCE 剪枝</a> ·
+        <a href="daily-2026-11-24-algo-quantization.html">量化三岔路</a> ·
+        <a href="daily-2026-12-18-algo-learned-rotations.html">Learned Rotations</a> ·
+        <a href="daily-2026-10-21-algo-lora.html">LoRA</a> ·
+        <a href="daily-2026-10-20-algo-knowledge-distillation.html">知识蒸馏</a> ·
+        <a href="daily-2026-12-10-algo-ngram-ple.html">N-gram PLE</a> ·
+        <a href="daily-2026-12-21-frontline-perry-kv-restoration.html">今日一线：Perry KV 恢复</a> ·
+        <a href="daily-2026-12-21-harness-duogate.html">今日 Harness：DuoGate</a></li>
+    </ul>
+  </article>
+
+  <footer>
+    <p>© 2026 Xuanbo Guo · Built with ♥ and hosted on GitHub Pages</p>
+  </footer>
+
+  <script src="../assets/main.js"></script>
+  <script src="../assets/glossary.js"></script>
+</body>
+</html>

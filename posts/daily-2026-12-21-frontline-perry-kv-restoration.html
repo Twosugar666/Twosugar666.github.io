@@ -1,0 +1,176 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>一线追踪｜Perry：把「与推理重叠」的 KV 恢复真正藏起来——vLLM TTFT 24×、Strata 7.5× 的停顿根因，与 DMA 旁路 + 暂存再散列的 8,400× 输入拷贝加速 · Xuanbo Guo</title>
+  <link rel="stylesheet" href="../assets/style.css" />
+</head>
+<body>
+  <nav class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="../index.html">Xuanbo&nbsp;Guo</a>
+      <div class="nav-links">
+        <a href="../index.html#blog">Blog</a>
+        <button id="theme-toggle" aria-label="切换主题">◐</button>
+      </div>
+    </div>
+  </nav>
+
+  <article class="post-body">
+    <a class="back-link" href="../index.html#blog">← 返回博客列表</a>
+    <h1>一线追踪｜Perry：把「与推理重叠」的 KV 恢复真正藏起来——vLLM TTFT 24×、Strata 7.5× 的停顿根因，与 DMA 旁路 + 暂存再散列的 8,400× 输入拷贝加速</h1>
+    <p class="post-meta">2026-12-21 · 收藏夹：Infra · 一线追踪<br />
+      来源：Hyunmok Choi、Younghun Go（共同一作）、Jaerim Park、Minchul Kang、Chuck Yoo（通讯）、Gyeongsik Yang（通讯），Department of Computer Science and Engineering, Korea University（首尔）· <em>Reducing KV Cache Restoration Stalls in LLM Serving</em>（<a href="https://arxiv.org/abs/2612.29939" target="_blank" rel="noopener">arXiv:2612.29939</a>，cs.DC，v1 页眉日期 2026-12-18，7 页 12 图）。
+      数字均为论文自报：Qwen2.5-7B 单卡与 Phi-3-14B 双卡、H100、长上下文负载；「box 小验证」一节为本文对论文中可复算比例的算术复核（标注非论文实测）。
+      交叉：
+      <a href="daily-2026-09-01-kv-cache.html">KV Cache 基础</a>、
+      <a href="daily-2026-12-17-algo-spillkv.html">SpillKV 分层记忆</a>、
+      <a href="daily-2026-12-16-frontline-qwenkeep.html">QwenKeep / decode→cache-first</a>、
+      <a href="daily-2026-12-15-frontline-unison.html">Unison 权重同步/卸载</a>、
+      <a href="daily-2026-12-01-frontline-js2-agentic-serving.html">JS² Agent 推理调度</a>、
+      <a href="daily-2026-10-22-harness-cache-engineering.html">Cache Engineering</a>。</p>
+
+    <h2>一句话结论</h2>
+    <p>
+      长上下文 LLM 服务把 KV cache 放在 CPU 内存、用时再拷回 GPU，主流系统（vLLM 用 DMA 引擎、Strata 用 SM 上的 copy kernel）都号称「与推理重叠以隐藏延迟」。这篇论文第一次系统证明：<strong>所谓「重叠」本身正在拖慢推理</strong>——长上下文请求下 vLLM / Strata 的平均 TTFT 分别达到零恢复理想情况的 <strong>24× / 7.5×</strong>。根因是恢复路径上的 CPU、DMA 引擎、SM 三个资源各自挡了推理一下。Perry 的解法不是更快地把 KV 搬完，而是<strong>把「关键路径上的小拷贝」从 DMA 引擎挪到 SM，把「 bulk 大拷贝」聚合成少数几次 DMA 传输 + GPU 内散列</strong>：平均 TTFT 降 15%–96%、E2E 降 5%–92%，同时吃满 95% 的 PCIe 带宽。
+    </p>
+
+    <h2>背景：KV restoration 为什么成了瓶颈</h2>
+    <p>
+      KV cache 随上下文长度增长，多请求长上下文场景下 GPU 显存放不下，于是系统把 KV 留在更大的 CPU 内存里，需要时拷回 GPU——论文把这一步叫 <strong>KV restoration</strong>。这是本站多次讨论过的显存层级问题的另一面：从 <a href="daily-2026-09-01-kv-cache.html">PagedAttention 的分页管理</a>到 <a href="daily-2026-12-17-algo-spillkv.html">SpillKV 的分层记忆</a>、<a href="daily-2026-12-16-frontline-qwenkeep.html">QwenKeep 的 cache-first 切换</a>，重点都在「放哪里 / 何时换入」，而 Perry 追问的是<strong>换入这个动作本身怎么阻塞了正在跑的推理</strong>。
+    </p>
+    <p>
+      工业界两条主流路线：(1) vLLM 走 GPU 的 <strong>DMA 引擎</strong>（专用硬件，搬数据时 SM 空闲）；(2) Strata 在<strong>少量 SM</strong> 上跑 copy kernel，其余 SM 留给推理。两者都想把恢复藏在推理背后。论文 §III 的动机实验用「零恢复时间」的理想情况做参照，发现长上下文请求下：
+    </p>
+    <table>
+      <thead><tr><th>系统</th><th>恢复方式</th><th>平均 TTFT / 理想</th><th>E2E 延迟 / 理想</th></tr></thead>
+      <tbody>
+        <tr><td>vLLM</td><td>DMA 引擎</td><td><strong>24×</strong></td><td>11×</td></tr>
+        <tr><td>Strata</td><td>SM copy kernel</td><td><strong>7.5×</strong></td><td>4.3×</td></tr>
+        <tr><td>理想情况</td><td>零恢复时间</td><td>1×</td><td>1×</td></tr>
+      </tbody>
+    </table>
+    <p>
+      换个更接近线上负载的口径：跨请求速率取平均，vLLM / Strata 的平均 TTFT 是理想情况的 <strong>12.5× / 3×</strong>（P99 为 9.1× / 3.5×）。也就是说，重叠非但没隐藏延迟，反而成了主要停顿点。
+    </p>
+
+    <h2>根因：三个资源，三处停顿</h2>
+    <p>论文 §IV 把停顿拆成三类，对应恢复路径上的三个硬件资源：</p>
+    <h3>① CPU-side delay（vLLM）：小拷贝提交堵住调度</h3>
+    <p>
+      KV cache 在 GPU 显存里按 block 分页、每 block 又分散在多个不连续的 page。恢复时要提交<strong>大量小拷贝</strong>。这些拷贝的提交动作阻塞了 CPU 侧服务引擎调度后续推理 step——即使 SM 空闲，下一步也没被排上去。微基准里，当 vLLM 的拷贝操作数超过传输队列容量时，CPU 侧延迟相对 Perry 差 <strong>100×</strong>，在 256K 拷贝操作时仍差 40×。
+    </p>
+    <h3>② DMA-side delay（vLLM）：输入拷贝排在大恢复后面</h3>
+    <p>
+      每个 step 前，服务引擎要把 CPU 备好的 small model input 拷到 GPU。这些小输入拷贝和 GB 级 KV 恢复<strong>共用同一个 DMA 引擎</strong>，必须排在恢复后面。于是连「KV 已经在显存里」的请求也跟着一起等——推理根本无法开始。微基准里一个恰好在恢复开始时就绪的输入拷贝，在 vLLM 里最长要等 <strong>155 ms</strong>（256K 拷贝操作时）。
+    </p>
+    <h3>③ SM-side delay（Strata）：copy kernel 抢算力、L2 和带宽</h3>
+    <p>
+      Strata 用 copy kernel 恢复，避开了上面两个问题，但这些 kernel 和推理抢 SM。即便把 kernel 限制在少量 SM 上，它们仍共享 L2 cache 和显存带宽。实测当 copy kernel 与推理并发时，<strong>推理慢约 36%</strong>，而恢复吞吐还低于 DMA 方案。论文把它总结成一个结构性矛盾：<strong>现有系统把恢复整体押在 DMA 或整体押在 SM 上，必然牺牲调度、输入拷贝或推理中的某一个</strong>。
+    </p>
+
+    <h2>Perry 设计：按「拷贝大小」重新分工</h2>
+    <p>
+      关键洞察：DMA 引擎只在<strong>少数大拷贝</strong>时高效；SM 擅长<strong>快速的小拷贝</strong>和 GPU 内搬数据，且这种短命工作不会明显拖慢推理。基于这个不对称性，Perry 提出两个机制，实现在 vLLM 上：
+    </p>
+    <h3>① DMA-bypass kernel：输入拷贝走 SM</h3>
+    <p>
+      用一个极轻量的 kernel 在 SM 上完成 model input 的小拷贝，让推理不必等 DMA 引擎上的 KV 恢复。参数分析显示输入拷贝太小（平均 2 KB），<strong>kernel 启动的固定开销主导耗时</strong>：1 个 SM 时 5.8 μs，2–132 个 SM 时 5.8–6.6 μs，几乎不随 SM 数变化——所以 Perry 只分配 <strong>1 个 SM</strong>。
+    </p>
+    <h3>② Stage-then-scatter：大块 DMA + GPU 内散列</h3>
+    <p>
+      不直接把 KV 散到各 page，而是先用<strong>少数几次大 DMA 拷贝</strong>把 KV 暂存到一个连续的 GPU buffer，再用 SM 做轻量的 GPU 内 scatter 分发到不连续的目标地址。这样 CPU 侧只需提交「每个 block 一次」而非「每个 page 一次」拷贝，DMA 引擎也只处理大传输。暂存 buffer 取 128 blocks（共 224 MB）：16 blocks 时 CPU 侧延迟 41.1 ms，128 blocks 降到 8.7 ms；再多 8× blocks 只再降 4.1 ms 却多吃 8× 内存（1.8 GB），所以 128 是拐点。scatter kernel 用全部 132 个 SM：少于 16 个时散落成瓶颈（吞吐仅 36.3 GB/s），≥16 个时吞吐饱和到 PCIe 带宽 54.4 GB/s，而 SM 侧延迟随 SM 数从 16 个时的 15.2% 降到 132 个时的 5.7%。
+    </p>
+    <pre><code>Perry 的拷贝分工（论文 §V 伪代码式总结）
+输入拷贝 (2 KB)  →  DMA-bypass kernel 在 1 个 SM 上做，5.8 μs
+KV bulk 恢复     →  少数几次大 DMA 拷贝进连续 staging buffer (128 blocks / 224 MB)
+                    再用全部 SM 做 GPU-local scatter 分发到各 page
+性质： DMA 引擎只做大传输；SM 上的工作短命且只在 GPU 内部
+      → 不堵调度、不堵输入拷贝、不与推理长时间争抢资源</code></pre>
+
+    <h2>实验：延迟、吞吐、微基准</h2>
+    <p>
+      <strong>端到端延迟（Qwen2.5-7B，H100，跨请求速率，论文 §VI-A）</strong>：
+    </p>
+    <table>
+      <thead><tr><th>对比</th><th>平均 TTFT 降幅</th><th>P99 TTFT 降幅</th><th>平均 E2E 降幅</th></tr></thead>
+      <tbody>
+        <tr><td>vs vLLM</td><td>18%（10 req/s）– 96%（40 req/s）</td><td>31% – 92%</td><td>14% – 92%</td></tr>
+        <tr><td>vs Strata</td><td>15%（10 req/s）– 81%（50 req/s）</td><td>24% – 77%</td><td>5% – 70%</td></tr>
+      </tbody>
+    </table>
+    <p>
+      Perry 的平均 TTFT 只比理想情况多 14–43 ms，E2E 维持在理想的 1.12×–1.26×；而 vLLM / Strata 的 E2E 最高达理想的 14.2×（40 req/s）/ 4.3×（50 req/s）。Phi-3-14B 双卡上趋势一致：平均 TTFT vs vLLM 降 22%–96%；在 24 req/s 时 vLLM / Strata 因跟不上到达率 E2E 飙到理想的 17.7× / 15.9×，Perry 仍是 1.4×。
+    </p>
+    <ul>
+      <li><strong>吞吐</strong>：Qwen2.5 上 Perry 平均 <strong>52.9 GB/s</strong>，是 55.4 GB/s PCIe 带宽的 95%；比 vLLM / Strata 分别高 1.11× / 1.54×。与 vLLM 差距小是因为二者都走 DMA——vLLM 的问题<strong>不是搬得慢，而是搬的过程挡住了调度和输入拷贝</strong>，这正是 Perry 的核心论点。</li>
+      <li><strong>三类延迟的微基准</strong>：CPU 侧相对 vLLM 最多降 100×；DMA 侧输入拷贝从 155 ms 压到 &lt;0.03 ms（论文称最高 8,400×）；SM 侧最大延迟比 Strata 低 5.3×，仅在 16–96 token/step 的小 step 下最多高 1.3%。</li>
+      <li><strong>读法</strong>：TTFT 的改善随请求速率增大——因为速率越高，vLLM / Strata 的停顿越严重；Perry 把恢复从关键路径移走，越忙越受益。</li>
+    </ul>
+
+    <h2>box 小验证（对论文可复算比例的算术复核）</h2>
+    <pre><code># 用 Python 复算论文里能独立核的比例（非论文实测，仅算术）
+PCIe 带宽利用：52.9 / 55.4      = 95.49%   → 论文 "95%"  ✓
+反推基线吞吐：52.9/1.11=47.66 GB/s (vLLM)，52.9/1.54=34.35 GB/s (Strata)
+暂存 buffer：128 blocks × 1.75MB = 224 MB  → 论文 224MB  ✓
+CPU 延迟：41.1ms(16 blocks) → 8.7ms(128 blocks) = 降 4.72×
+         再多 8× blocks 只降 4.1ms → 8.7-4.1 = 4.6ms，边际收益很小 ✓
+DMA 输入拷贝：155ms → &lt;0.03ms = 至少 5167×（论文按其自身工作点报 8400×）
+注意：论文 24×/7.5× TTFT、38×/19× 差距比是在特定请求速率下测得，
+      不能由单一 toy 延迟单位反推，正文按论文原文引用，未强行复算。</code></pre>
+    <p>
+      这组薄验证说明两件事：(1) 论文的带宽与 buffer 数字彼此自洽，可独立复核；(2) 8,400× 这类「比值上限」依赖具体工作点（拷贝数量），复算时只能给出下界，读论文表格时要把<strong>比值口径和工作点一起看</strong>。
+    </p>
+
+    <h2>实践建议</h2>
+    <ul>
+      <li><strong>「重叠」要用关键路径延迟检验，不是看资源是否空闲</strong>：vLLM 的 SM 空闲但 TTFT 仍 24×——判断隐藏是否成功，要量首 token / step 是否被推迟，而不是看 DMA 或 SM 利用率。这与 <a href="daily-2026-12-01-frontline-js2-agentic-serving.html">JS²</a> 里「调度开销要按 JCT 而非单 step 吞吐算」是同一种思路。</li>
+      <li><strong>小拷贝与大拷贝分开走</strong>：把延迟敏感的小传输（model input、控制消息）和 bulk 传输分到不同路径，是系统级的通用手法；同样体现在 <a href="daily-2026-12-15-frontline-unison.html">Unison</a> 把权重同步与卸载统一到 CXL 池时的读写分层。</li>
+      <li><strong>聚合 + 本地散射优于逐条提交</strong>：「大 DMA + GPU scatter」本质是把 N 次小操作合成 1 次大操作 + N 次廉价本地操作，和 <a href="daily-2026-10-22-harness-cache-engineering.html">Cache Engineering</a> 里减少前缀失效的聚合思想是同构的。</li>
+      <li><strong>别指望改显存布局绕开</strong>：论文 §VIII 明确说「每 block 连续」的布局不被主流 attention kernel 支持，也会破坏 layer-wise loading；分页 + 散列仍是既成事实，Perry 是在这个约束下做的优化。</li>
+      <li><strong>关注载荷相关性</strong>：本文与 <a href="daily-2026-12-17-algo-spillkv.html">SpillKV</a>、<a href="daily-2026-12-16-frontline-qwenkeep.html">QwenKeep</a> 都在解「KV 在 CPU/GPU 之间流动」，但一个偏算法级分层召回、一个偏调度策略、本文偏底层数据搬运路径——三者互补而非替代。</li>
+    </ul>
+
+    <h2>思考题</h2>
+    <details>
+      <summary>1. 为什么 vLLM 的 SM 全程空闲，TTFT 却能达到理想的 24×？「资源空闲」和「推理没被推迟」之间差在哪里？</summary>
+      <p>因为推理的启动需要两个前置动作：CPU 侧调度器把下一步排上队列，以及每步前把 model input 拷到 GPU。两者都不需要 SM 算力，却都依赖 CPU 与 DMA 引擎。vLLM 为恢复提交海量小拷贝，CPU 被提交动作占住（CPU-side delay），model input 的小拷贝又排在 GB 级恢复后面（DMA-side delay）。于是 SM 空转等待，首 token 被推迟 24 倍。教训是：隐藏延迟要看整条关键路径上所有被占用的资源，而非单一计算资源。stall 发生在调度和数据搬运层，不在算力层。</p>
+    </details>
+    <details>
+      <summary>2. Perry 为什么把「小拷贝」交给 SM、把「大拷贝」交给 DMA，反过来分配会怎样？</summary>
+      <p>两者硬件特性相反。DMA 引擎擅长少量大块连续传输，提交很多小传输会让 CPU 陷入提交开销、并在引擎内排队；SM 启动 kernel 有固定成本（本文约 5.8 μs），对 2 KB 小拷贝足够快，且用完即走不与推理长期争抢。反过来：让 DMA 做大量小输入拷贝会重现 vLLM 的 DMA-side delay；让 SM 全程做 GB 级 bulk 恢复则重现 Strata 的 SM-side delay（推理慢约 36%，且吞吐更低）。Perry 的分工让每个资源只做自己高效的事。</p>
+    </details>
+    <details>
+      <summary>3. 暂存 buffer 从 16 增到 128 blocks 使 CPU 延迟从 41.1 ms 降到 8.7 ms，但再增 8× 只降 4.1 ms。如何据此定容量？</summary>
+      <p>看边际收益：前 8× 容量（16→128）换来 4.72× 延迟下降，之后 8× 容量只换来 4.1 ms 绝对下降（约 47%），却多吃 1.8 GB 显存。容量选择应在「延迟进入平台区」处停下，因为继续加 buffer 的收益递减而成本线性增长。这也是工程上通用的拐点法则：把配置参数扫一遍（论文 §VI-D 的 Fig.12c），找曲线由陡转平的位置，而不是取最大可用值。</p>
+    </details>
+    <details>
+      <summary>4. Perry 的吞吐只比 vLLM 高 1.11×，为什么 TTFT 却能降 96%？吞吐和延迟在这里是什么关系？</summary>
+      <p>因为 vLLM 的瓶颈不是搬运速度，而是搬运过程对关键路径的阻塞。两者都走 DMA，所以峰值带宽接近（Perry 52.9 GB/s vs vLLM 反推约 47.7 GB/s）；但 vLLM 在搬的同时堵住了调度和输入拷贝，把「搬多久」直接放大成「多久才能出第一个 token」。Perry 通过 DMA-bypass 与 stage-then-scatter 把阻塞解除，同样的搬运时间几乎不再计入 TTFT。结论：当系统因阻塞而非带宽受限时，优化延迟要比优化吞吐有效得多；先把关键路径清干净，再谈提升带宽利用率。</p>
+    </details>
+
+    <h2>参考链接</h2>
+    <ul>
+      <li><a href="https://arxiv.org/abs/2612.29939" target="_blank" rel="noopener">arXiv:2612.29939 · Reducing KV Cache Restoration Stalls in LLM Serving（Choi, Go, Park, Kang, Yoo, Yang；Korea University）</a> · 实现基于 vLLM。</li>
+      <li>相关背景：<a href="https://arxiv.org/abs/2510.09665" target="_blank" rel="noopener">LMCache（arXiv:2510.09665）</a> · <a href="https://arxiv.org/abs/2412.15115" target="_blank" rel="noopener">Qwen2.5 Technical Report（2412.15115）</a> · <a href="https://arxiv.org/abs/2404.14219" target="_blank" rel="noopener">Phi-3 Technical Report（2404.14219）</a> · <a href="https://arxiv.org/abs/2512.16056" target="_blank" rel="noopener">MultiPath Memory Access（2512.16056）</a></li>
+      <li>站内：
+        <a href="daily-2026-09-01-kv-cache.html">KV Cache 基础</a> ·
+        <a href="daily-2026-12-17-algo-spillkv.html">SpillKV 分层记忆</a> ·
+        <a href="daily-2026-12-16-frontline-qwenkeep.html">QwenKeep</a> ·
+        <a href="daily-2026-12-15-frontline-unison.html">Unison 权重同步/卸载</a> ·
+        <a href="daily-2026-12-01-frontline-js2-agentic-serving.html">JS² Agent 推理调度</a> ·
+        <a href="daily-2026-10-22-harness-cache-engineering.html">Cache Engineering</a> ·
+        <a href="daily-2026-12-21-harness-duogate.html">今日 Harness：DuoGate</a> ·
+        <a href="daily-2026-12-21-algo-aspire-schur.html">今日算法：ASPIRE / Schur 补</a></li>
+    </ul>
+  </article>
+
+  <footer>
+    <p>© 2026 Xuanbo Guo · Built with ♥ and hosted on GitHub Pages</p>
+  </footer>
+
+  <script src="../assets/main.js"></script>
+  <script src="../assets/glossary.js"></script>
+</body>
+</html>
