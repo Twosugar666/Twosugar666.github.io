@@ -1,0 +1,213 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>学习笔记｜InScribe：把 harness 当脚手架，训练完拆掉——两阶段 on-policy RL 内化「换工作方式」的能力，9B 在 Terminal-Bench 2.0 / SWE-bench Verified 超 Stock RL 7.49 / 6.74 点 · Xuanbo Guo</title>
+  <link rel="stylesheet" href="../assets/style.css" />
+</head>
+<body>
+  <nav class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="../index.html">Xuanbo&nbsp;Guo</a>
+      <div class="nav-links">
+        <a href="../index.html#blog">Blog</a>
+        <button id="theme-toggle" aria-label="切换主题">◐</button>
+      </div>
+    </div>
+  </nav>
+
+  <article class="post-body">
+    <a class="back-link" href="../index.html#blog">← 返回博客列表</a>
+    <h1>学习笔记｜InScribe：把 harness 当脚手架，训练完拆掉</h1>
+    <p class="post-meta">2026-12-22 · 收藏夹：Harness / Agent · 学习笔记<br />
+      来源：Chunyu Sun*、Jiahao Zhang*（共同一作）、Yuchen Cao、Bowei Zeng、Siyi Li†（通讯），XPENG Robotics · <em>InScribe: Internalizing Scaffolds through Agentic Reinforcement Learning</em>（<a href="https://arxiv.org/abs/2612.30546" target="_blank" rel="noopener">arXiv:2612.30546</a>，v1 2026-12-18，cs.AI，ICLR 2027 录用，12/21 公告批次）。
+      论文数字按原文；「box 小验证」一节为本文写的纯 Python 队列信用复核，非论文实测。
+      交叉：
+      <a href="daily-2026-09-25-harness-growing.html">Growing Harness</a>、
+      <a href="daily-2026-12-02-harness-model-or-scaffold.html">Model or Scaffold?</a>、
+      <a href="daily-2026-12-11-harness-harnessweaver.html">HarnessWeaver</a>、
+      <a href="daily-2026-10-30-harness-spine.html">Spine</a>、
+      <a href="daily-2026-12-04-frontline-tmin-reward-hacking.html">TMin</a>、
+      <a href="daily-2026-12-22-frontline-ccd.html">今日一线：CCD</a>、
+      <a href="daily-2026-12-22-algo-embedkv.html">今日算法：EmbedKV</a>。</p>
+
+    <h2>一句话结论</h2>
+    <p>
+      组相对 RL 里「所有 rollout 全失败」的题没有 advantage、直接丢弃；但冻结权重只换 harness 就能救回相当一部分。InScribe 的两阶段配方把 <strong>harness 与教师诊断都当训练期脚手架</strong>：Stage I 让策略在每次 rollout 前自己写一份一次性 harness，Stage II 只在 Stage I 探针仍全失败的残题上加入「可见但 loss-masked」的教师诊断；<strong>评测时两种脚手架全部撤掉</strong>。9B 学生在固定评测 harness 下比 Stock RL 高 <strong>+7.49 pp（Terminal-Bench 2.0）</strong>、<strong>+6.74 pp（SWE-bench Verified）</strong>，且迁移到从未见过的 harness 与基准。
+    </p>
+
+    <h2>背景：零奖励不等于零信息</h2>
+    <p>
+      记一次尝试为配置 a = (π<sub>θ</sub>, S, h)：策略、harness S、上下文指导 h，验证器给出 Y(x;a,ξ)∈{0,1}。一个 cohort 是同一题、同一策略版本下的 G+1 条 rollout（槽 0 为默认 harness 锚点，1…G 为候选）。若所有有效奖励为 0，则
+    </p>
+    <pre><code>sum_{k=1}^{G} r_k = 0  ==>  r_k - (1/G) sum_j r_j = 0   for every k   (Eq.1)
+# 全失败组对「解题」的梯度恰好为 0；环境、轨迹、验证器全部白花</code></pre>
+    <p>
+      但在真正更新权重之前，作者先做了一个<strong>冻结检查点诊断</strong>（Appendix A）：取 100 个默认 harness 下 8 次尝试全失败的训练题，权重完全不动，只换执行方式：
+    </p>
+    <table>
+      <thead><tr><th>干预（权重冻结）</th><th>新增恢复题数</th><th>说明</th></tr></thead>
+      <tbody>
+        <tr><td>两个手写 harness：Terminus2 + OpenHands v2（各 8 次）</td><td><strong>32 / 100</strong></td><td>无需教师调用，仅改变「怎么工作」</td></tr>
+        <tr><td>在剩下 68 题中加一段教师诊断进上下文（仍用原失败 harness）</td><td><strong>13 / 68</strong></td><td>每次诊断需一次教师调用</td></tr>
+      </tbody>
+    </table>
+    <p>
+      换句话说，近一半的「模型不会」其实是「当前 harness 或上下文信息没让它做出来」。关键问题随之变成：<strong>这些收益能不能在撤掉脚手架后留在权重里？</strong>作者把 harness 与提示都定义为 scaffold（施工脚手架），目标不是「带脚手架的 agent 更强」，而是「拆架之后策略更强」。
+    </p>
+
+    <h2>机制拆解</h2>
+    <h3>① Stage I：把「写 harness」变成策略的一个动作</h3>
+    <p>
+      默认 harness S<sub>0</sub> 是 TMax 的 Bash-agent 控制程序（<a href="https://arxiv.org/abs/2606.23321" target="_blank" rel="noopener">arXiv:2606.23321</a>），固定六件事：规划、工具使用、上下文保留、验证、恢复、终止。每个候选在碰环境之前先收到题面、S<sub>0</sub> 规范与 schema，输出一个覆盖同样六项的 JSON 对象 S<sub>i</sub>（看不到参考解、验证器输出或其他 episode 历史）；runtime 校验、哈希并加载，强制工具/循环/上下文字段、其余字段渲染进 solver 的 system prompt。
+    </p>
+    <table>
+      <thead><tr><th>status</th><th>判定</th><th>harness 通道得分 δ<sub>i</sub></th></tr></thead>
+      <tbody>
+        <tr><td>executed</td><td>校验通过且 S<sub>i</sub> ≠ S<sub>0</sub> 并已执行</td><td>r<sub>i</sub> − r<sub>0</sub></td></tr>
+        <tr><td>clone</td><td>原样返回 S<sub>0</sub></td><td>0</td></tr>
+        <tr><td>fallback</td><td>两次校验失败、退回 S<sub>0</sub></td><td>−λ（λ=0.05）</td></tr>
+      </tbody>
+    </table>
+    <pre><code>delta_i = 1[status_i = executed] · (r_i - r_0) - λ · 1[status_i = fallback]      (2)
+A_i^sol = r_i - mean_j(r_j),   A_i^har = delta_i - mean_j(delta_j)               (3)
+A_{i,t} = 1[t in E_i] A_i^sol + 1[t in H_i] A_i^har                              # H=写 harness，E=解题
+L_I = -(1/Z_sol) sum_{i,t in E_i} l(A_i^sol) - (β/Z_har) sum_{i,t in H_i} l(A_i^har)   (4)
+  β = 0.1, λ = 0.05, G = 8 (6 个定向改写 + 2 个自由改写), 槽 0 的 S_0 锚点 loss-masked
+  l(A) = min(rho·A, clip(rho, 1-eps, 1+eps)·A), 两通道各自按 token 数归一化、不做方差归一化</code></pre>
+    <p>
+      两个设计细节很关键：(1) <strong>一次性 harness</strong>——每次 rollout 结束即丢弃，训练更新的是写 harness 的策略权重，不留存可检索的 harness 库；(2) <strong>两通道分账</strong>——写 harness 的 token 只看相对锚点的 δ，解题 token 看自身 verifier 奖励 r。附录 C.3 指出：当候选全部 executed 时，中心化会消掉 r<sub>0</sub>，于是 A<sup>har</sup> = A<sup>sol</sup>；随着训练推进几乎所有候选都合法执行，锚点与惩罚主要在「harness 形成期」起作用，之后自然退场。而全失败组里 A<sup>sol</sup> 归零，只剩 status 差异，能教策略「写合法 harness」，却教不了「怎么解题」——这正是 Stage II 要补的洞。
+    </p>
+
+    <h3>② Stage II：只在残题上给「上下文诊断」</h3>
+    <p>
+      冻结 Stage I 末端检查点 θ<sub>I</sub>，对全部训练题做一次 9 路探针（锚点 + 8 个写 harness 候选，无提示），把<strong>9 个结果全为 0 且均基础设施有效</strong>的题放进残题池：
+    </p>
+    <pre><code>F_1 = { x in D_train : r_i(x; theta_I) = 0 for all i = 0,...,G }   (5)
+# 10,000 训练题中筛出 2,500 道残题；每题两条记录 (x, empty) 与 (x, h_x)，1:1 打乱
+mu_II = 0.5 * D_clean(F_1) + 0.5 * D_hinted(F_1),   L_II(theta) = E_{(x,h_a)}[ L_I(theta; x, h_a) ]  (6)</code></pre>
+    <p>
+      教师 π<sub>T</sub> 用 DeepSeek-V4-Flash（<a href="https://arxiv.org/abs/2606.19348" target="_blank" rel="noopener">arXiv:2606.19348</a>），输入题面、探针失败轨迹的压缩记录，以及<strong>该题私有的训练验证器脚本</strong>作为特权信息；输出一段固定短诊断 h<sub>x</sub>（概念层诊断 + 被忽略的证据 + 下一步方向 + 可观测自检），禁止泄题路径/测试名/期望值。诊断在写 harness 之前放进学生上下文，<strong>loss-masked</strong>——只用来引导探索，不作为模仿目标。干净副本与带诊断副本各自独立组 cohort、各自中心化，不跨臂共享 advantage，因此「有提示时拿到的成功」通过<strong>共享权重</strong>迁移到同题的干净臂。Stage II 追加 100 次更新、学习率更低，其余设置不变。
+    </p>
+
+    <h3>③ 主结果（Table 2，固定评测 harness、无生成无提示，三次评测均值±样本 SD，%）</h3>
+    <table>
+      <thead><tr><th>模型 / 方法</th><th>TB2</th><th>SWE-V</th><th>TBLite</th><th>LCB-v6</th><th>BFCL-v3</th><th>τ²-Airline</th><th>τ²-Retail</th><th>τ²-Telecom</th></tr></thead>
+      <tbody>
+        <tr><td>Qwen3.5-9B base</td><td>20.97±1.72</td><td>49.67±1.72</td><td>43.53±1.40</td><td>49.93±0.46</td><td>31.79±2.15</td><td>46.00±2.00</td><td>44.74±2.32</td><td>81.87±0.51</td></tr>
+        <tr><td>TMax-9B（发布版）</td><td>22.85±1.30</td><td>54.07±0.81</td><td>57.37±1.44</td><td>50.66±0.58</td><td>51.34±0.32</td><td>55.33±3.05</td><td>57.02±3.04</td><td>77.49±1.83</td></tr>
+        <tr><td>Stage I</td><td>26.22±1.30</td><td>58.47±1.70</td><td>59.92±1.41</td><td>49.15±0.17</td><td>47.96±1.73</td><td>52.67±3.05</td><td>53.51±1.52</td><td>79.82±1.52</td></tr>
+        <tr><td><strong>InScribe (Stage II)</strong></td><td><strong>31.09±1.29</strong></td><td><strong>60.67±1.72</strong></td><td><strong>62.61±1.42</strong></td><td><strong>54.29±1.73</strong></td><td><strong>53.04±1.40</strong></td><td><strong>68.67±3.05</strong></td><td><strong>59.65±3.51</strong></td><td><strong>85.20±1.63</strong></td></tr>
+      </tbody>
+    </table>
+    <p>
+      InScribe 相对基座 +10.12 / +11.00 点（TB2 / SWE-V），相对 Stage I +4.87 / +2.20 点；Stage II 相对 Stage I 改善了 10 项中的 9 项，其中从未训练过的 τ²-Bench 三领域分别 +16.00 / +6.14 / +5.38，LiveCodeBench +5.14、BFCL-v3 +5.08。
+    </p>
+
+    <h3>④ 收益在权重里：跨 harness 与消融</h3>
+    <p>
+      Table 3 用同一批检查点跑四种 TB2 评测 harness（Stock、Generated、Terminus2、OpenHands，后两个从未用于训练），均无教师提示：
+    </p>
+    <table>
+      <thead><tr><th>检查点</th><th>Stock</th><th>Generated</th><th>Terminus2（固定）</th><th>OpenHands（固定）</th></tr></thead>
+      <tbody>
+        <tr><td>Qwen3.5-9B base</td><td>16.85</td><td>—</td><td>20.97</td><td>19.10</td></tr>
+        <tr><td>Stock-harness RL</td><td>17.23</td><td>16.10</td><td>23.60</td><td>20.22</td></tr>
+        <tr><td>Stage I only</td><td>18.72</td><td>20.22</td><td>26.22</td><td>23.79</td></tr>
+        <tr><td><strong>InScribe</strong></td><td><strong>19.85</strong></td><td><strong>23.22</strong></td><td><strong>31.09</strong></td><td><strong>25.84</strong></td></tr>
+      </tbody>
+    </table>
+    <p>
+      关键读法：<strong>Generated 列不是产品而是训练副产物</strong>——从 Stock→Terminus2 的增益随训练反而变大（Stock RL +6.37、Stage I +7.50、InScribe +11.24），说明 harness 训练让策略更会用好 harness；而「拆架」后的固定 harness 上依然保持排序，InScribe 在 Terminus2 / OpenHands 上分别领先 Stock RL <strong>7.49 / 5.62 pp</strong>。SWE-V 上若把生成打开，同一 InScribe 检查点从 Stock 的 54.47% 升到 57.27%（+2.80），但主评测不使用该能力。
+    </p>
+    <table>
+      <thead><tr><th>训练路径（Table 4 / 5）</th><th>更新数</th><th>TB2</th><th>SWE-V</th></tr></thead>
+      <tbody>
+        <tr><td>Stock RL</td><td>300</td><td>23.60</td><td>53.93</td></tr>
+        <tr><td>Stage I only</td><td>200（少 100 次）</td><td>26.22</td><td>58.47</td></tr>
+        <tr><td>Stock RL → hint</td><td>300 + 100</td><td>24.72</td><td>53.00</td></tr>
+        <tr><td>Base → hint</td><td>100</td><td>25.09</td><td>52.53</td></tr>
+        <tr><td>Stage I → no hint（C）</td><td>200 + 100</td><td>25.84</td><td>57.40</td></tr>
+        <tr><td>诊断教师无 verifier 权限</td><td>200 + 100</td><td>30.34</td><td>59.67</td></tr>
+        <tr><td>On-policy distillation（Qwen3.5-27B）</td><td>200 + 100</td><td>28.09</td><td>58.73</td></tr>
+        <tr><td><strong>Stage I → hint（D, InScribe）</strong></td><td>200 + 100</td><td><strong>31.09</strong></td><td><strong>60.67</strong></td></tr>
+      </tbody>
+    </table>
+    <p>
+      C 与 D 的唯一差别是诊断是否可见：同样 100 次更新、同样残题序列，C 几乎停在 Stage I（25.84 / 57.40），D 则 +5.25 / +3.27——说明残题的干净 cohort 大多仍是全零、缺少 solver 对比，是诊断把它们「解锁」成有正负 contrast 的题。而把诊断直接叠在 Stock RL 或基座后面，只有 24.72 / 25.09（TB2），比「先 harness 演化再诊断」低 6–8 点：<strong>顺序本身是结论</strong>。教师拿不到 verifier 脚本时降 0.75 / 1.00 点，说明特权信息有贡献但不是全部。
+    </p>
+
+    <h3>⑤ 训练动态</h3>
+    <p>
+      Figure 3：Stage I 前 200 次更新中，早期大量候选 clone 或 fallback，后半程几乎每个候选都能通过 schema 校验并执行非默认 harness；生成 harness 候选的平滑在线奖励在<strong>约第 120 次更新</strong>超过 S<sub>0</sub> 锚点并保持到结束。三次 TB2 评测的 267 条 rollout 中 206 条改了 harness（137 条只改 prompt、69 条同时改 prompt 与 runtime）；组件消融中「只改 prompt」「只改 runtime」分别保留完整 Generated 相对 Stock 增益的约 45% 与 11%。
+    </p>
+
+    <h3>⑥ box 小验证：两通道 advantage 与锚点（纯 Python，非论文实测）</h3>
+    <pre><code>cohort G=8, r0=0, lambda=0.05
+全失败 r=[0,0,0,0,0,0,0,0]:
+  delta=0, A_sol=[0]*8, A_har=[0]*8                    # 两通道都无梯度
+3 成功 r=[1,1,1,0,0,0,0,0]（全 executed）:
+  delta=[1,1,1,0,0,0,0,0], A_har == A_sol = [+0.625 x3, -0.375 x5]   # 印证 Appendix C.3
+3 成功 + 1 fallback（第 8 个）:
+  delta=[1,1,1,0,0,0,0,-0.05], A_har=[+0.631 x3, -0.369 x4, -0.419]
+# Table 2/4 关键差值复核：
+31.09 - 23.60 = +7.49 pp (TB2 vs Stock RL)  |  60.67 - 53.93 = +6.74 pp (SWE-V)
+31.09 - 20.97 = +10.12 pp (vs base)         |  60.67 - 49.67 = +11.00 pp
+31.09 - 25.84 = +5.25 pp (D - C)            |  60.67 - 57.40 = +3.27 pp
+26.22 - 23.60 = +2.62 pp (Stage I 用 200 次更新 vs Stock RL 300 次)</code></pre>
+
+    <h2>与既有 harness 工作的谱系</h2>
+    <ul>
+      <li><strong>「带脚手架更强」的路线</strong>：ADAS（<a href="https://arxiv.org/abs/2408.08435" target="_blank" rel="noopener">arXiv:2408.08435</a>）、SEAL（<a href="https://arxiv.org/abs/2506.10943" target="_blank" rel="noopener">arXiv:2506.10943</a>）、HASE（<a href="https://arxiv.org/abs/2607.03935" target="_blank" rel="noopener">arXiv:2607.03935</a>）、EvoHarness-RL（<a href="https://arxiv.org/abs/2608.05446" target="_blank" rel="noopener">arXiv:2608.05446</a>）都以「搜索/部署时保留适配后的 harness」为目标；<a href="daily-2026-09-25-harness-growing.html">Growing Harness</a>、<a href="daily-2026-12-11-harness-harnessweaver.html">HarnessWeaver</a> 也属此类。InScribe 明确反过来：评测时脚手架全部撤除，只看权重。</li>
+      <li><strong>与「模型 vs 脚手架」归因的关系</strong>：<a href="daily-2026-12-02-harness-model-or-scaffold.html">Model or Scaffold?</a> 用 IRT 分解能力归属，InScribe 则给出一套把脚手架收益<strong>转移进权重</strong>的训练配方，可看作该归因问题的工程续篇。</li>
+      <li><strong>与组相对 RL 改进互补</strong>：<a href="daily-2026-12-04-frontline-tmin-reward-hacking.html">TMin</a> 从环境难度分布入手，今日一线 <a href="daily-2026-12-22-frontline-ccd.html">CCD</a> 从 token 级奖励入手；InScribe 则改「全失败组的尝试方式」，把本来被过滤掉的题重新变成有信号的 cohort。</li>
+    </ul>
+
+    <h2>实践建议与边界</h2>
+    <ul>
+      <li><strong>先把 harness 规格化</strong>：六项关注点（规划/工具/上下文/验证/恢复/终止）与严格 JSON schema 是双通道信用成立的前提；校验失败要显式 fallback 并扣分，避免非法输出白拿默认奖励。</li>
+      <li><strong>锚点必须 loss-masked</strong>：否则策略会直接学会永远克隆 S<sub>0</sub>；β 按 token 数归一化保证 harness 通道权重不随 JSON 长度漂移。</li>
+      <li><strong>残题探针与 1:1 配对不可省</strong>：教师只在冻结检查点的全零残题上调用一次；干净副本的存在是「提示不成为推理时依赖」的关键约束。</li>
+      <li><strong>边界</strong>：教师需访问私有训练 verifier 脚本（评测/生产环境未必有等价特权）；Stage I 的 9 路 rollout + Stage II 的 1:1 扩容带来显著算力开销（论文 B.3 专门讨论异步训练系统与 cohort 采纳率）；结论只在 9B 学生、Terminal/SWE 两主基准及若干迁移基准上验证。</li>
+    </ul>
+
+    <h2>思考题</h2>
+    <details>
+      <summary>1. 为什么「带脚手架更强」不等于「策略学会了」？InScribe 用哪两条实验线证明收益确实进了权重？</summary>
+      <p>带脚手架时，收益可能全部存放在外部程序或上下文提示里，撤掉即消失。InScribe 的第一条证据是 Table 3：在 Stock、Terminus2、OpenHands 三个固定 harness（后两个训练中从未出现）下，InScribe 均显著高于 Stock-harness RL，且无任何生成 harness 或教师提示；第二条是 Stage II 的干净/带提示 1:1 配对——诊断只作为 loss-masked 上下文，成功来自同一份共享权重，而同题干净臂在无诊断时依然受益，且迁移到未训练的 τ²-Bench、BFCL-v3、LiveCodeBench。</p>
+    </details>
+    <details>
+      <summary>2. 式 (2) 的锚点 r<sub>0</sub> 在训练后期为什么「自动退场」？全失败组里 harness 通道还能学到什么？</summary>
+      <p>当 8 个候选全部 status=executed 时，δ<sub>i</sub>=r<sub>i</sub>−r<sub>0</sub>，中心化后常数 r<sub>0</sub> 被减掉，故 A<sup>har</sup><sub>i</sub>=A<sup>sol</sup><sub>i</sub>；论文 Figure 3 显示后半程几乎所有候选都是 executed，因此锚点与 −λ 惩罚主要在早期 harness 尚未成型时起作用。全失败组中所有 r<sub>i</sub>=0 使 A<sup>sol</sup>=0，但只要候选的 status 不同（executed / clone / fallback），δ 仍非零，于是该 cohort 只能教「写通过 schema 的合法 harness」，教不了「怎么解题」——这正是 Stage II 用教师诊断解锁残题的原因。</p>
+    </details>
+    <details>
+      <summary>3. 为什么 C→D 的对照（同样残题、只差诊断可见性）比 Stock RL→hint 更能说明「顺序」的重要性？</summary>
+      <p>C 和 D 从同一个 Stage I 检查点出发、用同一份 2,500 残题与同一记录顺序，唯一变量是诊断是否可见，因此 5.25 / 3.27 的差距可归因于诊断本身；而 Stock RL→hint 与 Base→hint 各自的残题池来自不同起点，起点越强残题越难。三组对比放在一起显示：若先做 200 次 harness 演化再做诊断（D），TB2/SWE-V 达 31.09/60.67；换任何其他第一阶段的 hint 路径仅 24.72–25.09 / 52.53–53.00，甚至低于不带 hint 的 Stage I（26.22/58.47）。说明 harness 演化先把「可被诊断解锁」的题面推到策略能力边缘，诊断才接得上力。</p>
+    </details>
+
+    <h2>参考链接</h2>
+    <ul>
+      <li><a href="https://arxiv.org/abs/2612.30546" target="_blank" rel="noopener">arXiv:2612.30546 · InScribe: Internalizing Scaffolds through Agentic Reinforcement Learning（Sun et al., XPENG Robotics；ICLR 2027）</a></li>
+      <li><a href="https://arxiv.org/abs/2606.23321" target="_blank" rel="noopener">arXiv:2606.23321 · Tmax: A Simple Recipe for Terminal Agents</a> · <a href="https://arxiv.org/abs/2504.07164" target="_blank" rel="noopener">arXiv:2504.07164 · R2E-Gym</a> · <a href="https://arxiv.org/abs/2412.21139" target="_blank" rel="noopener">arXiv:2412.21139 · SWE-Gym</a></li>
+      <li><a href="https://arxiv.org/abs/2402.03300" target="_blank" rel="noopener">arXiv:2402.03300 · GRPO / DeepSeekMath</a> · <a href="https://arxiv.org/abs/2503.14476" target="_blank" rel="noopener">arXiv:2503.14476 · DAPO</a> · <a href="https://arxiv.org/abs/1707.06347" target="_blank" rel="noopener">arXiv:1707.06347 · PPO</a> · <a href="https://arxiv.org/abs/2505.10978" target="_blank" rel="noopener">arXiv:2505.10978 · GiGPO</a></li>
+      <li><a href="https://arxiv.org/abs/2408.08435" target="_blank" rel="noopener">arXiv:2408.08435 · ADAS</a> · <a href="https://arxiv.org/abs/2506.10943" target="_blank" rel="noopener">arXiv:2506.10943 · SEAL</a> · <a href="https://arxiv.org/abs/2607.03935" target="_blank" rel="noopener">arXiv:2607.03935 · HASE</a> · <a href="https://arxiv.org/abs/2608.05446" target="_blank" rel="noopener">arXiv:2608.05446 · EvoHarness-RL</a></li>
+      <li><a href="https://arxiv.org/abs/2606.19348" target="_blank" rel="noopener">arXiv:2606.19348 · DeepSeek-V4（教师 DeepSeek-V4-Flash）</a> · <a href="https://arxiv.org/abs/2506.07982" target="_blank" rel="noopener">arXiv:2506.07982 · τ²-Bench</a> · <a href="https://arxiv.org/abs/2403.07974" target="_blank" rel="noopener">arXiv:2403.07974 · LiveCodeBench</a></li>
+      <li>站内：
+        <a href="daily-2026-09-25-harness-growing.html">Growing Harness</a> ·
+        <a href="daily-2026-12-02-harness-model-or-scaffold.html">Model or Scaffold?</a> ·
+        <a href="daily-2026-12-11-harness-harnessweaver.html">HarnessWeaver</a> ·
+        <a href="daily-2026-10-30-harness-spine.html">Spine</a> ·
+        <a href="daily-2026-12-04-frontline-tmin-reward-hacking.html">TMin</a> ·
+        <a href="daily-2026-12-22-frontline-ccd.html">今日一线：CCD</a> ·
+        <a href="daily-2026-12-22-algo-embedkv.html">今日算法：EmbedKV</a></li>
+    </ul>
+  </article>
+
+  <footer>
+    <p>© 2026 Xuanbo Guo · Built with ♥ and hosted on GitHub Pages</p>
+  </footer>
+
+  <script src="../assets/main.js"></script>
+</body>
+</html>

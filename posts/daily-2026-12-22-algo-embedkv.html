@@ -1,0 +1,211 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>学习笔记｜EmbedKV：一次编码、任意码率截断的 KV 缓存变换编码——从跨层 KLT / token DCT、敏感度加权到死区位平面与 JPEG 2000 式 PCRD-opt，0.5 bpe 追平 BF16、TTFT 0.09 s · Xuanbo Guo</title>
+  <link rel="stylesheet" href="../assets/style.css" />
+</head>
+<body>
+  <nav class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="../index.html">Xuanbo&nbsp;Guo</a>
+      <div class="nav-links">
+        <a href="../index.html#blog">Blog</a>
+        <button id="theme-toggle" aria-label="切换主题">◐</button>
+      </div>
+    </div>
+  </nav>
+
+  <article class="post-body">
+    <a class="back-link" href="../index.html#blog">← 返回博客列表</a>
+    <h1>学习笔记｜EmbedKV：一次编码、任意码率截断的 KV 缓存变换编码</h1>
+    <p class="post-meta">2026-12-22 · 收藏夹：算法 / Infra · 学习笔记<br />
+      来源：Xiaobo Zhao、Peng Yuan Zhou、Daniel E. Lucani（DIGIT, Department of Electrical and Computer Engineering, Aarhus University, Denmark）· <em>EmbedKV: Scalable KV Cache Compression via Embedded Transform Coding</em>（<a href="https://arxiv.org/abs/2612.30841" target="_blank" rel="noopener">arXiv:2612.30841</a>，v1 2026-12-18，cs.LG / cs.IT，14 页 8 图 8 表，12/21 公告批次）。
+      论文数字按原文；「box 小验证」一节为本文写的纯 Python 死区位平面 / PCRD 斜率玩具复核，非论文实测。
+      交叉：
+      <a href="daily-2026-09-01-kv-cache.html">KV Cache 基础</a>、
+      <a href="daily-2026-11-30-algo-streaming-llm.html">StreamingLLM</a>、
+      <a href="daily-2026-11-24-algo-quantization.html">量化三岔路</a>、
+      <a href="daily-2026-12-17-algo-spillkv.html">SpillKV</a>、
+      <a href="daily-2026-12-18-harness-frames-prompt-cache.html">Frames 提示缓存</a>、
+      <a href="daily-2026-12-21-frontline-perry-kv-restoration.html">Perry KV 恢复</a>、
+      <a href="daily-2026-10-13-algo-rope.html">RoPE</a>、
+      <a href="daily-2026-12-22-frontline-ccd.html">今日一线：CCD</a>、
+      <a href="daily-2026-12-22-harness-inscribe.html">今日 Harness：InScribe</a>。</p>
+
+    <h2>背景与动机：把 KV 缓存当「视频流」来编码</h2>
+    <p>
+      远程复用 KV cache 的瓶颈不是显存，而是<strong>链路带宽</strong>。论文给出的算术很直观：BF16 下 Qwen2.5-7B 每 token 占 <strong>57 KB</strong>、Llama-3.1-8B 占 <strong>131 KB</strong>；31.5k token 的 Qwen 缓存为 <strong>1808 MB</strong>，在 10 Gbit/s 链路上仅传输就要 <strong>1.46 s</strong>，而重算 prefill 只要 <strong>0.96 s</strong>——「复用缓存」反而比「重算」更慢。
+    </p>
+    <p>
+      已有熵编码方案（CacheGen、KVTC）在<strong>编码时就把码率钉死</strong>，要服务不同带宽就得存多份副本，且带宽波动时切换档位容易误判。EmbedKV 借用了图像/视频编码里经典的<strong>可伸缩（embedded / scalable）编码</strong>思路：JPEG 2000 的 EBCOT + PCRD-opt 与可伸缩视频编码要求「一次编码、任意前缀可解码」——把 KV cache 写成<strong>一条按率失真斜率排序的比特流</strong>，请求预算 R 就只发前 R·N<sub>el</sub> 比特，前缀自带完整段边界，无需重新编码。论文称一个按目标 rate 单独优化的同速率流只比嵌入流前缀多花 2–4% 比特。
+    </p>
+
+    <h2>机制拆解</h2>
+    <h3>① 总流水线与两部分经典变换</h3>
+    <pre><code>prefill KV
+  -> key 去 RoPE：k~_t = R_t^{-1} k_t（用模型自身频率，含 scaled / 多模态变体）
+  -> 敏感度加权：通道乘 sqrt(w_tau)，w_tau = s_tau^gamma（gamma=1/2）
+  -> 跨层跨头 KLT：p = L*H*d 维向量 x_t（Qwen2.5-7B: p=14,336；Llama-3.1-8B: p=32,768）
+     C = E[(x-mu)(x-mu)^T] = U Lambda U^T，y_t = U^T (x_t - mu)，按方差降序
+  -> token 轴 DCT：把每个分量拆成频率带，构成 G = L*H 个 "pseudo-head" 编码单元
+  -> 死区量化 + 位平面 + 拉普拉斯概率 + GPU rANS 熵编码（每单元最多 20 个平面）
+  -> 下凸包 PCRD-opt 段排序：一条嵌入比特流，任意前缀可截断
+解码：rANS -> 重建系数 -> 逆 KLT -> 逆 token DCT -> key 重旋转 RoPE</code></pre>
+    <p>
+      两个变换作用于<strong>不同轴且可交换</strong>：跨层 KLT 消的是通道（含层间）线性冗余——因为每层读的是同一条残差流，各层 KV 强相关；token DCT 消的是序列方向的低频/高频相关。KLT 基离线在 8 个校准上下文上估计，编码器与解码器共享、<strong>不占码流比特</strong>，但解码端要常驻存储（Qwen 0.8 GB、Llama 4.3 GB / 每种张量，对比逐层基 29 / 134 MB）。
+    </p>
+
+    <h3>② 失真权重：为什么不能用均方误差</h3>
+    <p>
+      像素 MSE 不等于感知质量，KV 的平方误差也不等于模型输出误差。论文先给了一个<strong>局部注意力模型</strong>（式 1–2，按输出投影 W<sub>o</sub><sup>η</sup> 的列范数与 value 方差给 V/K 通道加权），再给出<strong>端到端实测敏感度</strong>（式 3）：
+    </p>
+    <pre><code>s_tau = E[ KL( p(.|clean) || p(.|noisy) ) ] / E[ delta_x^2 ]
+        # 对某个张量 tau=(l, K|V) 加能量 eps*E[x^2] 的高斯噪声（eps=0.01），
+        # 测答案位置上 next-token 分布的 KL 斜率；几何平均后归一化到均值 1
+w_tau = s_tau^(1/2)     # gamma=1/2 做温和压缩
+# 跨层的 s_tau 相差约 4 个数量级；若 gamma=1，少数张量（常是第一层 K）会吃掉大部分码率</code></pre>
+    <p>
+      <strong>近因（recency）权重</strong>同样来自实测：相对距末尾 &gt;2048 的 token，最后 32 个 token 的单位平方误差敏感度高约 <strong>450×（Qwen）/ 520×（Llama）</strong>；回退 64–128 位置仍有 112× / 13×，256–512 位置仍有 28× / 7×。KVTC 用「最后 128 token 不压缩」的硬窗口处理，EmbedKV 则把最后 <strong>32 / 96 / 384</strong> 三个区间划成独立近因带，不做 token DCT、额外乘 w̃≈<strong>21 / 12 / 6</strong>（Qwen），交给码率分配器决定各带拿多少位平面；硬窗口只是 w̃→∞ 的极限情形。
+    </p>
+
+    <h3>③ 死区位平面与拉普拉斯概率（式 4–5）</h3>
+    <pre><code>z = sqrt(w~) · y,   Delta_0 = 2^-10
+m = floor(|z| / Delta_0)                 # 幅值索引
+从最高平面 b_max = floor(log2 max_z m) 逐层向下写位平面；最多 20 平面，b_max 用 6 bit 发送
+收到平面 b 后：步长 Delta_b = 2^b Delta_0，死区宽 2 Delta_b，每多收一个平面步长减半
+重建：sign(z)·(m_b Delta_b + delta)/sqrt(w~)
+      delta = sigma - Delta_b / (exp(Delta_b/sigma) - 1)，截断到 [0, Delta_b/2]
+      # sigma 为拉普拉斯平均绝对值（6 bit 传），delta 是区间上的拉普拉斯质心；
+      # 仍在死区内的系数直接置 0
+alpha = exp(-T/sigma), T = Delta_b
+P(significant | |z|&lt;2T) = (alpha - alpha^2)/(1 - alpha^2)
+P(lower half | z in width-2T interval) = (1 - alpha)/(1 - alpha^2)</code></pre>
+    <p>
+      所有码率共享同一套量化索引，所以<strong>流是真正 embedded 的</strong>：截断后面平面只是把步长变粗，不会让已收到的高位失效。概率模型只用解码端已有的 σ 与当前平面索引，<strong>无需自适应</strong>，因而同一平面的所有单元可并行解码。GPU 上用二进制 rANS 实现（2048 或 8192 系数一个 lane，32-bit 状态 + 16-bit 概率），lane 长度与状态 flush 使实际码流比概率模型估计大 1–4%。论文实测真实 range coder 与 −log<sub>2</sub>p 估计的差距在 <strong>0.02%</strong> 以内。
+    </p>
+
+    <h3>④ PCRD-opt：为什么「斜率排序」等价于 Lagrangian 最优截断（式 6）</h3>
+    <p>
+      编码时对每个单元 u 记录收到前 n 个平面后的 (R<sub>u</sub>(n), D<sub>u</sub>(n))，D<sub>u</sub>(0)=Σz²；把点集化为下凸包，相邻凸包点之间的平面组成一个 segment，斜率 λ=−ΔD/ΔR（即每多花 1 bit 减少的加权失真）。把<strong>所有单元的所有段</strong>按 λ 降序写出，每段带 18 bit 头（单元索引 + 平面数）。由于每个单元沿凸包斜率递减，任意前缀都是「所有 λ 高于某阈值 λ* 的段」的集合，正好是 Lagrangian 问题
+    </p>
+    <pre><code>min_{n_u}  sum_u D_u(n_u)    s.t.  sum_u R_u(n_u) &lt;= R * N_el - R_side
+的解（在凸包点上）；R_side 为 sink token、scale 与段的头开销。
+=> 斜率排序把层、K/V、头、频率带、近因带的位分配一次做完，新预算只需换截断点，无需重编码。</code></pre>
+    <p>
+      这就是 JPEG 2000 的 PCRD-opt（post-compression rate–distortion optimization，Taubman 2000）原样搬到 KV 缓存：先做「压缩后」的 RD 统计，再对已编码的段做全局排序，绕开了编码前逐 rate 跑动态规划的开销。
+    </p>
+
+    <h3>⑤ 主结果：一条流覆盖 67–123× 压缩（Table I / II）</h3>
+    <p>
+      设置：Qwen2.5-7B-Instruct（28 层 / 4 KV 头 / d=128）、Llama-3.1-8B-Instruct（32 层 / 8 KV 头 / d=128），BF16，LongBench 八任务，上下文中间截断到 31.5k token，单张 B200；率为全缓存的 bits per element（bpe），包含 sink token、scale、段头与 lane 开销；成对 bootstrap 95% 显著性。表中 BD-rate 为负表示「同等分数下 EmbedKV 用更少比特」。
+    </p>
+    <table>
+      <thead><tr><th>方法</th><th>Qwen BD-rate</th><th>Qwen R<sub>95%</sub> (bpe)</th><th>Llama BD-rate</th><th>Llama R<sub>95%</sub> (bpe)</th></tr></thead>
+      <tbody>
+        <tr><td><strong>EmbedKV</strong></td><td>—</td><td><strong>0.24（≈67×）</strong></td><td>—</td><td><strong>0.13（≈123×）</strong></td></tr>
+        <tr><td>KVTC</td><td>−46.5%</td><td>0.51‡</td><td>−62.0%</td><td>0.52‡</td></tr>
+        <tr><td>KVTC, no window</td><td>−53.0%</td><td>1.06</td><td>−60.3%</td><td>0.42</td></tr>
+        <tr><td>CacheGen†</td><td>−91.2%</td><td>2.63†</td><td>−94.7%</td><td>1.84</td></tr>
+        <tr><td>KIVI</td><td>−91.4%</td><td>3.17</td><td>−94.9%</td><td>3.00‡</td></tr>
+        <tr><td>KVCodec</td><td>−94.9%</td><td>2.47</td><td>−95.1%</td><td>2.29</td></tr>
+        <tr><td>消融：w/o recency bands</td><td>−39.3%</td><td>0.44</td><td>−45.5%</td><td>0.24</td></tr>
+        <tr><td>消融：per-layer KLT</td><td>−59.3%</td><td>0.57</td><td>−66.8%</td><td>0.42</td></tr>
+        <tr><td>消融：w/o KLT</td><td>−77.5%</td><td>0.93</td><td>−85.4%</td><td>0.94</td></tr>
+      </tbody>
+    </table>
+    <p>
+      † 为 Qwen 加了逐通道均值/最大归一化后的 CacheGen 最好成绩；‡ 为最低实测点（上界）。0.5 bpe（32×）起，一条流与 BF16 <strong>统计上无差异</strong>；0.25 bpe 时 Qwen / Llama 得分 <strong>57.5 / 60.9</strong>，与 <strong>2 倍码率</strong>的 KVTC（0.51 / 0.52 bpe 下 57.9 / 60.3）持平；0.50 bpe 时分别高出 KVTC <strong>1.8 / 1.0</strong> 点（配对 bootstrap 显著）。在两个 VLM（Qwen2.5-VL-7B、LLaVA-OneVision-7B）的 8 个模型-数据集对中，0.25 bpe 前缀有 7 对距 BF16 不超过 1 分。
+    </p>
+    <p>
+      组件消融（IV-I）说明钱花在哪：<strong>跨层 KLT 是最大单项</strong>——0.5 bpe 逐层 KLT 只有 35.4 / 34.7 分，换跨层 KLT 直接到 55.3 / 59.0；0.25 bpe 去掉 KLT 掉 <strong>22.6 / 17.1</strong> 点，BD-rate 相对逐层 KLT 省 59% / 67%、相对无 KLT 省 78% / 85%。Sink token 约 0.002 bpe，去掉后 Llama 掉 <strong>36.7</strong> 点、Qwen 掉 3.9；近因带值 5.5 / 3.2 点（BD-rate 省 39% / 46%）；拉普拉斯概率模型在 Qwen 上值 7.2 点（等加权失真下省 40–42% 比特）；token DCT 在文本 0.25–1 bpe 影响 ≤1.2 点（DCT 换 Haar、质心换中点均无显著差异），但在 2-D 图像 token 上几何很重要：ChartQA 0.5 bpe 时 2-D DCT 保 72.5，光栅序 token DCT 不到 7。
+    </p>
+
+    <h3>⑥ 真实码流与 TTFT（Table V，B200 + 10 Gbit/s）</h3>
+    <pre><code>TTFT = N_bits / B + t_dec + t_step      (7)；重算 = t_prefill + t_step
+Qwen2.5-7B，31.5k token (GovReport)：
+  BF16 16 bpe    1808 MB, t_dec=0       -> 1.46 s @10 Gbit/s（重算 0.96 s）
+  CacheGen L2 2.23 bpe 252 MB, 0.18 s   -> 0.39 s
+  EmbedKV 0.5 bpe 59 MB, 0.03 s         -> 0.09 s   # 分数距 BF16 &lt; 1 点
+  EmbedKV 1.0 bpe 118 MB, 0.04 s        -> 0.15 s
+Llama-3.1-8B：EmbedKV 0.5 bpe 0.20 s；CacheGen L2 0.72 s；重算 1.18 s
+旁信息 @1 bpe：sink+scale+段头 0.005 bpe（31.5k 的 0.5%）；编码 0.5 s(Qwen)/1.2 s(Llama)</code></pre>
+    <p>
+      解码端的关键工程点：Llama p=32,768 的逆 KLT 若用单精度做 S×p × p×p 矩阵乘要 <strong>2.1 s</strong>（比重算还慢）；改用半精度 tensor core，且<strong>先逆 KLT、按频带逐带做</strong>，0.25 bpe 只需乘全量乘积的 12–15%（1 bpe 为 49–78%），与单精度重建至多差一个 BF16 舍入步、分数差在 ±0.4 点内。此外，128K 长上下文 RULER 风格 needle 任务中，0.5/1/2 bpe 下 single-key 与 multi-key 全部 100% 命中（BF16 100%）。
+    </p>
+
+    <h3>⑦ box 小验证：死区位平面嵌入性与 PCRD 斜率排序（纯 Python，非论文实测）</h3>
+    <pre><code># (a) 4 单元 x 8 系数高斯玩具，Delta_0=2^-10，自顶向下收平面（中点重建代替论文拉普拉斯质心）
+plane prefix n=0: D=1.64616340e-02  (全在死区，置 0)
+plane prefix n=1: D=3.42372092e-03
+plane prefix n=2: D=7.37661033e-04
+plane prefix n=3: D=1.42643165e-04
+plane prefix n=4: D=2.84470816e-05
+plane prefix n=5: D=9.13516437e-06  # 单调不增：True，印证「前缀即更粗量化」
+# (b) 3 单元各 3 段 (ΔR, ΔD) 取下凸包后按 λ=-ΔD/ΔR 降序：
+U1: ΔR= 8 ΔD=80.0 λ=10.0000 | U0: 12, 100.0, 8.3333 | U2: 10, 55.0, 5.5000
+U0: ΔR=20 ΔD=40.0 λ= 2.0000 | U1: 18, 25.0, 1.3889 | U2: 22, 14.0, 0.6364
+U0: ΔR=30 ΔD=12.0 λ= 0.4000 | U1: 28, 9.0, 0.3214  | U2: 36, 6.0, 0.1667
+斜率单调不增：True  # 任意前缀恰好是 λ 高于阈值的段集合
+# (c) 算术复核
+16/0.5 = 32x, 16/0.25 = 64x, 16/0.13 = 123.1x
+Qwen BF16: 1808*8/10000 = 1.4464 s + (1.46-1.4464)=0.0136 s = 1.46 s
+EmbedKV 0.5 bpe: 59*8/10000 = 0.0472 + 0.03 + 0.0136 = 0.0908 s ≈ 0.09 s</code></pre>
+
+    <h2>与其它 KV 压缩路线的关系</h2>
+    <ul>
+      <li><strong>与 token 驱逐正交</strong>：<a href="daily-2026-11-30-algo-streaming-llm.html">StreamingLLM</a> 的 attention sink、SnapKV、PyramidKV 决定「留哪些 token」，EmbedKV 决定「留下的元素怎么编码」。论文 IV-J 直接把三者保留的 token 再用逐层 KLT + 敏感度加权编码（ρ∈{0.5,0.25,0.1}、R∈{1,2,4} bpe），说明二者可叠加。</li>
+      <li><strong>与量化/显存内压缩的分工</strong>：<a href="daily-2026-11-24-algo-quantization.html">GPTQ / AWQ / SmoothQuant</a> 与 KIVI / KVQuant 面向权重或显存内 KV；EmbedKV 面向「跨机/分层存储 + 变化的链路带宽」，目标函数是网络传输时间而非仅仅显存占用。</li>
+      <li><strong>与 KV 复用系统的关系</strong>：<a href="daily-2026-12-18-harness-frames-prompt-cache.html">Frames</a> 把 prompt cache 当作上下文第三类资源、<a href="daily-2026-12-21-frontline-perry-kv-restoration.html">Perry</a> 优化本机 PCIe 上的 KV 恢复停顿、<a href="daily-2026-12-17-algo-spillkv.html">SpillKV</a> 做分层记忆与页级路由；EmbedKV 补的是「远端存储到服务 GPU」这一段的可伸缩传输。</li>
+      <li><strong>与 RoPE 的耦合</strong>：跨层 KLT 的协方差统计必须建立在<strong>去旋转</strong>的 key 上（<a href="daily-2026-10-13-algo-rope.html">RoPE</a> 使二阶矩随位置变化），解码后再按原位置重旋转；value 不做此步。</li>
+    </ul>
+
+    <h2>实践建议与边界</h2>
+    <ul>
+      <li><strong>先算传输/重算交叉点</strong>：在本机链路带宽下，若 BF16 缓存传输时间已超过 prefill 重算（本文 1.46 s &gt; 0.96 s），任何「复用」都必须先过压缩这一关。</li>
+      <li><strong>把 KLT 基当模型旁信息部署</strong>：跨层基不进码流但解码端要常驻 0.8–4.3 GB；短上下文或边缘设备可退到逐层 KLT（29 / 134 MB），代价是 BD-rate 变差 59% / 67%。</li>
+      <li><strong>校准要隔离评测集</strong>：论文用 2WikiMQA / MultiFieldQA-en 各 4 个样本校准 KLT 与敏感度；跨数据集校准的 VLM 实验显示 1–2 bpe 内差距 ≤1.4 分，但 0.5 bpe TempCompass 掉 2.3 分。</li>
+      <li><strong>边界</strong>：编码端峰值显存约 13× BF16 缓存（全层批量处理）；C++ 侧/image 2-D DCT 的几何布局对视觉 token 敏感；实验主要覆盖 7B/8B/14B 与 B200 单卡、带宽 1–100 Gbit/s 模型，未验证超大规模 MoE 或跨地域 WAN 丢包场景。</li>
+    </ul>
+
+    <h2>思考题</h2>
+    <details>
+      <summary>1. 为什么「一次编码 + 前缀截断」要求位平面按 PCRD 斜率全局排序，而不是按层或按 token 顺序存储？</summary>
+      <p>不同层、K/V、频率带、近因带的敏感度相差可达 4 个数量级，且同一单元内各平面的边际失真递减。按固定顺序存储时，预算 R 的截断点会一刀切掉后面的重要信息（例如第 20 层或近因带）；PCRD-opt 把每个单元的下凸包段按 λ=−ΔD/ΔR 降序排列，使任意前缀恰好是 Lagrangian 约束 min ΣD_u s.t. ΣR_u≤R 的最优解，从而一条流服务所有码率。</p>
+    </details>
+    <details>
+      <summary>2. 死区量化器为什么天然支持 embedded 码流？式 (4)(5) 的拉普拉斯概率模型为什么不依赖自适应？</summary>
+      <p>幅值索引 m=⌊|z|/Δ<sub>0</sub>⌋ 的二进制位从最高平面往低位写：收到平面 b 等价于用 Δ<sub>b</sub>=2<sup>b</sup>Δ<sub>0</sub> 做均匀量化、死区宽 2Δ<sub>b</sub>，再收一个平面只是步长减半、已有高位不变，因此所有码率共享一套索引。概率模型只依赖该系数 σ（编码器作为 6 bit 边信息发送）与当前平面 T=Δ<sub>b</sub>，二者都是解码端已知量，无需根据已解符号更新统计，于是同一平面的所有 lane 可以单 kernel 并行解码。</p>
+    </details>
+    <details>
+      <summary>3. 为什么跨层 KLT 必须先对 key 去 RoPE，而 value 不需要？敏感度权重 w<sub>τ</sub>=s<sub>τ</sub><sup>1/2</sup> 里的 1/2 次幂起什么作用？</summary>
+      <p>RoPE 把每个 key 通道对按位置角旋转，使 post-RoPE key 的协方差随位置变化，无法用一个全局 KLT 基去相关；去旋转后 k̃<sub>t</sub>=R<sub>t</sub><sup>−1</sup>k<sub>t</sub> 的二阶矩稳定，解码后再旋转回去。value 不经 RoPE，故直接使用。端到端测得的 s<sub>τ</sub> 跨层跨度约 4 个数量级，若取 γ=1，首层 key 等极少数张量会吸走绝大部分码率、伤及其他层；γ=1/2 保留「哪层更重要」的排序同时压平极端值，论文消融显示它在 Llama 上相对 MSE 加权 1 bpe 增益 12.7 点。</p>
+    </details>
+
+    <h2>参考链接</h2>
+    <ul>
+      <li><a href="https://arxiv.org/abs/2612.30841" target="_blank" rel="noopener">arXiv:2612.30841 · EmbedKV: Scalable KV Cache Compression via Embedded Transform Coding（Zhao, Zhou, Lucani；Aarhus University）</a></li>
+      <li><a href="https://arxiv.org/abs/2608.14191" target="_blank" rel="noopener">arXiv:2608.14191 · KV Cache Compression Through the Lens of Transform Coding</a> · <a href="https://arxiv.org/abs/2505.00570" target="_blank" rel="noopener">arXiv:2505.00570 · FreqKV</a> · <a href="https://arxiv.org/abs/2510.09665" target="_blank" rel="noopener">arXiv:2510.09665 · LMCache</a></li>
+      <li><a href="https://arxiv.org/abs/2309.17453" target="_blank" rel="noopener">arXiv:2309.17453 · StreamingLLM / Attention Sinks</a> · <a href="https://arxiv.org/abs/2404.06654" target="_blank" rel="noopener">arXiv:2404.06654 · RULER</a></li>
+      <li>经典文献：Taubman, <em>High Performance Scalable Image Compression with EBCOT</em>（IEEE TIP 2000）与 JPEG 2000 的 PCRD-opt；Duda et al., <em>The Use of Asymmetric Numeral Systems as an Accurate Replacement for Huffman Coding</em>（PCS 2015）；CacheGen（SIGCOMM 2024）、KVTC（ICLR 2026）、KIVI（ICML 2024）、LongBench（ACL 2024）。</li>
+      <li>站内：
+        <a href="daily-2026-09-01-kv-cache.html">KV Cache 基础</a> ·
+        <a href="daily-2026-11-30-algo-streaming-llm.html">StreamingLLM</a> ·
+        <a href="daily-2026-11-24-algo-quantization.html">量化三岔路</a> ·
+        <a href="daily-2026-12-17-algo-spillkv.html">SpillKV</a> ·
+        <a href="daily-2026-12-18-harness-frames-prompt-cache.html">Frames</a> ·
+        <a href="daily-2026-12-21-frontline-perry-kv-restoration.html">Perry</a> ·
+        <a href="daily-2026-10-13-algo-rope.html">RoPE</a> ·
+        <a href="daily-2026-12-22-frontline-ccd.html">今日一线：CCD</a> ·
+        <a href="daily-2026-12-22-harness-inscribe.html">今日 Harness：InScribe</a></li>
+    </ul>
+  </article>
+
+  <footer>
+    <p>© 2026 Xuanbo Guo · Built with ♥ and hosted on GitHub Pages</p>
+  </footer>
+
+  <script src="../assets/main.js"></script>
+</body>
+</html>

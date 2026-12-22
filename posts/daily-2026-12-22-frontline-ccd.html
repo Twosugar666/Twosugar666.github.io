@@ -1,0 +1,206 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>一线追踪｜CCD：把「唯一参考答案」的信用扩散到整张词表——GRPO / DAPO 六基准平均 +2.4–4.7 点，10 万次替换验证上下文可互换性 · Xuanbo Guo</title>
+  <link rel="stylesheet" href="../assets/style.css" />
+</head>
+<body>
+  <nav class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="../index.html">Xuanbo&nbsp;Guo</a>
+      <div class="nav-links">
+        <a href="../index.html#blog">Blog</a>
+        <button id="theme-toggle" aria-label="切换主题">◐</button>
+      </div>
+    </div>
+  </nav>
+
+  <article class="post-body">
+    <a class="back-link" href="../index.html#blog">← 返回博客列表</a>
+    <h1>一线追踪｜CCD：把「唯一参考答案」的信用扩散到整张词表</h1>
+    <p class="post-meta">2026-12-22 · 收藏夹：RL · 一线追踪<br />
+      来源：Wenze Lin（项目 lead / 共同一作）、Xitai Jiang（共同一作）、Jiale Zhao（共同一作）、Qianli Ma、Jiyuan Long、Fukang Wen、Yining Li、Hui Wu、Liyuan Chen、Shuoling Liu、Jiangpeng Yan、Gao Huang（通讯），清华大学 / 北京航空航天大学 / 易方达基金 · <em>Contextual Credit Diffusion for LLM Post-training</em>（<a href="https://arxiv.org/abs/2612.30570" target="_blank" rel="noopener">arXiv:2612.30570</a>，v1 2026-12-18，cs.AI，12/21 公告批次）。
+      论文数字按原文；「box 小验证」一节为本文写的纯 Python 玩具复核，非论文实测。
+      交叉：
+      <a href="daily-2026-09-16-algo-grpo.html">GRPO</a>、
+      <a href="daily-2026-09-04-algo-dapo.html">DAPO</a>、
+      <a href="daily-2026-12-08-frontline-veilgrpo.html">VeilGRPO</a>、
+      <a href="daily-2026-12-07-frontline-grpo-critical-batch-size.html">GRPO 关键批量</a>、
+      <a href="daily-2026-12-22-harness-inscribe.html">今日 Harness：InScribe</a>、
+      <a href="daily-2026-12-22-algo-embedkv.html">今日算法：EmbedKV</a>。</p>
+
+    <h2>一句话结论</h2>
+    <p>
+      RLVR 与 SFT 看起来是两套后训练范式，却共享同一个「强迫参考 token」的目标：每个位置只给一个参考 token（采样的动作或标签）打分，其余词表全被当成负面。<strong>Contextual Credit Diffusion（CCD）</strong>把这份信用按「当前上下文下的 logit 差」指数扩散到邻近 token，不需要教师模型，即可作为即插即用的稠密奖励挂到 GRPO / DAPO / SFT 上：六个数学推理基准上 RL 平均提升 <strong>2.4–4.7 点</strong>、SFT 提升 <strong>2.9–3.2 点</strong>，单步训练开销仅 <strong>+1.6%–3.9%</strong>。
+    </p>
+
+    <h2>背景：forced-reference 目标的盲区</h2>
+    <p>
+      把 PPO / GRPO 与 SFT 写成统一形式：
+    </p>
+    <pre><code>L = -E_t [ w_t * log pi_theta(a_t^ref | s_t) ]
+  w_t = A_t (RL 中本步优势)  或  1 (SFT 中常数)
+  a_t^ref = 采样动作 (RL)    或  真值标签 (SFT)</code></pre>
+    <p>
+      求解一道数学题往往有多条等价写法："x = 3"、"the answer is 3"、"the value of x is 3" 都能通向同一答案，但 forced-reference 在每一步只把信用压在唯一参考 token 上，其他候选只通过 softmax 归一化间接受影响，模型无法分辨「zero」和「apple」哪一个更接近参考。已有修补各有短板：
+    </p>
+    <ul>
+      <li><strong>DFT</strong>（<a href="https://arxiv.org/abs/2508.05629" target="_blank" rel="noopener">arXiv:2508.05629</a>）：非参考 token 一律给 0；<strong>OTR</strong>（<a href="https://arxiv.org/abs/2509.26313" target="_blank" rel="noopener">arXiv:2509.26313</a>）：非参考 token 一律给同一个负常数——都把整个词表「一视同仁」。</li>
+      <li><strong>OPD</strong>（on-policy distillation，综述见 <a href="https://arxiv.org/abs/2604.00626" target="_blank" rel="noopener">arXiv:2604.00626</a>）：用教师 log-prob 比值给稠密信号，但要额外维护一个强教师模型。</li>
+    </ul>
+    <p>
+      CCD 的切入点是 LM head 的几何：最后一层隐状态 h<sub>t</sub> 定义了「上下文方向」，词表列向量 W<sub>a</sub> 在该方向上的投影就是 logit(a) = h<sub>t</sub>·W<sub>a</sub>。因此两 token 的 <strong>logit 差</strong> |h<sub>t</sub>·(W<sub>a</sub> − W<sub>a_ref</sub>)| 直接度量了它们在<strong>当前上下文</strong>下的预测可互换程度——同一个 token 在不同上下文里可互换对象完全不同，这正是一份上下文相关的稠密奖励该有的性质。
+    </p>
+
+    <h2>机制拆解</h2>
+    <h3>① CCD 系数与稠密奖励</h3>
+    <pre><code>d(a, a_ref) = |h_t · (W_a - W_{a_ref})| = |logit(a) - logit(a_ref)|
+phi(a, s_t) = exp( -d(a, a_ref) / tau )        # stop-gradient，phi(a_ref)=1
+r_CCD(a, s_t) = w_t · phi(a, s_t)
+             = { A_t · phi(a, s_t)   for RL
+               { 1   · phi(a, s_t)   for SFT
+J = (1/T) sum_t sum_{a in T_t} pi_theta(a | x_{&lt;t}) · r_CCD(a, s_t)
+L = -(1/T) sum_t sum_{a in T_t} sg[pi_theta] · sg[phi] · log pi_theta(a | x_{&lt;t})</code></pre>
+    <p>
+      几个实现要点：
+    </p>
+    <ul>
+      <li><strong>top-k=10</strong>：只在当前 policy 的 top-10 token 上求和，以省显存；但 <strong>a_ref 无论是否入选都强制加入</strong> T<sub>t</sub>，保证主监督不丢。额外显存按序长 8192、k=10、bf16 估约 8192×10×2 ≈ <strong>160 KB/序列</strong>，额外 FLOPs 为 k·d 而非 |V|·d。</li>
+      <li><strong>τ 的不对称设置</strong>：RL 用 <strong>τ=5.0</strong>（采样分布本身已较集中，需要更平滑的扩散）；SFT 用 <strong>τ=1.0</strong>（真值标签可能与当前预测差很远，扩散太宽会误奖无关 token）。附录 B 给出 τ 与 top-k 消融。</li>
+      <li><strong>双 stop-gradient</strong>：π 与 φ 都当常数，只通过 log π 回传，本质上是把 one-hot 目标换成期望奖励的策略梯度形式。</li>
+    </ul>
+
+    <h3>② 与 DFT / OTR / OPD 的区别</h3>
+    <table>
+      <thead><tr><th>方法</th><th>参考 token 奖励</th><th>非参考 token 奖励</th><th>是否上下文相关</th><th>需教师</th></tr></thead>
+      <tbody>
+        <tr><td>GRPO / PPO（RL）</td><td>A<sub>t</sub></td><td>仅经 softmax 归一化间接受罚</td><td>—</td><td>否</td></tr>
+        <tr><td>SFT</td><td>1</td><td>同上</td><td>—</td><td>否</td></tr>
+        <tr><td>DFT</td><td>1</td><td>0</td><td>否</td><td>否</td></tr>
+        <tr><td>OTR</td><td>1</td><td>统一负常数</td><td>否</td><td>否</td></tr>
+        <tr><td>OPD</td><td colspan="2">log(π<sub>teacher</sub> / π<sub>θ</sub>) 逐 token</td><td>是（经教师分布）</td><td><strong>是</strong></td></tr>
+        <tr><td><strong>CCD</strong></td><td>w<sub>t</sub></td><td>w<sub>t</sub>·exp(−|Δlogit|/τ)</td><td><strong>是（模型自身 logit）</strong></td><td><strong>否</strong></td></tr>
+      </tbody>
+    </table>
+
+    <h3>③ RL 主结果（Table 1，avg@16，%）</h3>
+    <p>
+      训练数据 DAPO-MATH-17K、verl 框架；GRPO 3 epoch / batch 64 / 660 步 / 每 prompt 8 条采样，DAPO 10 epoch / generation batch 256 / training batch 64 / 550 步；六个基准为 AIME24、AIME25、AMC、MATH500、Minerva、OlympiadBench。
+    </p>
+    <table>
+      <thead><tr><th>底座</th><th>方法</th><th>AIME24</th><th>AIME25</th><th>AMC</th><th>MATH500</th><th>Minerva</th><th>Olympiad</th><th>平均</th></tr></thead>
+      <tbody>
+        <tr><td rowspan="4">Qwen3-1.7B-Base</td><td>Initial</td><td>4.1</td><td>1.7</td><td>23.2</td><td>48.9</td><td>8.9</td><td>17.1</td><td>17.3</td></tr>
+        <tr><td>GRPO</td><td>5.0</td><td>2.6</td><td>25.7</td><td>58.4</td><td>11.3</td><td>20.8</td><td>20.6</td></tr>
+        <tr><td><strong>GRPO+CCD</strong></td><td>14.0</td><td>4.2</td><td>28.9</td><td>64.7</td><td>14.6</td><td>23.5</td><td><strong>25.0</strong></td></tr>
+        <tr><td>DAPO → DAPO+CCD</td><td>6.7→12.1</td><td>2.3→4.8</td><td>28.1→27.3</td><td>57.5→68.3</td><td>10.6→13.1</td><td>19.8→21.9</td><td>20.8→<strong>24.6</strong></td></tr>
+        <tr><td rowspan="4">Qwen3-4B-Base</td><td>Initial</td><td>9.3</td><td>6.1</td><td>36.6</td><td>60.6</td><td>14.8</td><td>27.1</td><td>25.8</td></tr>
+        <tr><td>GRPO</td><td>10.6</td><td>13.1</td><td>40.3</td><td>74.2</td><td>17.2</td><td>30.0</td><td>30.9</td></tr>
+        <tr><td><strong>GRPO+CCD</strong></td><td>11.4</td><td>15.2</td><td>45.3</td><td>75.2</td><td>21.1</td><td>34.4</td><td><strong>33.8</strong></td></tr>
+        <tr><td>DAPO → DAPO+CCD</td><td>9.6→7.3</td><td>8.4→12.7</td><td>41.7→46.5</td><td>74.4→75.4</td><td>16.8→20.0</td><td>31.5→34.8</td><td>30.4→<strong>32.8</strong></td></tr>
+        <tr><td rowspan="4">Qwen3-8B-Base</td><td>Initial</td><td>10.8</td><td>8.5</td><td>37.6</td><td>61.1</td><td>15.6</td><td>27.7</td><td>26.9</td></tr>
+        <tr><td>GRPO</td><td>12.5</td><td>14.1</td><td>48.0</td><td>74.5</td><td>20.4</td><td>34.5</td><td>34.0</td></tr>
+        <tr><td><strong>GRPO+CCD</strong></td><td>18.5</td><td>17.1</td><td>48.5</td><td>76.4</td><td>22.0</td><td>36.1</td><td><strong>36.4</strong></td></tr>
+        <tr><td>DAPO → DAPO+CCD</td><td>8.3→13.8</td><td>12.5→22.3</td><td>50.6→52.3</td><td>76.7→78.7</td><td>16.8→26.2</td><td>38.0→37.9</td><td>33.8→<strong>38.5</strong></td></tr>
+      </tbody>
+    </table>
+    <p>
+      注意不是每一格都单调上升：例如 4B DAPO+CCD 在 AIME24 上 9.6→7.3、1.7B DAPO+CCD 在 AMC 上 28.1→27.3、8B DAPO+CCD 在 Olympiad 上 38.0→37.9；论文主张的是六个基准<strong>均值</strong>稳定改善（+2.4 至 +4.7 点）。
+    </p>
+
+    <h3>④ SFT 主结果（Table 2）与替换实验</h3>
+    <p>
+      SFT 数据在 Int 数据集（&gt;4,500 道竞赛数学题与分步解答），3 epoch；对比 SFT、DFT、EAFT、Label Smoothing。CCD 在 4B / 8B 上均分 <strong>33.8→36.7</strong>（+2.9）与 <strong>36.2→39.4</strong>（+3.2），其中 8B  MATH500 达 80.6、OlympiadBench 达 40.0，均为全表最高；Label Smoothing 则大幅掉点（4B 23.7、8B 28.9），说明「无差别压低参考 token」与「按上下文扩散信用」不是一回事。
+    </p>
+    <p>
+      为了验证 φ 确实度量了「可互换性」而非随手造的相似度，论文做了<strong>替换实验</strong>：混合 3,000 条 RL 训练 rollout 与 3,000 条 SFT 真值回复（Qwen3-4B-Base、τ=5），采样 10,000 个位置、凑满 100,000 个 φ&gt;0.1 的非参考候选 token；把每个候选替换进原位置后做两次独立贪婪续写，提取最终答案比较<strong>是否完全一致</strong>（两个错答案相同也算一致，一对一对错算不一致）：
+    </p>
+    <table>
+      <thead><tr><th>候选来源</th><th>φ 条件</th><th>最终答案一致率</th></tr></thead>
+      <tbody>
+        <tr><td>随机词表替换（10 次/位置）</td><td>—</td><td>58%</td></tr>
+        <tr><td>CCD 高信用候选</td><td>φ &gt; 0.1</td><td><strong>&gt; 80%</strong></td></tr>
+        <tr><td>CCD 极高信用候选</td><td>φ &gt; 0.9</td><td><strong>100%</strong></td></tr>
+      </tbody>
+    </table>
+    <p>
+      同时Figure 3 右图显示 top-10 中大多数 token 的 φ &lt; 0.1——每个位置真正可互换的候选只占极小部分，这也解释了为什么 τ 与 top-k 必须保守。
+    </p>
+
+    <h3>⑤ 训练开销（Table 3）</h3>
+    <table>
+      <thead><tr><th>设定</th><th>Baseline (s/step)</th><th>+CCD (s/step)</th><th>额外开销</th></tr></thead>
+      <tbody>
+        <tr><td>Qwen3-1.7B-Base, GRPO</td><td>146.81</td><td>149.18</td><td>+1.6%</td></tr>
+        <tr><td>Qwen3-4B-Base, GRPO</td><td>271.24</td><td>278.05</td><td>+2.5%</td></tr>
+        <tr><td>Qwen3-8B-Base, GRPO</td><td>107.87</td><td>112.04</td><td>+3.9%</td></tr>
+      </tbody>
+    </table>
+
+    <h3>⑥ box 小验证：τ 如何控制信用宽度（纯 Python，非论文实测）</h3>
+    <pre><code># 玩具 5 token，参考 "3(ref)" logit=6.0，概率 [0.55,0.15,0.10,0.08,0.12]
+tau=1: phi = 3(ref):1.0000, three:0.7408, 0:0.1653, !:0.0302, apple:0.0009
+       E[pi*phi] = 0.6802 (one-hot = 0.5500, 多出的近义信用 = 0.1302)
+tau=5: phi = 3(ref):1.0000, three:0.9418, 0:0.6977, !:0.4966, apple:0.2466
+       E[pi*phi] = 0.8304 (one-hot = 0.5500, 多出的近义信用 = 0.2804)
+# 按 Table 1 六列逐行重算均值（与论文 Avg 列的舍入差 &lt;= 0.02）：
+1.7B GRPO 20.63 -> 24.98 (+4.35 pp) | DAPO 20.83 -> 24.58 (+3.75 pp)
+4B   GRPO 30.90 -> 33.77 (+2.87 pp) | DAPO 30.40 -> 32.78 (+2.38 pp)
+8B   GRPO 34.00 -> 36.43 (+2.43 pp) | DAPO 33.82 -> 38.53 (+4.72 pp)</code></pre>
+    <p>
+      读法：τ=1 时信用几乎只落在 "three" 上，τ=5 时 "0" 甚至 "apple" 也分到额外信用——这与论文「RL 用 5、SFT 用 1」的分工一致。均值重算与论文 Avg 列逐项吻合（最多 0.02 的显示舍入差）。
+    </p>
+
+    <h2>与近期工作的关系与边界</h2>
+    <ul>
+      <li><strong>和 GRPO / DAPO 类改进正交</strong>：CCD 改的是「token 级奖励」，不改组相对优势估计或采样调度；<a href="daily-2026-12-07-frontline-grpo-critical-batch-size.html">关键批量</a> 调的是题间/题内噪声与 rollout 预算，<a href="daily-2026-12-08-frontline-veilgrpo.html">VeilGRPO</a> 调的是 rollout 与更新阶段的观测边界，理论上可与 CCD 叠加。</li>
+      <li><strong>和「失败组无信号」类工作的分工</strong>：<a href="daily-2026-12-04-frontline-tmin-reward-hacking.html">TMin</a> 与今日 Harness 的 <a href="daily-2026-12-22-harness-inscribe.html">InScribe</a> 解决的是「整组全零、 advantage 为 0」，CCD 解决的是「有正优势但只照亮一个 token」；两者作用在不同层级。</li>
+      <li><strong>局限</strong>：φ 是模型<strong>自身</strong> logit 的局部代理，不保证扩散到的候选在长链条上真的等价（替换实验只测单 token 替换后的最终答案一致率）；top-k=10 与 τ 需要按模型能力调，且只验证了数学推理，未覆盖工具调用/长程 agent 任务；对 RL 而言，若 advantage 为负，φ 也会把惩罚扩散到邻近 token，论文未在正文中单独拆解负优势下的行为细节。</li>
+    </ul>
+
+    <h2>实践建议</h2>
+    <ul>
+      <li>先把 CCD 当成 <strong>loss 层即插即用插件</strong>：缓存本步 top-10 log-prob 与 reference logit，φ 用 stop-gradient，无需新增教师模型或推理调用。</li>
+      <li>RL 与 SFT 分开调 τ（论文分别 5.0 / 1.0），务必保留 a_ref ∈ T<sub>t</sub>，否则低概率真值会被 top-k 截断。</li>
+      <li>用「高 φ 候选替换后最终答案一致率」做本地 sanity check：如果高 φ 段一致率上不去，说明当前模型 logit 不能充当可互换性代理，不宜直接上 CCD。</li>
+    </ul>
+
+    <h2>思考题</h2>
+    <details>
+      <summary>1. 为什么 logit 差 |h<sub>t</sub>·(W<sub>a</sub> − W<sub>a_ref</sub>)| 是「上下文相关」的，而词向量余弦相似度不是？</summary>
+      <p>h<sub>t</sub> 由前文决定，而且被 layer norm 稳定了范数；logit 差是 (W<sub>a</sub> − W<sub>a_ref</sub>) 在当前上下文方向 h<sub>t</sub> 上的投影，因此同一对 token 在不同上下文里可得完全不同的距离（例如 "3" 在数学题与门牌号中的近邻不同）。词向量余弦只取决于 W 的两列本身，与 h<sub>t</sub> 无关，是上下文无关的内积几何。</p>
+    </details>
+    <details>
+      <summary>2. CCD 与 label smoothing 都把概率质量分给非参考 token，为什么实验中 label smoothing 大幅掉点而 CCD 涨点？</summary>
+      <p>label smoothing 把固定均匀质量分给<strong>全词表</strong>，包括在当前上下文中语义完全不可能的 token，等于无差别抬高噪音；CCD 只把信用按 exp(−|Δlogit|/τ) 给 top-k 中 logit 接近参考的少数候选，且 φ 由当前上下文决定。论文替换实验佐证：φ&gt;0.9 的候选替换后答案一致率 100%，而随机词表替换只有 58%。</p>
+    </details>
+    <details>
+      <summary>3. RL 场景下 A<sub>t</sub> 可能为负。把 r<sub>CCD</sub> = A<sub>t</sub>·φ 扩展到全词表会带来什么风险，top-k 截断起什么作用？</summary>
+      <p>当 A<sub>t</sub>&lt;0 时，φ 越大（越接近参考 token 的近义候选）受到的惩罚越大，这在语义近义的候选之间可能过度抑制；而 φ≈0 的远处 token 惩罚近于 0，靠 softmax 归一化相对抬升。top-k=10 把扩散限制在当前 policy 认为最可能的少数 token，避免对长尾施加无意义梯度；同时强制包含 a_ref 保证主信号不丢。论文对 τ 与 top-k 做了消融（附录 B），实装时应在目标任务上重新扫这两个超参。</p>
+    </details>
+
+    <h2>参考链接</h2>
+    <ul>
+      <li><a href="https://arxiv.org/abs/2612.30570" target="_blank" rel="noopener">arXiv:2612.30570 · Contextual Credit Diffusion for LLM Post-training（Lin et al., Tsinghua / Beihang / E Fund）</a></li>
+      <li><a href="https://arxiv.org/abs/2402.03300" target="_blank" rel="noopener">arXiv:2402.03300 · DeepSeekMath / GRPO（Shao et al.）</a> · <a href="https://arxiv.org/abs/2503.14476" target="_blank" rel="noopener">arXiv:2503.14476 · DAPO（Yu et al.）</a></li>
+      <li><a href="https://arxiv.org/abs/1707.06347" target="_blank" rel="noopener">arXiv:1707.06347 · PPO（Schulman et al.）</a> · <a href="https://arxiv.org/abs/2508.05629" target="_blank" rel="noopener">arXiv:2508.05629 · DFT</a> · <a href="https://arxiv.org/abs/2509.26313" target="_blank" rel="noopener">arXiv:2509.26313 · One-Token Rollout</a> · <a href="https://arxiv.org/abs/2604.00626" target="_blank" rel="noopener">arXiv:2604.00626 · OPD 综述</a></li>
+      <li>站内：
+        <a href="daily-2026-09-16-algo-grpo.html">GRPO</a> ·
+        <a href="daily-2026-09-04-algo-dapo.html">DAPO</a> ·
+        <a href="daily-2026-12-08-frontline-veilgrpo.html">VeilGRPO</a> ·
+        <a href="daily-2026-12-07-frontline-grpo-critical-batch-size.html">GRPO 关键批量</a> ·
+        <a href="daily-2026-12-04-frontline-tmin-reward-hacking.html">TMin</a> ·
+        <a href="daily-2026-12-22-harness-inscribe.html">今日 Harness：InScribe</a> ·
+        <a href="daily-2026-12-22-algo-embedkv.html">今日算法：EmbedKV</a></li>
+    </ul>
+  </article>
+
+  <footer>
+    <p>© 2026 Xuanbo Guo · Built with ♥ and hosted on GitHub Pages</p>
+  </footer>
+
+  <script src="../assets/main.js"></script>
+</body>
+</html>
