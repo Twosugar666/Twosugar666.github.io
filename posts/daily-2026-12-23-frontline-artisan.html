@@ -1,0 +1,214 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>一线追踪｜ARTISAN：不更新权重，用「专家—agent 差距」练出新硬件的 kernel 优化知识——40 个未见 Trainium 2 kernel 全验证、几何平均 1.58×，跨 4 种加速器迁移 · Xuanbo Guo</title>
+  <link rel="stylesheet" href="../assets/style.css" />
+</head>
+<body>
+  <nav class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="../index.html">Xuanbo&nbsp;Guo</a>
+      <div class="nav-links">
+        <a href="../index.html#blog">Blog</a>
+        <button id="theme-toggle" aria-label="切换主题">◐</button>
+      </div>
+    </div>
+  </nav>
+
+  <article class="post-body">
+    <a class="back-link" href="../index.html#blog">← 返回博客列表</a>
+    <h1>一线追踪｜ARTISAN：不更新权重，用「专家—agent 差距」练出新硬件的 kernel 优化知识</h1>
+    <p class="post-meta">2026-12-23 · 收藏夹：Infra / Agent · 一线追踪<br />
+      来源：Yufan Du（UCLA）、Xuanfei Ren（UW–Madison）、Shaojie Xiang（Amazon）、Jason Cong（UCLA，通讯）· <em>Artisan: Unlocking LLM Kernel Optimization on Hardware Agents Have Yet to Master</em>（<a href="https://arxiv.org/abs/2612.36066" target="_blank" rel="noopener">arXiv:2612.36066</a>，v1 2026-12-22，cs.LG，12/23 公告批次；21 页、5 图、16 表）。
+      数字均为论文自报；「box 小验证」一节为本文用纯 Python 复算论文表格与判据，非论文实测。
+      交叉：
+      <a href="daily-2026-10-30-batch-invariance-kernel-agent.html">Batch Invariance / BIEvolve</a>、
+      <a href="daily-2026-12-22-harness-inscribe.html">今日前一日 Harness：InScribe</a>、
+      <a href="daily-2026-12-11-harness-harnessweaver.html">HarnessWeaver</a>、
+      <a href="daily-2026-12-23-harness-leah.html">今日 Harness：LEAH</a>、
+      <a href="daily-2026-12-23-algo-coverpipe.html">今日算法：CoverPipe</a>。</p>
+
+    <h2>一句话结论</h2>
+    <p>
+      LLM agent 在成熟 GPU 上写 kernel 已接近专家，但换到新加速器（Trainium 2）就明显掉队。<strong>ARTISAN</strong> 不微调模型权重，而是拿<strong>少量专家 kernel 与 agent 自己解的「差距」</strong>当学习信号：把差距拆成逐级实测的优化阶梯，从中学出「诊断工具 φ + 优化指南 g」，再用从未见过专家代码的独立 writer 做准入测试。10 个练习 kernel 产出的 88 件知识，让 40 个未见 Trainium 2 kernel <strong>40/40 全部通过数值验证、相对 NKIPy 几何平均 1.58×</strong>，并把四种既有 agentic 优化框架的分数放大 <strong>1.39–3.41×</strong>。
+    </p>
+
+    <h2>背景：为什么「会用 tiling」不等于「会优化新硬件」</h2>
+    <p>
+      加速器进入年度迭代，而写出高效 kernel 往往要几天到几周。论文把 agent 与专家之间的差距拆成两类互补的<strong>硬件专属知识缺口</strong>（§1、Figure 2）：
+    </p>
+    <ul>
+      <li><strong>诊断「该优化什么」（Diagnosis）</strong>：profiler 给出的是原始信号，把它们翻译成「本机上的可行动瓶颈」需要硬件语境。受控实验中，给 agent 同一条修复规则与执行反馈，只额外加一份<strong>指出待修区域</strong>的诊断报告，目标与留出 shape 上通过验证的候选数就从 <strong>6/120 升到 119/120</strong>。</li>
+      <li><strong>实现「该怎么优化」（Realization）</strong>：方向对了，落地仍依赖内存放置、布局、计算调度等耦合决策。给定同一个目标设计，agent 仅靠自己写的经验笔记只在 <strong>11/480</strong> 个候选里实现出来；换上解释硬件实现细节的 worked guide 后是 <strong>480/480</strong>，两核延迟分别从 2,112→1,390 μs、223→148 μs。</li>
+    </ul>
+    <p>
+      官方硬件文档描述特性与接口，但没告诉 agent「当前这份代码到底哪里浪费」；只看自己的执行反馈，又受限于 agent 自己碰巧探索到的策略。专家 kernel 则同时示范了「能达到什么」和「具体怎么落到硅片上」。关键洞察：<strong>不要模仿专家代码，而是拿专家与 agent 的差距定位 agent 尚未发现的决策，再用真机测量筛掉偶然的实现差异</strong>。这和本站 <a href="daily-2026-10-30-batch-invariance-kernel-agent.html">BIEvolve</a> 关注「生成的 kernel 是否在不同 batch 下数值一致」是不同层面的问题：一个是正确性不变量，一个是硬件知识获取。
+    </p>
+
+    <h2>机制拆解</h2>
+    <h3>① 问题形式化：冻结 writer，只学外部知识</h3>
+    <p>
+      任务 <code>t ~ D_H</code> 由 kernel 规格（语义、shape、dtype）与参考实现 <code>r_t</code> 组成；可用知识 <code>S_H = (D, E, {(t, x_t) : t ∈ P})</code> 包括文档 <code>D</code>、harness <code>E = (M, C, T, P)</code>（编译、数值校验 <code>C_t(k)∈{0,1}</code>、延迟测量 <code>T(k)</code>、profiling <code>P(k)</code>）以及练习集 <code>P</code> 上的专家 kernel <code>x_t</code>；未见集 <code>U</code> 与 <code>P</code> 互斥且在学习完成后才揭示。writer 被抽象成固定权重、固定 prompt 与控制流的策略 <code>π_θ</code>，在预算 <code>B</code> 内反复提候选并看执行反馈：<code>K = Loop_B(π_θ; t, A)</code>。
+    </p>
+    <pre><code>目标（Eq. 1）：max_A  E_{t~D_H} [ log( T(r_t) / T(k*_t(A_t)) ) ]
+   k*_t(A) = argmin_{k∈K, C_t(k)=1} T(k)      # 最快且通过数值验证的候选
+   若全部未通过验证，记 k*_t = r_t（只用于打分，得 1×）
+   A_t = ρ(t; A) ⊆ A 为选择器挑出的支持；目标即最大化几何平均加速比</code></pre>
+    <p>
+      「不改模型权重」是 ARTISAN 与 <a href="daily-2026-12-22-harness-inscribe.html">InScribe</a>（把脚手架经 RL 内化进权重、评测时撤除）最根本的分工：ARTISAN 把知识留在可审计、可跨模型/跨流程复用的外部库里，writer 与专家证据严格隔离（Contrast / Extract 角色能看到专家，Sample writer 只能看到选出的支持与自己的反馈）。
+    </p>
+
+    <h3>② Contrast：把「端点差距」拆成逐级实测的阶梯</h3>
+    <p>
+      只比较 writer 最快解 <code>k_0</code> 和专家 <code>x_t</code>，看不出几十处实现差异里哪些真正决定性能。Contrast 从 <code>k_0</code> 出发，每步比较代码、逐 tensor 流量、引擎利用率与时间线，找出专家有而 <code>k_{i-1}</code> 缺的一个决策 <code>Δ_i</code>，构造 <code>k_i = k_{i-1} ⊕ Δ_i</code>；只有同时满足验证通过且严格变快才接受这一级：
+    </p>
+    <pre><code>Eq. (2)  C_t(k_i) = 1  且  T(k_i) &lt; T(k_{i-1})
+停止条件：T(k_m) ≤ (1+ε) T(x_t)  或耗尽对比预算；主实验 ε = 0.03
+每一级 k_{i-1} → k_i 既证明「该决策在此实现语境下确有收益」，
+也暴露「做出这个决策时硬件行为发生了什么变化」，供 Extract 写成知识</code></pre>
+    <p>
+      这个阶梯把结果性的端点比较变成了可监督的中间态：例如当改变计算映射使 vector engine 工作量下降而 tensor engine 工作量不变时，测量值能直接指出收益来源，而不是让 agent 从两端代码反推。
+    </p>
+
+    <h3>③ Extract + 独立使用准入：知识必须「可被别人用出来」</h3>
+    <p>
+      库中每件事都以硬件行为而非任务语义书写，分两类：<strong>诊断工具 φ</strong>（对候选代码与 profiler 信息算出一条发现，如「某个 operand 被反复从片外重载」）和<strong>优化指南 g</strong>（说明何时适用、如何在本机 H 上实现、如何验证效果，如「围绕常驻 operand 重组计算」）。审计会检查产出里不得残留任务专属算子名、固定 shape 常量或专家代码片段，保证能跨 kernel 复用。
+    </p>
+    <p>
+      光「 profitable」还不够，还要「actionable」。Sample 用三个<strong>全新 writer</strong>（只看文档、harness 与 <code>A_t = ρ(t, L_t)</code>，不看专家与练习期对话）在预算 <code>B</code> 内各自优化，准入判据是至少两人逼近专家：
+    </p>
+    <pre><code>Eq. (3)  |{ j ∈ {1,2,3} : T(k_j) ≤ (1+ε) T(x_t) }| ≥ 2,   ε = 0.03
+        且每个 j 都必须有通过验证的候选；否则判失败
+失败轨迹继续驱动 Extract / ReviseSelector 修订工具、指南或选择器，
+再开启新的对比阶梯；练习预算耗尽仍未通过的任务库直接丢弃</code></pre>
+    <p>
+      选择器 <code>ρ</code> 依据结构化任务事实（算子类别、shape、dtype）而非措辞决定适用范围、排序与呈现；每当新任务库入池，都要在既有已接受任务上做回归测试，避免新 artefacts 分散 writer 注意力。部署时 <code>(L, ρ)</code> 全部冻结。
+    </p>
+
+    <h3>④ 实验设置与产出规模</h3>
+    <table>
+      <thead><tr><th>维度</th><th>配置</th></tr></thead>
+      <tbody>
+        <tr><td>主基准</td><td>50 个 AWS Neuron Kernel Interface（NKI）公开 kernel：<strong>10 个专家练习</strong>（覆盖 attention、归一化/投影、FFN、归约、布局、复用）+ <strong>40 个不同 kernel 留出</strong></td></tr>
+        <tr><td>writer 与预算</td><td>Opus 4.7；6 次尝试、3 轮、默认 reasoning；每任务 ≤24 次修订、≤600 s；练习与评测同一 harness</td></tr>
+        <tr><td>验证口径</td><td>最终 5 组全 shape 输入对 FP32 PyTorch 参考验算（<strong>200/200 kernel–输入检查通过</strong>）；NKIPy 延迟参考对 writer 隐藏且不参与候选选择</td></tr>
+        <tr><td>指标</td><td>验证覆盖率 + 相对 NKIPy 的几何平均加速比（未通过验证的任务按 1× 计）；每组 3 次重复，取中位运行报 coverage/token/配对分数；成对 bootstrap 95% 区间</td></tr>
+        <tr><td>学到的库</td><td><strong>51 个诊断工具 + 37 份指南 = 88 件</strong>；主题分布：计算策略 32%、引擎利用 25%、内存与数据搬运 18% 等</td></tr>
+      </tbody>
+    </table>
+
+    <h3>⑤ 主结果：40/40 验证，1.58× 几何平均加速</h3>
+    <p><strong>Table 1 · 40 个未见 Trainium 2 kernel，ARTISAN 相对各基线的加速（ARTISAN 自身 40/40 验证、1.58× over NKIPy，三次重复 1.56–1.58×）</strong>：</p>
+    <table>
+      <thead><tr><th>类别</th><th>基线</th><th>基线验证率</th><th>ARTISAN 更快（全 40 题）</th><th>共同验证集</th></tr></thead>
+      <tbody>
+        <tr><td rowspan="5">用同一批专家学习知识</td><td>GEPA（prompt evolution）</td><td>39/40</td><td>1.16×</td><td>1.13×</td></tr>
+        <tr><td>DSPy / MIPROv2</td><td>39/40</td><td>1.18×</td><td>1.18×</td></tr>
+        <tr><td>ExpeL（经验洞察）</td><td>39/40</td><td>1.21×</td><td>1.17×</td></tr>
+        <tr><td>Voyager（可复用技能）</td><td>39/40</td><td>1.22×</td><td>1.21×</td></tr>
+        <tr><td>AutoGuide（条件指南）</td><td>39/40</td><td>1.24×</td><td>1.23×</td></tr>
+        <tr><td rowspan="4">在线搜索流程（各自预算）</td><td>AlphaEvolve-style</td><td>24/40</td><td>1.37×</td><td>1.15×</td></tr>
+        <tr><td>Autocomp</td><td>38/40</td><td>1.60×</td><td>1.63×</td></tr>
+        <tr><td>AccelOpt</td><td>39/40</td><td>2.82×</td><td>2.89×</td></tr>
+        <tr><td>NKI-Agent</td><td>40/40</td><td>3.43×</td><td>3.43×</td></tr>
+      </tbody>
+    </table>
+    <p>
+      注意两档口径：摘要中的 <strong>1.16–3.43×</strong> 覆盖全部九个基线；若只看「同样从专家学习」的五条线，差距是 <strong>1.16–1.24×</strong>。另外 LATS / KernelAgent / Astra 分别只验证了 32/40、38/40、26/40。所有共同验证集上的成对 95% bootstrap 下界都 &gt; 1，说明不是靠覆盖率差异取巧。
+    </p>
+    <p><strong>不是「多搜几次」能补上的：Table 2（一个 transpose-heavy kernel 的真机 profile）</strong>：</p>
+    <table>
+      <thead><tr><th>方法</th><th>Wall (ms)</th><th>Tensor engine (ms)</th><th>Vector engine (ms)</th><th>Vector 指令数</th></tr></thead>
+      <tbody>
+        <tr><td>AccelOpt</td><td>33.3</td><td>3.4</td><td>31.2</td><td>142k</td></tr>
+        <tr><td>Autocomp</td><td>32.2</td><td>4.2</td><td>30.1</td><td>151k</td></tr>
+        <tr><td><strong>ARTISAN</strong></td><td><strong>4.8</strong></td><td><strong>3.3</strong></td><td><strong>3.4</strong></td><td><strong>15k</strong></td></tr>
+      </tbody>
+    </table>
+    <p>
+      Autocomp / AccelOpt / AlphaEvolve 每个 kernel 花 <strong>138–244 次 LLM 调用</strong>（ARTISAN 的 6–10 倍，ARTISAN 约 24 次）也只到 1.18–1.25× over NKIPy；它们始终沿用 vector-heavy 的数据重排策略，而 ARTISAN 换成了把布局转换与数据搬运合并的计算映射，vector 指令少约 10 倍、tensor 工作量基本不变，wall time 从 32–33 ms 降到 4.8 ms。具体行为差异还包括：40 个 kernel 中 ARTISAN 有 <strong>18 个</strong>用到了专用指令（AccelOpt 7 个、无辅助 writer 0 个）；Mamba kernel 用原生 scan 实现递推，比不使用该指令的中位已验证解快 <strong>4.3×</strong>；SDPA 上跨 block 的 PSUM 累加带来 <strong>2.8×</strong>。
+    </p>
+
+    <h3>⑥ 消融、成本与跨硬件泛化</h3>
+    <ul>
+      <li><strong>知识获取三段缺一不可（Table 4，ARTISAN 相对各变体的加速）</strong>：完全无支持 1.70×（仅 22/40 验证）；直接给 10 个专家 kernel + 官方文档 1.34×；从「专家—writer 直接 diff」提指南 1.21×；改用实测阶梯但<strong>不做独立使用测试</strong> 1.11×。行为证据：同一批专家带来的「转置权重复用」在生成 kernel 中的出现率从 3%（直接提指南）→ 11%（加阶梯）→ <strong>30%</strong>（完整练习）。</li>
+      <li><strong>表征与投递也重要</strong>：随机挑指南 1.22×、全库无选择 1.19×（36/40 验证）、只用工具 1.09×、只用指南 1.05×。库里的优化在不同资源约束下才成立，因此「施加什么」和「挑什么」要一起学。把固定支持下的在线尝试从 6 次降到 3 / 1 次分别掉 1.27× / 1.36×——练习与搜索是互补而非替代。</li>
+      <li><strong>小练习集撬动大覆盖面</strong>（Figure 5）：0 个练习 kernel 时 0.88× / 22/40；只用 <strong>1 个</strong> fused normalization–projection kernel 练习即达 1.38× / 39/40，10 个达 1.58× / 40/40；四个代表性单核练习的收益区间 1.03–1.38×。练习 attention 用的是 2,048-token 序列，而留出集含 16,384-token online-attention 更新与 GQA——因为 artefacts 描述的是「决策何时有效」，不是原操作复制品。</li>
+      <li><strong>成本可摊薄</strong>：10 个练习 kernel 消耗 1.32M 输入 + 0.25M 输出 token（$14），对比 GEPA 的 0.89M + 0.75M（$22）；部署每任务 320k 输入 + 52k 输出 token（知识基线 174k–324k 输入）。把练习成本摊到 40 个任务、并给基线补上等价在线预算后，最强基线仍只有 1.38×，ARTISAN 为 1.58×。</li>
+      <li><strong>跨流程：Table 3</strong>：把同一份冻结库交给四种既有 pipeline，Autocomp 0.99×/38/40 → 1.59×/40/40、AccelOpt 0.56×/39/40 → 1.55×/40/40、NKI-Agent 0.46×/40/40 → 1.57×/40/40、AlphaEvolve 1.15×/24/40 → 1.60×/40/40，分别提升 <strong>1.39–3.41×</strong>，且全部补齐到 40/40 验证。</li>
+      <li><strong>跨模型与跨加速器：Table 5 / §4.5</strong>：冻结 Opus 4.7  artefacts 直接给 Sonnet 4.6 得 1.29×（39/40）、Fable 5.1 得 1.70×（40/40）；换 Opus 5.5 重跑练习与评测，ARTISAN 1.65× vs 最强基线 1.45×（+14%）。Trainium 3 用 6 个共享 AWS 专家独立练习得 <strong>1.71×</strong> vs 最强基线 1.44×（+19%）。Tenstorrent Wormhole n150（64 个 RISC-V 节点）与 Blackhole p150（110 节点）13 个留出负载上，相对无辅助 writer 为 <strong>1.47× / 1.50×</strong>（13/13 与 12/13 覆盖），相对四个基线 1.35–1.50× / 1.47–1.51×；学到的指南把冗余的逐节点取操作数换成 block broadcast，工具还能检出会静默算错的编译器设置。</li>
+    </ul>
+
+    <h3>⑦ box 小验证（纯 Python 复算判据与表格）</h3>
+    <pre><code># Table 3 的「提升倍数」= With Artisan / Original（全 40 题几何平均加速比）
+Autocomp          : 1.59/0.99 = 1.6061x
+AccelOpt          : 1.55/0.56 = 2.7679x
+NKI-Agent         : 1.57/0.46 = 3.4130x
+AlphaEvolve-style : 1.60/1.15 = 1.3913x
+range = 1.391x .. 3.413x                      # 论文：1.39-3.41x
+
+# Eq. (3) 独立使用准入（eps=0.03，3 个全新 writer 相对专家的延迟）
+pass (2 of 3 near expert)    : count(T(k_j)&lt;=(1+eps)T(x)) = 2/3 -&gt; PASS
+fail (1 of 3 near expert)    : count = 1/3 -&gt; FAIL
+fail (no verified candidate) : count = 0/3 -&gt; FAIL
+
+# Table 2 算术复核
+vector inst: 142k/15k=9.47x, 151k/15k=10.07x
+wall time  : 32.2/4.8=6.71x, 33.3/4.8=6.94x
+# 练习 token：1.32M+0.25M=1.57M ($14)；摊薄到 40 题 = 39,250 tok/题 + 部署 372k tok/题</code></pre>
+    <p>
+      读法：Table 3 的四条提升倍数完全由原文两组几何平均加速相除得到，逐项落在论文声称的 1.39–3.41× 区间；Eq. (3) 的「≥2/3」比「≥1/3」显著降低了单样本幸运命中的概率，这也是 Table 4 里「去掉独立使用测试就掉 1.11×」的直接原因。以上均为论文数字的算术复算与玩具判据，不是重复实验中获得的实测值。
+    </p>
+
+    <h2>实践建议</h2>
+    <ul>
+      <li><strong>把「专家—agent 差距」当监督信号，而不是拿专家代码做 SFT</strong>：直接给专家代码或官方文档只值 1.34×（相对完整 ARTISAN），因为端到端 diff 混杂了大量无关实现差异；逐级实测的 ladder 才是把「哪个决策带来多少收益」钉死的关键。</li>
+      <li><strong>知识库要同时包含「观测工具」和「行动指南」</strong>：只给工具 1.09×、只给指南 1.05×，两者互补——工具让 writer 看见自己代码里的硬件行为，指南告诉它该怎么改、何时适用。</li>
+      <li><strong>准入用「独立 writer 复现」而不是「作者自测成功」</strong>：这是把「知识正确」和「知识可执行」分开的闸门；同样适用于给 coding agent 沉淀 skill / 运行手册（见 <a href="daily-2026-10-28-harness-skill-adaptation.html">Skill Adaptation</a>、<a href="daily-2026-12-10-harness-evoskillqa.html">EvoSkillQA</a> 的回放准入）。</li>
+      <li><strong>选择器是知识库的一半</strong>：88 件 artefacts 全给反而比精选慢 1.19×；按任务结构化事实投递并做回归测试，避免无关优化把 writer 带偏。</li>
+      <li><strong>读数注意</strong>：主实验 writer 是 Opus 4.7、平台是 Trainium 2 NKI；「1.58×」是相对 NKIPy 的几何平均加速，与「1.39–3.41×」的口径（Artisan 相对四条既有 pipeline）不同，二者不可混引。Tenstorrent 两平台只评 13 个负载、Blackhole 覆盖 12/13。</li>
+    </ul>
+
+    <h2>思考题</h2>
+    <details>
+      <summary>1. 为什么 ARTISAN 强调「不更新模型权重」，而 InScribe 却要把脚手架内化进权重？两者适用的场景有什么不同？</summary>
+      <p>ARTISAN 面对的是快速换代、文档与工具链尚未沉淀的新硬件：知识会随下一代架构（Trainium 2 → 3 → Tenstorrent）改变，做成可冻结、可检索、可审计的外部库，既能在同一平台跨模型（Opus 4.7 的库给 Sonnet 4.6 / Fable 5.1 用）、跨搜索流程复用，又能随硬件重练一套，而不必反复微调模型。InScribe 面对的是固定评测集上的稳定脚手架（诊断/教师提示），目标是把推理期的外部依赖内化，降低部署时的提示与算力开销。简言之：知识半衰期短、需要跨硬件/跨流程传播时用外部库；知识稳定且部署成本敏感时适合内化进权重。两者也可以组合——先用 ARTISAN 式流程学出可靠 artefacts，再决定是否蒸馏进模型。</p>
+    </details>
+    <details>
+      <summary>2. Eq. (2) 的「实测阶梯」与 Eq. (3) 的「独立使用测试」分别在验证什么？为什么只保留其中一个会让效果掉 1.11× 或 1.21×？</summary>
+      <p>Eq. (2) 验证的是<strong>决策的收益</strong>：在当前实现 <code>k_{i-1}</code> 上施加 <code>Δ_i</code> 后必须仍通过数值验证且延迟严格下降，因此把专家代码里纠缠在一起的几十处差异拆成了带真机测量的因果链；缺了它（直接用专家—writer 代码 diff 提指南），agent 分不清哪些改动真正有用，落后 1.21×。Eq. (3) 验证的是<strong>知识的可执行性</strong>：三个没见过专家的独立 writer 能否仅凭工具与指南自己做出接近专家的实现，且至少两人成功；缺了它（只有阶梯、不做独立使用测试），提炼出的文字可能过于抽象或遗漏硬件落地细节，落后 1.11×。两者分别对应「学对了没有」和「别人学得会没有」。</p>
+    </details>
+    <details>
+      <summary>3. 为什么把 88 件 artefacts 全塞给 writer 反而比精心挑选慢 1.19×？这对设计 agent 的 skill/memory 检索有什么启示？</summary>
+      <p>库里的优化带有适用条件：把操作数常驻片上只在「重复搬运代价高且工作集放得下」时才划算；不同引擎占用、不同布局约束下的最优决策彼此可能冲突。全量投递带来上下文噪声与相互矛盾的建议，writer 容易挑错甚至把无关改动引入正确 kernel（验证率也从 40/40 掉到 36/40）。启示是检索器不能只按相似度堆上下文，要显式建模<strong>适用条件与反例</strong>，并且像 ARTISAN 的 ReviseSelector 一样，用「独立使用后的成败轨迹」迭代校正投递范围与排序，同时对新库入池做旧任务回归。</p>
+    </details>
+    <details>
+      <summary>4. ARTISAN 的目标函数用几何平均加速比（log 平均）而不是算术平均，为什么更合理？</summary>
+      <p>kernel 优化里少数题目可能拿到极端加速（例如专用指令带来 4.3×），算术平均会被这些离群值主导，掩盖大多数题目只提升一点点甚至变差的情况；而几何平均等价于「每个任务加速比的对数平均」，对乘法型收益公平，且单题失败按 1× 计入会直接拉低整体得分，天然惩罚覆盖率不足。论文用 <code>max_A E[log T(r_t)/T(k*_t(A_t))]</code> 并同时报告 verified coverage，正是为了避免用高加速的少数题掩盖验证失败。box 中「未验证候选按 1× 计」也对应这个约定。</p>
+    </details>
+
+    <h2>参考链接</h2>
+    <ul>
+      <li><a href="https://arxiv.org/abs/2612.36066" target="_blank" rel="noopener">arXiv:2612.36066 · Artisan: Unlocking LLM Kernel Optimization on Hardware Agents Have Yet to Master（Du, Ren, Xiang, Cong；UCLA / UW–Madison / Amazon，v1 2026-12-22）</a></li>
+      <li>相关基线与方法：GEPA · DSPy / MIPROv2 · ExpeL · Voyager · AutoGuide · Autocomp · AccelOpt · NKI-Agent · AlphaEvolve · LATS · AWS Neuron Kernel Interface (NKI) / NKIPy</li>
+      <li>站内：
+        <a href="daily-2026-10-30-batch-invariance-kernel-agent.html">Batch Invariance / BIEvolve</a> ·
+        <a href="daily-2026-12-22-harness-inscribe.html">InScribe</a> ·
+        <a href="daily-2026-12-11-harness-harnessweaver.html">HarnessWeaver</a> ·
+        <a href="daily-2026-12-10-harness-evoskillqa.html">EvoSkillQA</a> ·
+        <a href="daily-2026-10-28-harness-skill-adaptation.html">Skill Adaptation</a> ·
+        <a href="daily-2026-12-23-harness-leah.html">今日 Harness：LEAH</a> ·
+        <a href="daily-2026-12-23-algo-coverpipe.html">今日算法：CoverPipe</a></li>
+    </ul>
+  </article>
+
+  <footer>
+    <p>© 2026 Xuanbo Guo · Built with ♥ and hosted on GitHub Pages</p>
+  </footer>
+
+  <script src="../assets/main.js"></script>
+  <script src="../assets/glossary.js"></script>
+</body>
+</html>

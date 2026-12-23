@@ -1,0 +1,200 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>学习笔记｜CoverPipe：低带宽流水线并行的瓶颈压缩为什么伤梯度，以及用「输入自适应稀疏 + 残差旁路」补回恒等路径——60–500 Mbps、8×–128× 压缩 · Xuanbo Guo</title>
+  <link rel="stylesheet" href="../assets/style.css" />
+</head>
+<body>
+  <nav class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="../index.html">Xuanbo&nbsp;Guo</a>
+      <div class="nav-links">
+        <a href="../index.html#blog">Blog</a>
+        <button id="theme-toggle" aria-label="切换主题">◐</button>
+      </div>
+    </div>
+  </nav>
+
+  <article class="post-body">
+    <a class="back-link" href="../index.html#blog">← 返回博客列表</a>
+    <h1>学习笔记｜CoverPipe：低带宽流水线并行的瓶颈压缩为什么伤梯度，以及用「输入自适应稀疏 + 残差旁路」补回恒等路径</h1>
+    <p class="post-meta">2026-12-23 · 收藏夹：算法 / Infra · 学习笔记<br />
+      来源：Hyunji Jung（POSTECH 人工智能研究生院）、Jinseok Chung（POSTECH）、Namhoon Lee（POSTECH）· <em>CoverPipe: A New Communication Protocol for Low-Bandwidth Pipeline Parallelism</em>（<a href="https://arxiv.org/abs/2612.36109" target="_blank" rel="noopener">arXiv:2612.36109</a>，v1 2026-12-22，cs.LG，ICLR 2027，12/23 公告批次）。
+      论文实验结果主要以曲线图呈现，本文只引用正文与附录表格中可核查的确定数字，不复述未给出精确数值的曲线点；「box 小验证」为本文纯 Python 复算论文通信预算表与枚举编码，非论文实测。
+      交叉：
+      <a href="daily-2026-10-30-algo-pipeline-parallel.html">流水线并行（GPipe → 1F1B → Zero Bubble）</a>、
+      <a href="daily-2026-12-14-algo-pipetempo.html">PipeTempo</a>、
+      <a href="daily-2026-12-04-algo-scaleweave-2d.html">ScaleWeave 二维并行</a>、
+      <a href="daily-2026-11-23-algo-expert-parallel.html">专家并行 / MoE</a>、
+      <a href="daily-2026-12-22-algo-embedkv.html">EmbedKV</a>、
+      <a href="daily-2026-12-23-frontline-artisan.html">今日一线：ARTISAN</a>、
+      <a href="daily-2026-12-23-harness-leah.html">今日 Harness：LEAH</a>。</p>
+
+    <h2>一句话结论</h2>
+    <p>
+      跨节点商品网络只有 <strong>60–500 Mbps</strong> 时，流水线并行（PP）的层间激活传输会把计算卡死；SSN / ResBM 这类「压成固定 h 维瓶颈」的极端压缩（最高 100×）能救吞吐，却把<strong>跨阶段恒等梯度路径</strong>永久锁在一个与输入无关的低维子空间里，正交方向只能靠雅可比连乘传梯度。<strong>CoverPipe</strong> 用<strong>按样本自适应的 top-k 稀疏核心</strong>把直接路径动态分配给任意隐藏维，再用<strong>残差旁路</strong>在 1F1B 的链路空闲窗口里异步补传未选坐标：同样比特预算下，在 60–500 Mbps 的 10 小时墙钟训练、以及 8×–128× 压缩比的 Chinchilla 最优 token 预算内均取得最低训练损失，模型扩展到 <strong>1B / 2B 参数</strong>仍成立。
+    </p>
+
+    <h2>背景：瓶颈压缩的「结构性」缺陷</h2>
+    <p>
+      本站 <a href="daily-2026-10-30-algo-pipeline-parallel.html">流水线并行</a>已梳理过 GPipe → 1F1B → Interleaved → Zero Bubble 的气泡与调度，<a href="daily-2026-12-14-algo-pipetempo.html">PipeTempo</a> 讨论过异步流水线每级累积间隔，<a href="daily-2026-12-04-algo-scaleweave-2d.html">ScaleWeave</a> 与 <a href="daily-2026-11-23-algo-expert-parallel.html">专家并行</a>则是张量/专家维度的切分。CoverPipe 关注的是另一头：<strong>跨节点带宽比 NVLink / InfiniBand 低几个数量级时，阶段边界上的 H 维激活怎么压</strong>。
+    </p>
+    <p>
+      论文 §2 先把 SSN（Subspace Networks，正交基 <code>U∈R^{H×h}</code> + 固定的局部可重构高分组件 <code>s</code>）与 ResBM（两层 MLP 编码器 <code>C^ℓ</code> / 解码器 <code>D^ℓ</code>）写进同一个<strong>瓶颈压缩</strong>范式：
+    </p>
+    <pre><code>统一形式（Eq. 11-13，P∈R^{H×h} 列正交）：
+  x_1^ℓ = P b^{ℓ-1} + s + f_1^ℓ(D^ℓ(b^{ℓ-1}))
+  x_i^ℓ = x_{i-1}^ℓ + f_i^ℓ(x_{i-1}^ℓ),   i ∈ {2,…,m-1}
+  b^ℓ   = Pᵀ(x_{m-1}^ℓ − s) + C^ℓ(f_m^ℓ(x_{m-1}^ℓ))
+取 P=U, D^ℓ(b)=Ub+s, C^ℓ(x)=Uᵀx 即得 SSN；
+取 P=I_{H×h}, s=0 并代入其非线性 D^ℓ/C^ℓ 即得 ResBM</code></pre>
+    <p>
+      为什么这在<strong>预训练</strong>里是硬伤？回顾残差网络的恒等路径：不压缩时相邻阶段同一块位置满足 <code>∂x_i^{ℓ+1}/∂x_i^ℓ = I_H + A_1 + A_2 + A_2 A_1</code>（Eq. 3，其中 <code>A_1, A_2</code> 是各阶段残差分支雅可比按链式法则顺序求和）。<code>I_H</code> 让梯度沿全部 H 个隐藏维直接回传，不经过任何残差分支的连乘衰减。
+    </p>
+    <p>
+      一旦插入瓶颈压缩，这个 <code>I_H</code> 被射影矩阵 <code>Π := P Pᵀ</code> 取代（Eq. 14）：
+    </p>
+    <pre><code>∂x_i^{ℓ+1}/∂x_i^ℓ = Π + A'_2 Pᵀ + P A'_1 + A'_2 A'_1        (Eq. 14)
+梯度分解：
+  Col(Π)  : Π∇L 含直接项 Π∇_{next}L + 雅可比修正项      (Eq. 15)
+  Null(Π) : (I_H−Π)∇L 只剩雅可比连乘项，无恒等直接贡献   (Eq. 16)
+且 Π 与输入无关、各阶段共用 → 同一批隐藏方向被反复「饿死」梯度</code></pre>
+    <p>
+      这不是「信息丢了」这么简单，而是<strong>可训练性</strong>问题：<code>Null(Π)</code> 里的方向依赖雅可比乘积，容易梯度衰减；在 <code>ρ = H/h = 64</code> 时，直接路径只覆盖 <code>h/H = 1.5625%</code> 的隐藏维（box 给出各 ρ 的精确比例），<strong>98.44%</strong> 的维度失去恒等直通。Figure 7 的真机测量也印证：无压缩时第 5 阶段 attention 输出梯度在隐藏空间大致均匀，两种瓶颈压缩在子空间间出现明显断层，而 CoverPipe 在整个隐藏空间保持不可忽略的梯度信号。
+    </p>
+
+    <h2>机制拆解</h2>
+    <h3>① Sparse Core Communication：按样本挑核心坐标 + 枚举编码索引</h3>
+    <p>
+      给定阶段 ℓ 的 <code>N</code> 个样本表示 <code>X^ℓ ∈ R^{H×N}</code>，对每个样本 <code>(n)</code> 动态构造核心索引集 <code>I_{(n)}^ℓ = G^ℓ ∪ S_{(n)}^ℓ</code>：
+    </p>
+    <ul>
+      <li><strong>共享集 <code>G^ℓ</code>（r 个）</strong>：取 <code>‖X^ℓ_[j,:]‖₁</code> 最大的 r 个坐标，代表跨样本普遍重要的维度；索引只传一次，不计入每 token 开销。</li>
+      <li><strong>样本专属集 <code>S_{(n)}^ℓ</code>（k 个）</strong>：在 <code>j ∉ G^ℓ</code> 中取 <code>|x_{(n),j}^ℓ|</code> 最大的 k 个，保留每个输入自己的显著特征。</li>
+      <li><strong>保范数重标定</strong>：<code>α_{(n)}^ℓ = ‖x_{(n)}^ℓ‖₂ / (Σ_{j∈I}|x_{(n),j}^ℓ|²)^{1/2}</code>，把所选值放大以维持样本表示范数；接收端把值 scatter 回所选坐标、其余填零。</li>
+    </ul>
+    <p>
+      <strong>反向传播的处理很干净</strong>：forward 缓存索引集 <code>I_{(n)}^ℓ</code> 并在 backward 复用；稀疏选择算子除坐标幅值排序变化的边界外局部常值，导数几乎处处为 0（Eq. 17），因此 <code>∂L/∂(α x_j) = ∂L/∂x_{j}^{ℓ+1,0} · 1{j∈I}</code>——对缩放后的稀疏表示做<strong>精确反传</strong>。消融里，若 forward / backward 各自独立选索引，训练直接失败；复用 forward 索引（backward matching）才恢复稳定，再加上索引压缩与保范数重标定才拉开差距。
+    </p>
+    <p>
+      <strong>怎么把索引塞进同样比特预算？</strong>瓶颈基线每 token 每边界传 <code>h·n_b</code> bit（<code>n_b</code> 为数值位宽，BF16 取 16）。CoverPipe 在 <code>G</code> 与样本值之外还要编码 <code>k</code> 个位置，取最大的可行 <code>k</code>（Eq. 18）：
+    </p>
+    <pre><code>k_max := max { k : k·n_b + L_idx(k) ≤ (h−r)·n_b }
+L_idx(k) = ⌈ log₂ C(H−r, k) ⌉   # k 个位置在 H−r 个剩余坐标中的最小编码位数
+枚举编码（Cover, 1973）：将 S={s_1&lt;…&lt;k} 去掉共享坐标后得 0≤c_1&lt;…&lt;c_k&lt;H−r
+  co-lex 秩 R(S;G) = Σ_{j=1..k} C(c_j, j) ∈ [0, C(H−r,k)−1]  # 双射
+线对齐包：r + k + m(k) 个 n_b-bit 槽，m(k)=⌈L_idx(k)/n_b⌉ ≤ h
+  编码每 token O(k·m(k))；解码每 token O(k·m(k)·log(H−r))，CUDA 逐 token 并行</code></pre>
+    <p>
+      注意区分「信息位」与「线上位」：附录 Table 1 给的 <code>L_idx</code> 是理论下界位数（如 ρ=8 时 222 bit），实际按 16-bit 字对齐后占 <code>m(k)=14</code> 槽 = <code>224 bit</code>，正好对应附录 Table 3 的索引预算 224 bit。预计算的二项式表 <code>T[a,j]=C(a,j)</code> 在最大配置 ρ=8 下也只占 <strong>1.010 MB</strong>（约 24 GB GPU 的 0.004%），与 batch / 序列长度无关。
+    </p>
+
+    <h3>② Residual Overlap：把残差坐标塞进 1F1B 的空闲链路窗口</h3>
+    <p>
+      只靠关键路径的 <code>r+k ≤ h</code> 个坐标，压缩比越高，直接梯度覆盖仍受限。论文的第二招是<strong>把没选上的坐标走一条不占关键路径的旁路</strong>：
+    </p>
+    <ul>
+      <li>先把关键路径已选的 <code>I^ℓ</code> 位置掩码为 0，再对剩余激活套用同一套稀疏选择，得到额外坐标集 <code>E^ℓ</code>（不做 norm rescaling）。</li>
+      <li>当 stage ℓ+1 正在计算时，链路相对空闲；此时把 <code>E^ℓ</code> 从 stage ℓ <strong>直接跨过 ℓ+1 传到 ℓ+2</strong>（旁路一个中间 stage）。于是 stage ℓ+1 同时收到主路径的 <code>α^ℓ x̃^ℓ</code>（来自 ℓ）与旁路残差 <code>x̂^{ℓ−1}</code>（来自 ℓ−1），合成 <code>x_0^{ℓ+1} := α^ℓ x̃^ℓ + x̂^{ℓ−1}</code>（Eq. 19）。</li>
+      <li>反传时由于 <code>x̂^{ℓ−1}</code> 前向跳过了 stage ℓ，它的梯度可直接从 ℓ+1 送回 ℓ−1，避开与主梯度争抢链路。</li>
+    </ul>
+    <p>
+      旁路传输量 <code>η</code>（每 token 的 BF16 等效槽数）可<strong>独立于关键路径压缩比 ρ 选择</strong>：只要能塞进计算窗口就不引入额外通信停顿。实验中 <code>η ∈ {8,16,32,64}</code>，选取原则是「实测 TPS 相对 SSN 下降不超过 2% 的最大 η」。Figure 1 直观对比了标准 1F1B 与带残差重叠的 1F1B：前者 stage 计算时通信链路空转，后者用这些空转窗口送额外信息。
+    </p>
+
+    <h3>③ 实验配置（论文 Appendix Table 2–5）</h3>
+    <table>
+      <thead><tr><th>项目</th><th>设置</th></tr></thead>
+      <tbody>
+        <tr><td>默认模型</td><td>Llama 式（pre-norm RMSNorm / RoPE / SwiGLU 隐藏宽 2816），<strong>8 层 = 8 stage，H=1024，8 头 × 128，205.7M 参数，7 个压缩边界</strong>（每层一个 stage）；OpenWebText，GPT-2 BPE 50,257，上下文 1024，全局 batch 32（32K token）</td></tr>
+        <tr><td>训练预算</td><td>AdamW，(β₁,β₂)=(0.9,0.999)，weight decay 0.01、梯度裁剪 1.0；<strong>120K 步 = 3.93B token ≈ 20 token/参数</strong>（Chinchilla 最优）；BF16 混合精度与 BF16 阶段间通信；10 小时墙钟实验用 8 个 micro-batch × 4 序列的 1F1B</td></tr>
+        <tr><td>低带宽与 η</td><td>60 / 100 / 200 / 500 Mbps，ρ=64；η（Dense）= 8 / 8 / 16 / 32，η（MoE）= 16 / 16 / 32 / 64；MoE 为 E=8、top-2、dropless，690M 总参 / 275M 激活参数，Switch 辅助损失系数 0.02</td></tr>
+        <tr><td>规模扩展</td><td>H/L=128 固定：H=512/L=4（65.1M/3 边界）、H=1024/L=8（205.7M/7）、H=2048/L=16（1028.0M/15），均在 ρ=32 下 120K 步；附录 D.2 另有 2B 模型</td></tr>
+        <tr><td>基线</td><td>无压缩、SSN、ResBM；低带宽下比较 10 小时训练损失，固定 token 预算下比较 8×–128× 压缩比；学习率按方法与压缩比分别网格调优</td></tr>
+      </tbody>
+    </table>
+
+    <h3>④ 主要结论（正文 Figure 3–7，按原文可核查口径）</h3>
+    <ul>
+      <li><strong>低带宽 10 小时墙钟（Figure 3，ρ=64）</strong>：带宽降到 60–200 Mbps 时，无压缩训练因通信拉长每步时间而急剧退化；压缩基线救回吞吐，但在 500 Mbps 处又因单步收敛变差被无压缩反超。<strong>CoverPipe 在 60 / 100 / 200 / 500 Mbps 四个点、Dense 与 MoE 两种模型上均取得最低训练损失</strong>。MoE 每层更多计算拉长了计算窗口，允许更大的 <code>η_MoE ≥ η_Dense</code>，因此相对最佳基线的损失优势比 Dense 更大（Figure 3c）。</li>
+      <li><strong>固定 Chinchilla token 预算（Figure 4，隔离吞吐只看单步收敛）</strong>：把残差旁路关掉（η=0），CoverPipe 的稀疏核心在 <strong>ρ = 8×–128×</strong> 全部压缩比上仍优于 SSN / ResBM；但它与无压缩的差距随 ρ 增大而扩大，而残差旁路的收益随 η 与 ρ 增大而更显著——两招各管一头，高压缩比下必须叠加。</li>
+      <li><strong>模型规模（Figure 5）</strong>：65.1M → 205.7M → 1028.0M，CoverPipe（η=0）与无压缩的损失差距随规模增大而<strong>收窄</strong>。</li>
+      <li><strong>消融（Figure 6 / 7）</strong>：forward/backward 独立选索引训练失败；backward matching 恢复稳定；再加索引压缩与保范数重标定最优。梯度幅值 across hidden directions：无压缩近似均匀，SSN / ResBM 子空间间剧烈不均，CoverPipe 全程保持非 negligible 信号。</li>
+      <li><strong>公平性细节（Appendix C.3）</strong>：论文实现 SSN 时还发现其恢复 <code>s</code> 需要每 token 额外 <strong>16 bit</strong> token 身份信息、且未计入基线预算；在 ρ=64 下这会让 SSN 通信量多 6.3%，等效压缩比 60 而非 64；而 CoverPipe 的索引编码是<strong>全额计入</strong>预算的。这是读比较数字时应留意的口径。</li>
+    </ul>
+
+    <h3>⑤ box 小验证（通信预算表逐行复算 + 枚举编码双射）</h3>
+    <pre><code># H=1024, BF16 n_b=16, r=floor(0.6h); k_max: k*16 + ceil(log2 C(H-r,k)) &lt;= (h-r)*16
+rho   h   r   k  Lidx  m(k)  wire_bits  Mtable(MB)  budget_bits
+  8 128  76  37   222    14        224       1.010         2048
+ 16  64  38  18   127     8        128       0.300         1024
+ 32  32  19   8    65     5         80       0.091          512
+ 64  16   9   4    36     3         48       0.030          256
+128   8   4   2    19     2         32       0.012          128
+# 与论文 Appendix Table 1 逐项一致；wire_bits = m(k)*16 与 Table 3 的
+# 224/128/80/48 bit 一致（L_idx 为信息位下界，线上按 16-bit 字补齐）
+
+# 枚举编码 co-lex 秩 R(S;G)=Σ_j C(c_j,j) 的编解码往返（玩具 H=16, G={2,7}, k=3）
+364/364 个子集一一双射，R ∈ [0, C(14,3)-1] = [0,363]，Q 余数归零
+例：S=(0,1,9) -&gt; c=[0,1,7] -&gt; R=35 -&gt; 解码还原 S=(0,1,9)
+
+# 固定投影 Pi=P P^T 下恒等直接路径覆盖比例 h/H = 1/rho
+rho=8: 12.500% | 16: 6.250% | 32: 3.125% | 64: 1.562% | 128: 0.781%
+# 即 ρ=64 时 98.438% 的隐藏维失去 I_H 直通，需靠 CoverPipe 的输入自适应+旁路补回</code></pre>
+    <p>
+      读法：(1) 附录 Table 1 的五行预算不是「拍脑袋」参数，而是 <code>k·n_b + L_idx(k) ≤ (h−r)·n_b</code> 与 <code>m(k)=⌈L_idx/n_b⌉</code> 的唯一最大解，box 逐行复现；(2) 把 <code>L_idx</code>（222 bit）与表 3 的 <code>224 bit</code> 区分开，是理解「枚举编码如何做到零超额」的关键；(3) 枚举秩的 co-lex 双射保证了<strong>不浪费任何组合空间</strong>，364 个合法 3-子集刚好映射到 0–363，无需查表或变长码。以上均为论文公式的算术与算法复核，非训练实测。
+    </p>
+
+    <h2>实践建议</h2>
+    <ul>
+      <li><strong>先诊断「是不是恒等路径被压掉了」，再选压缩方案</strong>：对低带宽 PP，真正致命的往往不是重建误差，而是 <code>Null(Π)</code> 里的梯度饿死。可以像论文 Figure 7 一样按隐藏维统计激活梯度幅值分布，一眼看出瓶颈压缩造成的子空间断层。</li>
+      <li><strong>让重要坐标随输入变</strong>：固定低秩投影（<a href="daily-2026-12-22-algo-embedkv.html">EmbedKV</a> 的跨层 KLT、<a href="daily-2026-10-19-algo-mqa-gqa-mla.html">MLA</a> 的低秩 latent 等各有适用面）在 KV 缓存或推理路径上非常高效，但用在<strong>训练中的残差流跨阶段传递</strong>时会锁死梯度方向；输入自适应 top-k 用很小的索引代价换回了全维度的直接路径。</li>
+      <li><strong>把「空闲链路窗口」当成一等资源</strong>：CoverPipe 的残差旁路不抢关键路径，而是利用 1F1B 中 stage 计算时的通信空转；η 按「TPS 下降 ≤2%」自适应选定。这与 <a href="daily-2026-12-14-algo-pipetempo.html">PipeTempo</a> 利用 stage 延迟差做累积、<a href="daily-2026-10-30-algo-pipeline-parallel.html">Zero Bubble</a> 用 backward 拆分为 backward-dependency/backward-weight 填气泡，是同一类「时间/链路资源再分配」思想。</li>
+      <li><strong>反向索引必须与前向一致</strong>：独立重选索引会直接训崩；缓存前向 <code>I</code>、反向按指示函数精确反传，是稀疏激活压缩能用于预训练的前提。</li>
+      <li><strong>读数注意</strong>：CoverPipe 压缩的是 <strong>PP 阶段边界的残差流激活</strong>，与 <a href="daily-2026-12-22-algo-embedkv.html">EmbedKV</a> 压缩 KV cache、<a href="daily-2026-12-04-algo-scaleweave-2d.html">ScaleWeave</a> 改变 TP 通信拓扑、<a href="daily-2026-11-23-algo-expert-parallel.html">专家并行</a>压缩 MoE 路由通信都不是同一对象；实验主模型是 205.7M / 690M MoE / 1B 级，低带宽设为 60–500 Mbps，落地到更高带宽或更大模型需按 η 的 TPS 准则重标。</li>
+    </ul>
+
+    <h2>思考题</h2>
+    <details>
+      <summary>1. 为什么固定低维投影 Π=PPᵀ 不仅限制表示容量，还会「伤害可训练性」？用 Eq. (14)–(16) 解释。</summary>
+      <p>无压缩时相邻阶段间的雅可比含 <code>I_H</code>，任意隐藏维都有一条不经过残差分支雅可比连乘的直通梯度路径。瓶颈压缩后 <code>I_H</code> 被 <code>Π=PPᵀ</code> 替代，在 <code>Col(Π)</code> 中仍有直接项 <code>Π∇_{next}L</code>；但在 <code>Null(Π)</code> 中 <code>(I_H−Π)∇L</code> 只剩含 <code>A'_1, A'_2</code> 的雅可比乘积项，会随深度衰减。更糟的是 <code>Π</code> 与输入无关、所有边界共用，所以同一批正交方向在每个 stage、每个样本上反复得不到直通梯度，缺口无法靠数据多样性平均掉。ρ=64 时直接覆盖仅 1.5625%。</p>
+    </details>
+    <details>
+      <summary>2. Sparse Core Communication 为什么要在 k 个样本专属坐标之外再设 r 个共享坐标？如果全用样本专属会怎样？</summary>
+      <p>共享集 <code>G</code> 用全批 <code>ℓ1</code> 范数挑出跨样本普遍重要的坐标，它的索引只传一次、不进每 token 包；样本专属集 <code>S_{(n)}</code> 用剩余预算补上每个输入最显著的坐标。若完全放弃共享集，一方面每个 token 都要为更多索引付 <code>L_idx</code> 位数（组合数变大、编码位数上升），挤压可用于数值的槽数；另一方面高频重要的共同维度在不同样本间重复被选、重复付索引。反之若只有共享集就退化成固定的数据无关投影，失去输入自适应。r=⌊0.6h⌋ 是在「索引开销」与「样本自适应」之间的折中，box 的五行预算给出了每个 ρ 下最大可行 k。</p>
+    </details>
+    <details>
+      <summary>3. 为什么 Residual Overlap 必须「跳过一个中间 stage」并利用其计算窗口？它和关键路径压缩比 ρ 是什么关系？</summary>
+      <p>流水线并行中 stage ℓ+1 必须等 stage ℓ 的关键路径激活才能开始算，因此关键路径的传输量直接决定吞吐、必须受 ρ 约束；但 stage ℓ+1 计算期间，ℓ→ℓ+2 的链路处于空闲。把未选坐标从 ℓ 直接发到 ℓ+2，正好与 ℓ+1 的计算重叠；因为前向跳过了 ℓ，其梯度也不参与 ℓ 的反传，可直接由 ℓ+1 回传给 ℓ−1，避免与主梯度冲突。于是旁路容量 η 与关键路径压缩比 ρ <strong>解耦</strong>：η 只需满足「塞得进计算窗口 / TPS 下降 ≤2%」，而不必按 ρ 等比例削减。MoE 每层的专家计算更长，窗口更大，所以能选到 <code>η_MoE ≥ η_Dense</code> 并获得更大损失收益。</p>
+    </details>
+    <details>
+      <summary>4. 枚举编码为什么能恰好用 ⌈log₂ C(H−r,k)⌉ bit 表示 k 个坐标，且编码/解码都能在 GPU 上高效完成？</summary>
+      <p>从 <code>H−r</code> 个剩余坐标里选 <code>k</code> 个无序且递增的位置，一共有 <code>C(H−r,k)</code> 种组合；co-lex 秩 <code>R=Σ_j C(c_j,j)</code> 是这 <code>k</code> 元子集到整数 <code>0..C(H−r,k)−1</code> 的双射（box 在 H=16, G={2,7}, k=3 上穷尽 364/364 验证），因此 <code>L_idx=⌈log₂C(H−r,k)⌉</code> 位信息论下界可达，比直接存 k 个 <code>⌈log₂(H−r)⌉</code> 位索引省得多。实现上 <code>T[a,j]=C(a,j)</code> 表由 Pascal 递推一次构建、所有 token 共享，编码只需 k 次查表相加 O(k·m(k))；解码从 j=k 到 1 做二分找最大 <code>C(c,j)≤Q_j</code>，O(k·m(k)·log(H−r))。每 token 一个 CUDA 线程，全程留在 GPU，无 CPU 同步；ρ=8 时二项式表也仅 1.010 MB。</p>
+    </details>
+
+    <h2>参考链接</h2>
+    <ul>
+      <li><a href="https://arxiv.org/abs/2612.36109" target="_blank" rel="noopener">arXiv:2612.36109 · CoverPipe: A New Communication Protocol for Low-Bandwidth Pipeline Parallelism（Jung, Chung, Lee；POSTECH / AI Graduate School，ICLR 2027，v1 2026-12-22）</a></li>
+      <li>相关方法与基线：SSN / Subspace Networks（Ramasinghe et al., NeurIPS 2025）· ResBM（Aboudib et al., 2026）· SkipPipe · 1F1B / GPipe / Megatron-LM · Enumerative Source Encoding（Cover, IEEE Trans. IT 1973）· Chinchilla（Hoffmann et al., NeurIPS 2022）</li>
+      <li>站内：
+        <a href="daily-2026-10-30-algo-pipeline-parallel.html">流水线并行</a> ·
+        <a href="daily-2026-12-14-algo-pipetempo.html">PipeTempo</a> ·
+        <a href="daily-2026-12-04-algo-scaleweave-2d.html">ScaleWeave</a> ·
+        <a href="daily-2026-11-23-algo-expert-parallel.html">专家并行 / MoE</a> ·
+        <a href="daily-2026-10-19-algo-mqa-gqa-mla.html">MQA → GQA → MLA</a> ·
+        <a href="daily-2026-12-22-algo-embedkv.html">EmbedKV</a> ·
+        <a href="daily-2026-12-23-frontline-artisan.html">今日一线：ARTISAN</a> ·
+        <a href="daily-2026-12-23-harness-leah.html">今日 Harness：LEAH</a></li>
+    </ul>
+  </article>
+
+  <footer>
+    <p>© 2026 Xuanbo Guo · Built with ♥ and hosted on GitHub Pages</p>
+  </footer>
+
+  <script src="../assets/main.js"></script>
+  <script src="../assets/glossary.js"></script>
+</body>
+</html>

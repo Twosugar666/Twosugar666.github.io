@@ -1,0 +1,199 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>学习笔记｜LEAH：把「改 harness」也变成 agent 的动作，用分层信用联合训练——ALFWorld 96.43%、AppWorld Test-N 65.48%、MedAgentGym 76.04%，每步仅 1.07 次生成 · Xuanbo Guo</title>
+  <link rel="stylesheet" href="../assets/style.css" />
+</head>
+<body>
+  <nav class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="../index.html">Xuanbo&nbsp;Guo</a>
+      <div class="nav-links">
+        <a href="../index.html#blog">Blog</a>
+        <button id="theme-toggle" aria-label="切换主题">◐</button>
+      </div>
+    </div>
+  </nav>
+
+  <article class="post-body">
+    <a class="back-link" href="../index.html#blog">← 返回博客列表</a>
+    <h1>学习笔记｜LEAH：把「改 harness」也变成 agent 的动作，用分层信用联合训练</h1>
+    <p class="post-meta">2026-12-23 · 收藏夹：Harness / Agent / RL · 学习笔记<br />
+      来源：Jiangweizhi Peng（UMN；部分工作在 GE HealthCare 实习完成）、Adel Elmahdy（Uber；曾在 GE HealthCare）、Jiaxiang Li（Virginia Tech）、Ruida Zhou（Amazon AGI）、George Cheng、Taha Kass-Hout、Cao Xiao（GE HealthCare）、Mingyi Hong（UMN）· <em>LEAH: Jointly Training LLM Agents to Act and Revise Their Harness</em>（<a href="https://arxiv.org/abs/2612.36154" target="_blank" rel="noopener">arXiv:2612.36154</a>，v1 2026-12-22，cs.LG，12/23 公告批次）。
+      数字均为论文自报；「box 小验证」一节为本文用纯 Python 复算论文公式与表格，非论文实测。
+      交叉：
+      <a href="daily-2026-10-29-harness-coharl.html">CoHARL</a>、
+      <a href="daily-2026-09-14-harness-harness-r1.html">Harness-R1</a>、
+      <a href="daily-2026-12-22-harness-inscribe.html">InScribe</a>、
+      <a href="daily-2026-12-17-frontline-morl.html">MORL</a>、
+      <a href="daily-2026-12-10-frontline-oscp.html">OSCP</a>、
+      <a href="daily-2026-12-23-frontline-artisan.html">今日一线：ARTISAN</a>、
+      <a href="daily-2026-12-23-algo-coverpipe.html">今日算法：CoverPipe</a>。</p>
+
+    <h2>一句话结论</h2>
+    <p>
+      过去大多数 harness 优化是「固定模型改脚手架」或「固定脚手架训模型」，且一次编辑全程套用。<strong>LEAH</strong> 让同一个 LLM 在 episode 内<strong>随时决定要不要改自己的可编辑上下文（记忆 / 技能 / 附加指令）并写下原子编辑</strong>，再用分层强化学习把「改 harness」和「在改后 harness 下行动」的信用拆开：在 ALFWorld 达 <strong>96.43%</strong>、AppWorld Test-N <strong>65.48</strong>、MedAgentGym <strong>76.04%</strong>；而且它很克制——140 个评测任务的 1,632 步里只改了 <strong>54 次（3.3%）</strong>，平均每环境步仅 <strong>1.07 次生成</strong>。
+    </p>
+
+    <h2>背景：为什么「会改 harness」和「会用 harness」必须一起学</h2>
+    <p>
+      把上下文工程做成可学的对象，已有两条主流路线：离线演化 harness 配置（如 <a href="daily-2026-10-29-harness-coharl.html">CoHARL</a>、<a href="daily-2026-11-20-harness-meta2.html">Meta²</a>），或用 RL 训练 agent 生成/内化脚手架（如 <a href="daily-2026-09-14-harness-harness-r1.html">Harness-R1</a>、<a href="daily-2026-12-22-harness-inscribe.html">InScribe</a>）。LEAH 指出两个被忽略的耦合：
+    </p>
+    <ul>
+      <li><strong>时间上的耦合</strong>：一条编辑会持续影响之后很多步，而不是只影响紧跟着的那一个动作；编辑的价值取决于后续执行策略能否利用它，执行策略又是在编辑构造出的上下文里被训练的。</li>
+      <li><strong>联合优化的必要性</strong>：论文 Table 2 的对照很直接——如果只训执行、把「写修订的模型」冻结在基座，ALFWorld 成功率只有 <strong>83.57%</strong>，甚至低于全程不修订的 ReAct+GRPO <strong>88.57%</strong>；即使把修订模型换成「联合训练后冻结的」版本，也只有 <strong>87.86%</strong>。只有两者一起训才升到 90.00%（平坦 GRPO），加上分层信用才到 <strong>96.43%</strong>。未受训的修订会干扰执行，而「trained quality」的修订若执行端没有协同适应，也一样帮不上忙。</li>
+    </ul>
+
+    <h2>机制拆解</h2>
+    <h3>① 可执行 harness：固定底座 + episode 内可编辑内容</h3>
+    <p>
+      把 harness 写成 <code>H_t = H_base ⊕ c_t</code>：<code>H_base</code> 全程固定，包含环境、动作语义、奖励与成功判据；<code>c_t</code> 是 episode 局部可编辑内容，初始 <code>c_0 = ∅</code>，在主实验（ReAct）里是<strong>文本记忆、技能与附加指令</strong>。每个修订 <code>z ∈ Z</code> 是对其中一条目的<strong>原子操作</strong>：<code>Add</code> / <code>Edit</code> / <code>Delete</code> 外加一段文本；另有空修订 <code>⊥</code>（决定改但最终不写）。修订不能碰环境、工具、动作空间、奖励或成功标准，且每步都作为显式文本留痕，便于审计（论文伦理章节明确建议把安全关键约束留在 <code>H_base</code>）。
+    </p>
+    <pre><code>Eq. (7)-(10) 每步 t：
+  d_t ∈ {0,1}                      # 是否触发修订决策
+  z_t ~ π^rev_φ(d_t, z_t | h_t, H_t)      # 修订策略（同一 LLM）
+  c_t^+ = U(c_t, z_t), H_t^+ = H_base ⊕ c_t^+    # U(c_t, ⊥)=c_t
+  a_t ~ π^exec_θ(· | h_t, H_t^+)          # 执行策略（同一 LLM）
+  c_{t+1} = c_t^+, H_{t+1} = H_t^+         # 跨步持久，episode 结束清空
+  p(d_t,z_t,a_t|h_t,H_t) = π^rev_φ(d_t,z_t|h_t,H_t) · π^exec_θ(a_t|h_t,H_t^+)</code></pre>
+    <p>
+      <strong>成本结构很关键</strong>：<code>d_t = 0</code> 时「不修订」和「环境动作」来自<strong>同一次生成</strong>（只花 1 次调用）；<code>d_t = 1</code> 才需要三次生成（决定修订 → 写修订 → 在新 harness 下行动）。因为编辑持久且触发率低，整条轨迹的生成次数只比固定的 ReAct 多 6.6%（54 次修订 × 2 次额外生成 / 1,632 步）。
+    </p>
+
+    <h3>② 分层信用分配：两个价值点，两个优势</h3>
+    <p>
+      「修订」本身没有环境奖励，它改变的是<strong>后续执行所处的上下文</strong>。LEAH 因此在一步里设两个价值评估点：修订前的 <code>V^rev(h_t, H_t)</code> 与修订成立后的 <code>V^exec(h_t, H_t^+)</code>：
+    </p>
+    <pre><code>Eq. (12) 修订信用：A^rev_t = V^exec(h_t, H_t^+) - V^rev(h_t, H_t)
+          # 若这次编辑把 agent 送进更有价值的执行上下文，就强化它
+
+Eq. (13) 执行信用：A^exec_t = r_t + γ V^rev(h_{t+1}, H_{t+1}) - V^exec(h_t, H_t^+)
+          # 在已确定的 H_t^+ 下，动作是否比预期带来更高下游价值
+
+Eq. (14) ∇_ω J = E[ Σ_t γ^t ( ∇log π^rev_φ(z_t|h_t,H_t) · A^rev_t
+                          + ∇log π^exec_θ(a_t|h_t,H_t^+) · A^exec_t ) ]
+          # 两项共享 γ^t：改 harness 不推进环境时间
+实现：一个 critic、两个 value head，耦合 GAE + clipped PPO；θ、φ 可共享同一组 LLM 参数</code></pre>
+    <p>
+      漂亮的性质是两者在每一步<strong>恰好望远镜相消</strong>（见 box）：<code>A^rev_t + A^exec_t = r_t + γV^rev(h_{t+1}) − V^rev(h_t)</code>，也就是以「修订前价值」为基准的标准 TD 优势。区别在于<strong>梯度被送进了不同的生成</strong>：修订 token 只受「上下文是否变值钱」驱动，动作 token 只受「相对该上下文是否超预期」驱动；而平坦 GRPO / PPO 把整条轨迹的 group-relative advantage 一股脑发给所有修订与动作 token，无法分清谁该为长期上下文负责。
+    </p>
+
+    <h3>③ 实验设置</h3>
+    <table>
+      <thead><tr><th>基准</th><th>基座模型</th><th>指标与范围</th></tr></thead>
+      <tbody>
+        <tr><td>ALFWorld（模拟家务）</td><td>Qwen3.5-9B</td><td>验证集成功率；沿用 Feng et al. (2026) 训练/评测划分</td></tr>
+        <tr><td>AppWorld（数字助手 / API）</td><td>Qwen3.5-9B</td><td>Task-Goal-Completion（TGC）：Test-Normal 与 Test-Challenge</td></tr>
+        <tr><td>MedAgentGym（医疗推理与编码）</td><td>Qwen2.5-7B-Instruct</td><td>MedCalcBench / BioCoder / NPowerAI 三类联合训练、评测子集平均成功率</td></tr>
+      </tbody>
+    </table>
+    <p>
+      冻结权重基线：ReAct（固定最小 harness）、Periodic Revision（每 T∈{3,5,10,20} 环境步强制修订一次）、On-Demand Revision（按轨迹自主决定）；另列 GPT-5.4 / GPT-5.6-Sol 作为闭源参考。训练基线：ReAct + GRPO、On-Demand Revision + GRPO（平坦联合）、ReAct + PPO、On-Demand + PPO；所有对照同基座、同任务、同预算，均匹配 rollout 与训练预算。
+    </p>
+
+    <h3>④ 主结果：Table 1 的三层对照</h3>
+    <p><strong>Table 1 · ALFWorld SR / AppWorld TGC / MedAgentGym 三类与平均（%）</strong>：</p>
+    <table>
+      <thead><tr><th>方法</th><th>ALFWorld SR</th><th>AppWorld Test-N</th><th>AppWorld Test-C</th><th>MedAgentGym Avg</th></tr></thead>
+      <tbody>
+        <tr><td>ReAct（冻结基座）</td><td>41.42</td><td>22.02</td><td>11.75</td><td>26.04</td></tr>
+        <tr><td>Periodic Revision（T=3 / 5 / 10 / 20）</td><td>37.10 / 42.90 / 39.30 / 42.14</td><td>29.17 / 28.57 / 30.36 / 29.76</td><td>15.11 / 15.59 / 17.03 / 17.27</td><td>29.17 / 29.17 / 26.04 / –</td></tr>
+        <tr><td>On-Demand Revision（冻结基座）</td><td>45.00</td><td>31.55</td><td>17.75</td><td>32.29</td></tr>
+        <tr><td>GPT-5.4（ReAct / On-Demand）</td><td>70.95 / 78.57</td><td>71.43 / 73.21</td><td>– / –</td><td>73.96 / 76.04</td></tr>
+        <tr><td>GPT-5.6-Sol（ReAct / On-Demand）</td><td>90.95 / 90.71</td><td>67.86 / 73.21</td><td>– / –</td><td>77.08 / 76.04</td></tr>
+        <tr><td>ReAct + GRPO</td><td>88.57</td><td>58.33</td><td>30.22</td><td>71.88</td></tr>
+        <tr><td>On-Demand + GRPO（平坦联合）</td><td>90.00</td><td>61.90</td><td>33.09</td><td>69.79</td></tr>
+        <tr><td><strong>LEAH（分层信用）</strong></td><td><strong>96.43</strong></td><td><strong>65.48</strong></td><td><strong>35.97</strong></td><td><strong>76.04</strong></td></tr>
+      </tbody>
+    </table>
+    <ul>
+      <li><strong>推理期就能获益</strong>：不训权重时，On-Demand 相对 ReAct 提升 ALFWorld +3.6 pp、AppWorld Test-N +9.5 pp、MedAgentGym +6.25 pp，且在 ALFWorld 上胜过所有固定周期修订——「何时改」由模型看轨迹决定，比机械每 T 步改更稳（T=3 反而掉到 37.10%）。</li>
+      <li><strong>联合训练是分水岭</strong>：On-Demand + GRPO 与 LEAH 使用同一个修订—执行过程，前者把 group-relative advantage 平分给所有修订与动作 token，在 MedAgentGym 反而不如只训执行的 ReAct+GRPO（69.79 vs 71.88）；LEAH 分层后 MedAgentGym 达 76.04（+6.25 pp over ReAct+GRPO、+6.25 pp over 平坦联合），ALFWorld 96.43（+7.86 / +6.43 pp）、AppWorld Test-N 65.48（+7.15 / +3.58 pp）、Test-C 35.97（+5.75 / +2.88 pp）。</li>
+      <li><strong>三个训练种子的平坦 PPO 对照（Table 3，均值 ± 标准差）</strong>：ReAct + PPO 89.05±2.63 / 70.49±1.49；On-Demand + PPO 90.23±3.21 / 70.57±2.25（仅比 ReAct+PPO 高 1.2 / 0.1 点）；<strong>LEAH 95.95±2.36 / 78.21±2.45</strong>，分别领先最强基线 5.5 / 5.8 点、领先 On-Demand+PPO 5.7 / 7.6 点。这说明增益来自分层信用本身，而不是 PPO/GRPO 或 critic 形状。</li>
+      <li><strong>与闭源模型对比</strong>：LEAH 在 ALFWorld 超过所有列出的闭源设置（96.43 vs 最高 90.95）；MedAgentGym 距最强 GPT-5.6-Sol (ReAct) 77.08 约 1 点；AppWorld Test-N 把 9B 基座与最强闭源（73.21）的差距从 51.2 点缩到 7.7 点。</li>
+    </ul>
+
+    <h3>⑤ 协同适应分析：模型到底学会了什么</h3>
+    <ul>
+      <li><strong>何时改（少而准）</strong>：140 个 ALFWorld 评测任务共 1,632 环境步，LEAH 只在 <strong>54 步（3.3%）</strong>触发修订，分布在 44/140 个 episode；54 次里 <strong>53 次真改了 harness（46 Add + 7 Edit）</strong>、仅 1 次空操作。平摊下来每步 1.066 次生成。训练过程中首次修订的时刻逐渐前移且更稳定（平坦 Joint GRPO 的时机波动大），含修订 episode 的成功率显著上升。</li>
+      <li><strong>改什么（有证据、可执行）</strong>：盲评 LLM judge（只看修订前轨迹，不看后续执行与成败）按「有轨迹支撑 / 与当前任务相关 / 可行动」判合格，LEAH 的合格率随训练持续上升，Joint GRPO 无同等趋势。论文附录 G 给的真实修订例子包括「同一次检查连续返回相同观测时，加一条运行提示改为去别处搜索」「把物品放置流程显式写进记忆」「更新过期的任务进度记忆」。</li>
+      <li><strong>改完会不会用</strong>：以「首次修订后 5 个环境步内完成的合格里程碑比例」衡量，LEAH 随训练稳步提升，Joint GRPO 没有持续改善——修订和执行的协同适应是双向的。</li>
+      <li><strong>与更强的现成 harness 叠加</strong>（附录 F.4）：用带规划、文件工具和自动上下文压缩的 Deep Agents harness，冻结 Qwen3.5-9B 开启按需修订把 140 个 ALFWorld 任务的成功率从 67.14% 提到 76.43%；经 LEAH 联合训练后解出 <strong>138/140（98.57%）</strong>。学到的甚至是「加一个运行时 hook」这样的修订，说明<strong>harness 工程与学到的自适应是互补的</strong>，而非互相替代。</li>
+    </ul>
+
+    <h3>⑥ box 小验证（分层优势望远镜 + 论文表格实算）</h3>
+    <pre><code># 3 步玩具轨迹（gamma=0.9，V_rev、V_exec 为人工设定；非论文数据）
+t=0: A_rev=+0.6000  A_exec=-0.1050  sum=+0.4950  TD(V_rev基准)=+0.4950  diff=0
+t=1: A_rev=+0.1000  A_exec=-0.4500  sum=-0.3500  TD=-0.3500              diff=0
+t=2: A_rev=+0.0500  A_exec=-1.0500  sum=-1.0000  TD=-1.0000              diff=0
+sum(A_rev)+sum(A_exec) = -0.855000  ==  sum(TD) = -0.855000
+  # 恒等式：A_rev + A_exec = r_t + γV^rev(h_{t+1}) − V^rev(h_t)
+  # 差别不在总量，而在梯度按「修订 token / 动作 token」分开路由
+
+# 表 1 / 3 算术复核（pp）
+ALFWorld: 96.43−88.57=+7.86 (vs ReAct+GRPO), 96.43−90.00=+6.43 (vs 平坦 GRPO)
+AppWorld Test-N: 65.48−58.33=+7.15, 65.48−61.90=+3.58
+MedAgentGym: 76.04−71.88=+4.16, 76.04−69.79=+6.25
+3-seed: ALFWorld 95.95−90.23=5.72 (论文 5.7), MedAgentGym 78.21−70.57=7.64 (论文 7.6)
+修订率 54/1632=3.31% (论文 3.3%)；其中真编辑 53/54=98.15%
+生成次数/步 (1632 + 2×54)/1632 = 1.0662 (论文 1.07)
+Deep Agents 140 题：138/140=98.57%，67.14→76.43 = +9.29 pp</code></pre>
+    <p>
+      读法：望远镜恒等式说明分层信用<strong>没有改变总优势的量纲或尺度</strong>，它改变的是「谁收到哪一份信用」——一条能抬高后续执行价值的编辑获得正 <code>A^rev</code>，而在这个上下文里表现低于预期的动作拿到负 <code>A^exec</code>。平坦联合训练把两者混在一起，这就是为什么同样的 9B 基座、同样的修订机制，只换信用分配方式就能差出 5.7–7.6 点。
+    </p>
+
+    <h2>实践建议</h2>
+    <ul>
+      <li><strong>让 agent 自己写「episode 局部上下文编辑」，并把动作空间限死</strong>：Add / Edit / Delete + 空修订的原子接口，比自由改 system prompt 安全得多；安全约束必须放进不可编辑的 <code>H_base</code>，每次修订留文本日志（和 <a href="daily-2026-12-14-harness-assay.html">ASSAY</a> 的可审计编辑、<a href="daily-2026-12-21-harness-duogate.html">DuoGate</a> 的动作/上下文双闸是同一方向）。</li>
+      <li><strong>把「不修订」做成零额外开销</strong>：LEAH 把修订决策与环境动作合并在一次生成里，只在实际执行编辑时多花 2 次生成；如果把「是否修订」单独拆成一次模型调用，即使 3.3% 的触发率也会把整条轨迹的开销翻近一倍。这是落地时极易踩的坑。</li>
+      <li><strong>联合训练模型与修订机制，不要冻结其中一半</strong>：Table 2 的 83.57% / 87.86% 反例给出了量化证据；如果暂时没有 RL 条件，至少用 On-Demand Revision 做推理期自适应（冻结基座也有 +3.6 / +9.5 / +6.25 pp）。</li>
+      <li><strong>信用要按「持久化层级」拆开</strong>：任何会持续影响多步的动作（写记忆、改工具配置、开子任务、压缩历史）都不该和单步环境动作共用同一个即时奖励；给编辑一个「编辑前后价值差」的信号，是长程 agent 从「会做题」走向「会维护自己的作业环境」的关键。这与 <a href="daily-2026-10-29-harness-coharl.html">CoHARL</a> 的共演化、<a href="daily-2026-12-17-frontline-morl.html">MORL</a> 的多编排信用分配是互补视角。</li>
+      <li><strong>读数注意</strong>：66/140 ALFWorld 评测任务含修订（44/140 触发，注：原文同时给 44/140 episodes 与 54 次修订），修订集中在少数关键节点；AppWorld 主表只报 TGC 分数且 MedAgentGym 是采样评测子集，不是全量榜单；Deep Agents 的 98.57% 是 140 题 valid-seen 设置。</li>
+    </ul>
+
+    <h2>思考题</h2>
+    <details>
+      <summary>1. 为什么「冻结一个已训练好的修订模型、只训执行模型」仍打不过 ReAct（87.86% vs 88.57%），而联合训练却能到 90.00% / 96.43%？</summary>
+      <p>修订构造的是执行策略的<strong>输入分布</strong>。冻结的修订模型产出的是「为它自己原来的执行策略量身定制」的指令与记忆；当执行模型被单独更新时，两者的隐式约定错位，修订反而变成噪声或误导。联合训练让执行策略在「由修订模型生成的各式各样上下文」里学习利用它们，同时修订策略也能针对当前执行策略的薄弱环节写更有用的内容——这就是协同适应。LEAH 进一步用分层信用告诉修订策略「哪次编辑真的抬高了后续执行价值」，避免它只优化 token 表面相似度或奖励捷径。</p>
+    </details>
+    <details>
+      <summary>2. Eq. (12) 与 Eq. (13) 相加为什么恰好等于以 V^rev 为基准的 TD 优势？既然总量相同，分层带来的 5.7–7.6 点提升来自哪里？</summary>
+      <p>直接代数展开：<code>A^rev + A^exec = [V^exec(h_t,H_t^+) − V^rev(h_t,H_t)] + [r_t + γV^rev(h_{t+1},H_{t+1}) − V^exec(h_t,H_t^+)] = r_t + γV^rev(h_{t+1},H_{t+1}) − V^rev(h_t,H_t)</code>，中间的 <code>V^exec</code> 抵消（box 逐行验证 diff=0）。提升来自<strong>梯度的路由</strong>：在平坦 PPO/GRPO 里，同一个标量优势同时乘在「写修订」和「做动作」的对数概率上，一次成功可能只是动作运气好，却强化了当时写的糟糕记忆；一次失败也可能归咎于本该保留的好指令。分层之后，修订 token 只对「上下文价值变化」负责，动作 token 只对「相对既定上下文的超预期回报」负责，两个学习信号各归其位；同时两个 value head 让 critic 能分别估计「修订前」与「修订后」的剩余回报。</p>
+    </details>
+    <details>
+      <summary>3. 为什么固定周期修订（T=3）在 ALFWorld 上反而比不修订更差（37.10% vs 41.42%），而按需修订更好（45.00%）？</summary>
+      <p>harness 编辑不是免费的：每次修订消耗额外生成、引入新的上下文内容，还可能把过时的或错误的「经验」写进可编辑状态，误导后续动作；高频强制修订尤其容易在任务早期信息不足时写出错误指导，之后又持续生效。按需修订把触发权交给模型看当前交互轨迹，只有在遇到「反复同样的观测」「进度记忆过期」「API 表示不一致」这类真实信号时才写，且 140 题里只有 54 次触发（3.3%）、98.15% 是实质编辑。换句话说，价值来自<strong>选择性与可行动性</strong>，不是编辑次数。</p>
+    </details>
+    <details>
+      <summary>4. （开放题）如果把 LEAH 用到真实生产 coding agent，哪些约束必须从 c_t 移到 H_base，如何防止 agent 通过「改 harness」作弊？</summary>
+      <p>权限边界、工具白名单、文件删除/推送确认、安全与合规条款、评测或计费口径都必须留在不可编辑的 <code>H_base</code>；<code>c_t</code> 只放任务级的笔记、技能说明和建议性运行时提示，并限定单次编辑长度与总条数。防作弊需要三层：(1) 修订必须引用修订前轨迹中可核查的证据（可用盲评 judge 或程序化规则检查）；(2) 所有修订追加写入 append-only 审计日志，与工具调用和最终产物一同留档；(3) 对不可逆动作保留人工确认或独立 verifier，且把「在 harness 里写绕过检查的指令」列为显式违规并给负奖励。论文伦理章节也指出，优化任务奖励的修订可能利用 benchmark 成功检查器的漏洞，因此安全关键约束不可编辑、修订需审计、不可逆动作需确认。</p>
+    </details>
+
+    <h2>参考链接</h2>
+    <ul>
+      <li><a href="https://arxiv.org/abs/2612.36154" target="_blank" rel="noopener">arXiv:2612.36154 · LEAH: Jointly Training LLM Agents to Act and Revise Their Harness（Peng, Elmahdy, Li, Zhou, Cheng, Kass-Hout, Xiao, Hong；UMN / Uber / Virginia Tech / Amazon AGI / GE HealthCare，v1 2026-12-22）</a></li>
+      <li>相关：ReAct · GRPO · PPO · GAE · Hierarchical RL（option-critic 等）· ALFWorld · AppWorld · MedAgentGym · Deep Agents (LangChain)</li>
+      <li>站内：
+        <a href="daily-2026-10-29-harness-coharl.html">CoHARL</a> ·
+        <a href="daily-2026-09-14-harness-harness-r1.html">Harness-R1</a> ·
+        <a href="daily-2026-11-20-harness-meta2.html">Meta²</a> ·
+        <a href="daily-2026-12-22-harness-inscribe.html">InScribe</a> ·
+        <a href="daily-2026-12-14-harness-assay.html">ASSAY</a> ·
+        <a href="daily-2026-12-21-harness-duogate.html">DuoGate</a> ·
+        <a href="daily-2026-12-17-frontline-morl.html">MORL</a> ·
+        <a href="daily-2026-12-10-frontline-oscp.html">OSCP</a> ·
+        <a href="daily-2026-12-23-frontline-artisan.html">今日一线：ARTISAN</a> ·
+        <a href="daily-2026-12-23-algo-coverpipe.html">今日算法：CoverPipe</a></li>
+    </ul>
+  </article>
+
+  <footer>
+    <p>© 2026 Xuanbo Guo · Built with ♥ and hosted on GitHub Pages</p>
+  </footer>
+
+  <script src="../assets/main.js"></script>
+  <script src="../assets/glossary.js"></script>
+</body>
+</html>
