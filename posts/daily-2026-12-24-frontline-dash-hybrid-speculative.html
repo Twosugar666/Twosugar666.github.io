@@ -1,0 +1,182 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>一线追踪｜DASH：混合注意力模型的推测解码不能只读 hidden state——把 GDN 循环状态读进 drafter，Qwen3.8-27B 上每轮接受 7.07 vs 4.37 token（1.62×） · Xuanbo Guo</title>
+  <link rel="stylesheet" href="../assets/style.css" />
+</head>
+<body>
+  <nav class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="../index.html">Xuanbo&nbsp;Guo</a>
+      <div class="nav-links">
+        <a href="../index.html#blog">Blog</a>
+        <button id="theme-toggle" aria-label="切换主题">◐</button>
+      </div>
+    </div>
+  </nav>
+
+  <article class="post-body">
+    <a class="back-link" href="../index.html#blog">← 返回博客列表</a>
+    <h1>一线追踪｜DASH：混合注意力模型的推测解码不能只读 hidden state——把 GDN 循环状态读进 drafter，Qwen3.8-27B 上每轮接受 7.07 vs 4.37 token（1.62×）</h1>
+    <p class="post-meta">2026-12-24 · 收藏夹：Infra · 一线追踪<br />
+      来源：Wentao Lu、Li Wan、Jesse Clark（Celeris，论文首页 Affiliation 栏）· <em>DASH: Drafting from Activations and State of Hybrids</em>（<a href="https://arxiv.org/abs/2612.38234" target="_blank" rel="noopener">arXiv:2612.38234</a>，cs.LG，v1 2026-12-23，12/24 公告批次）。
+      论文实验数字均为自报：目标模型 Qwen3.8-27B（64 层 = 48 层 GDN + 16 层全注意力），τ 定义为「每轮验证接受的草稿 token 数，不含目标模型在首个不匹配处自己吐出的 bonus token」；每条输出都与目标 greedy decode 逐 token 核对无损。「box 小验证」为本文纯 Python 复算，非论文实测。
+      交叉：
+      <a href="daily-2026-09-07-speculative-decoding.html">推测解码经典机制</a>、
+      <a href="daily-2026-11-20-algo-gated-deltanet.html">Gated DeltaNet</a>、
+      <a href="daily-2026-12-21-frontline-perry-kv-restoration.html">Perry / KV 恢复停顿</a>、
+      <a href="daily-2026-12-22-algo-embedkv.html">EmbedKV</a>、
+      <a href="daily-2026-12-23-frontline-artisan.html">今日一线：ARTISAN</a>、
+      <a href="daily-2026-12-23-harness-leah.html">今日 Harness：LEAH</a>、
+      <a href="daily-2026-12-23-algo-coverpipe.html">今日算法：CoverPipe</a>。</p>
+
+    <h2>一句话结论</h2>
+    <p>
+      混合注意力（线性/门控线性注意力 + 全注意力交错）把大部分上下文压进了 <strong>GDN 的固定大小循环状态</strong>，而主流块级草稿器只从目标模型的 hidden state 取值，等于对目标「记住的东西」失明。DASH 在 DFlash2 基座上补上四处零初始化改动（读 GDN 状态、共享权重二次起草、低秩 logit refiner、把被拒位置的 hidden state 带进下一轮），在 Qwen3.8-27B 的 14 个基准上把每轮接受长度从 4.37 提到 7.07 token（1.62×），并在同循环对照中证明新方法本身（而非仅解码树）也贡献 0.24–0.62 token/轮。
+    </p>
+
+    <h2>背景与动机</h2>
+    <p>
+      推测解码的收益由两个量决定：草稿器提议的 token 被目标一次前向接受多少个，以及草稿器本身多便宜。近两年最强的 <strong>block drafter</strong>（DFlash、EAGLE 系列等）并行起草一个 16 槽块，条件来自目标若干层的 hidden state。这个设计隐含一个假设：hidden state 加上注意力 KV cache 就是目标对上下文的全部视图。
+    </p>
+    <p>
+      混合架构打破了这个假设。Qwen3.8-27B 共 64 层，其中 48 层是 Gated DeltaNet（GDN），每 4 层才有 1 层全注意力（共 16 层）。GDN 层<strong>不缓存历史 token</strong>，而是每步把上下文更新进一个固定大小循环状态 <code>S ∈ R^(128×128)</code>（16 个 key head、48 个 value head，fp32 保存）。于是目标模型的大部分「记忆」都在一个只读 hidden state 的草稿器完全看不到的地方。Kimi Linear（<a href="https://arxiv.org/abs/2510.26692" target="_blank" rel="noopener">arXiv:2510.26692</a>）、MiniMax-01 等混合模型正成为长上下文 serving 的常见选择，这个问题会越来越普遍。
+    </p>
+
+    <h2>机制拆解</h2>
+    <h3>① GDN 的循环状态与「不能裁回去」的验证代价</h3>
+    <p>论文 §2.1 给出的 GDN 更新（每 value head 一份状态）：</p>
+    <pre><code>S ← exp(g_t) · S                              # 学习到的衰减 g_t ≤ 0
+S ← S + k_t · ( β_t · (v_t − Sᵀ k_t) )ᵀ         # delta rule 写入，β_t ∈ (0,1)
+o_t = Sᵀ q_t                                   # q_t, k_t 做 L2 归一化
+
+# 树验证：每个分支都要一份独立的 GDN 状态副本（KV cache 可以按前缀裁剪，状态不行）</code></pre>
+    <p>
+      注意一个容易漏掉的系统细节：在纯 Transformer 上，验证前向可以只保留接受前缀的 KV；但 GDN 的状态是经过被拒 token 顺序更新过的，<strong>无法像 KV cache 那样「裁掉尾部」</strong>。因此链验证必须先备份验证前的 GDN / 卷积状态，接受后再恢复并重跑已提交 token；树验证则要在每个分支点复制状态，把所有分支放进同一次前向。这是把推测解码搬到混合模型时真正的工程成本所在。
+    </p>
+
+    <h3>② 状态读：用同一份 S 问一个不同的问题</h3>
+    <p>
+      DASH 保持 DFlash2 对目标 hidden state 的融合读取（目标第 5/19/33/47/61 层拼接投影到草稿器宽度 5,120，DFlash2 本体是 5 层 transformer，hidden 5,120 / MLP 17,408，锚点后 4,096 token 上下文窗），另外让草稿器第 2–5 层分别读取目标第 9/25/41/57 层的 GDN 状态：
+    </p>
+    <pre><code>q_t   = normalise(W_q h_t)                 # 16 个 128 维 head，query 来自草稿器
+o_t   = Sᵀ q_t                             # 按 48 个 value head 在 fp32 下计算，全块共享同一 S
+out_t = W_o · RMSNorm(o_t)                 # 映回 5,120 维
+h_t  ← h_t + out_t                         # 加在 attention 之后、MLP 之前</code></pre>
+    <p>
+      状态读的复杂度是每槽每 head 一次小矩阵乘，<strong>与上下文长度无关</strong>；四处状态读共增加 167.8M 参数（每处 41.9M）。所有新增部件（状态读 W_o、二次起草投影 P₂、refiner 的 W_r 与 L）都<strong>零初始化</strong>，因此每加一块时草稿器输出完全不变，可以分阶段 warm-start 训练，不会破坏已收敛的部分。
+    </p>
+
+    <h3>③ 二次起草 + 低秩 refiner + 15 节点树 + rejected carry</h3>
+    <table>
+      <thead><tr><th>组件</th><th>解决什么</th><th>关键实现 / 参数量</th></tr></thead>
+      <tbody>
+        <tr><td>状态读（4 层）</td><td>非因果块起草看不到 GDN 循环状态</td><td>读目标 9/25/41/57 层 S，+167.8M</td></tr>
+        <tr><td>共享权重二次起草</td><td>一遍非因果起草时各槽彼此不知道对方选了什么</td><td><code>x_j^(2)=x_j^(1)+P₂ E(argmax pass1_j)</code>，上下文只算一次，+26.2M</td></tr>
+        <tr><td>低秩 logit refiner</td><td>按已起草前缀修正后面槽位的 logits</td><td>rank-256 因果下三角混合（借鉴 XPress），+5.8M</td></tr>
+        <tr><td>selector 排序树</td><td>15 个草稿槽全押在一条链上太脆弱</td><td>16 节点预算（锚点 + 15 节点），按到达概率 best-first 选链 + 兄弟 + 兄弟的一个孩子（借鉴 BASTION）</td></tr>
+        <tr><td>rejected carry</td><td>被拒位置的目标 hidden state 白算了</td><td>把上一轮被拒位置的目标 hidden state 带进下一轮上下文（carryover drafting）</td></tr>
+      </tbody>
+    </table>
+    <p>
+      树的选法值得看一眼：selector 先给每个槽的 16 个候选打分，主链 <code>w₁…w₁₅</code> 的到达概率是沿链 <code>p_sel</code> 连乘；每个槽还可挂条件排名 2–4 的 3 个兄弟，兄弟最多再挂 1 个孩子（离链深度 ≤2）。每轮 15 次挑选都取当前「到达概率」最大的节点，直到把 16-token 验证前向填满。论文的示意例子里：链在 slot 4 被拒只能接受 3 token，但 slot 4 的兄弟及其孩子通过，把这一轮拉到 5 token。
+    </p>
+
+    <h3>④ 主结果：14 个基准全部领先，thinking on 时优势缩窄</h3>
+    <p>训练数据与目标贪心续写蒸馏：2.6M 行、5.85B token，thinking on/off 混合。MACRO-14（thinking off，n 为该基准 prompt 数，Δ 为配对差与 95% CI）：</p>
+    <table>
+      <thead><tr><th>基准</th><th>n</th><th>DASH τ</th><th>DFlash2 τ</th><th>比值</th><th>Δ [95% CI]</th></tr></thead>
+      <tbody>
+        <tr><td>GSM8K</td><td>64</td><td>8.97</td><td>5.41</td><td>1.66</td><td>+3.56 [3.07, 4.07]</td></tr>
+        <tr><td>MATH-500</td><td>64</td><td>9.28</td><td>5.47</td><td>1.70</td><td>+3.82 [3.55, 4.10]</td></tr>
+        <tr><td>AIME 2024 / 2025 / 2026</td><td>30 各</td><td>8.33 / 8.38 / 8.23</td><td>5.17 / 5.28 / 4.99</td><td>1.61 / 1.59 / 1.65</td><td>+3.16 / +3.10 / +3.24</td></tr>
+        <tr><td>HumanEval</td><td>32</td><td>9.23</td><td>5.32</td><td>1.74</td><td>+3.91 [3.63, 4.19]</td></tr>
+        <tr><td>MBPP / LBPP / LiveCodeBench</td><td>32 各</td><td>7.47 / 7.31 / 6.92</td><td>4.78 / 4.56 / 4.27</td><td>1.56 / 1.60 / 1.62</td><td>+2.69 / +2.76 / +2.65</td></tr>
+        <tr><td>SWE-bench</td><td>32</td><td>5.08</td><td>3.35</td><td>1.51</td><td>+1.72 [1.58, 1.87]</td></tr>
+        <tr><td>BFCL</td><td>32</td><td>7.64</td><td>4.60</td><td>1.66</td><td>+3.04 [2.63, 3.47]</td></tr>
+        <tr><td>MT-Bench / AlpacaEval / Arena-Hard v2</td><td>32 各</td><td>3.93 / 3.61 / 4.57</td><td>2.59 / 2.37 / 3.03</td><td>1.52 / 1.52 / 1.51</td><td>+1.34 / +1.24 / +1.54</td></tr>
+        <tr><td><strong>平均</strong></td><td></td><td><strong>7.07</strong></td><td><strong>4.37</strong></td><td><strong>1.62</strong></td><td><strong>+2.70</strong></td></tr>
+      </tbody>
+    </table>
+    <p>
+      另一个 DSpine 集合（8 个基准、758 prompts）：thinking off 汇总 τ 6.36 vs 3.95（1.61×，Δ +2.41 [2.29, 2.54]）；thinking on（8 个公开基准）4.58 vs 3.03（1.51×，Δ +1.55 [1.48, 1.63]）——开启思考后两者的接受长度都变短，DASH 的相对优势也收窄。所有输出均逐 token 核对与目标 greedy decode 一致，全部运行中仅 3 条输出因目标自身 bf16 near-tie 被撤回，且没有一条来自 DASH。
+    </p>
+
+    <h3>⑤ 同循环消融与真实 serving 吞吐：别把「循环收益」算成「草稿器收益」</h3>
+    <p>
+      上面的对比同时换了草稿器和解码循环（发布的 DFlash2 跑 block-8 链，DASH 跑 16-token 树）。Table 4 把三个草稿器都放进 DASH 的同一棵树里：MACRO-14 上 DASH 7.07、V1（FT27 + 状态读）6.60、FT27（DFlash2 架构在目标输出上微调到 block 16）6.52；即「循环 + 训练」解释了 DFlash2→FT27 的大部分差距（4.37→6.52），而 DASH 的新组件在同循环下再多加 0.46–0.54 token/轮（6–11%）。DSpine thinking off 的配对差：V1 −0.54 [−0.59, −0.49]、FT27 −0.62 [−0.67, −0.57]。
+    </p>
+    <p>
+      吞吐上论文把 DASH 集成进 vLLM 0.28（Triton + PyTorch，原地读 GDN 状态、GPU 上选树）：单 H200、batch size 1、96 条 GSM8K/HumanEval/MT-Bench prompt 上 264.6 vs DFlash2 255.4 tok/s，仅快 3.6%；移植到 SGLang 0.5.23 后 one-pass 版本 266.4 vs 243.6 tok/s，快 9.3%。<strong>接受长度 +62% 而端到端只快 3.6–9.3%</strong>，说明更大的草稿器、树分支状态复制与 selector 开销吃掉了大部分理论收益——这是本文最该被记住的诚实结论。
+    </p>
+
+    <h2>box 小验证（纯 Python，非论文实测）</h2>
+    <pre><code>=== BOX A: DASH — GDN 状态读 / 树验证 / τ 口径 ===
+A1 位置 a 的状态 S1 = [[0.42933, -0.161], [0.21466, -0.0805]]
+A1 读 o1 = [0.42933, -0.161]  读 o2 = [-0.00812, 0.51471]
+A1 若验证时额外推进一个被拒 token，状态与 S1 的 Frobenius 距离 = 1.10317
+A1 恢复办法：先备份 S1，验证后回滚并重跑已提交 token（论文 §2.1）
+A2 链预算接受 3 token；加入 slot4 sibling + child 后树接受 5 token
+A3 GSM8K          Dash=8.97 DFlash2=5.41 比值=1.658 Δ=+3.56
+A3 MATH-500       Dash=9.28 DFlash2=5.47 比值=1.697 Δ=+3.81
+A3 HumanEval      Dash=9.23 DFlash2=5.32 比值=1.735 Δ=+3.91
+A3 Arena-Hard v2  Dash=4.57 DFlash2=3.03 比值=1.508 Δ=+1.54
+A3 Average        Dash=7.07 DFlash2=4.37 比值=1.618 Δ=+2.70</code></pre>
+    <p>
+      读法：(1) 用 2×2 迷你状态按论文 Eq.2–4 实跑，先得 S₁，再验证一个被拒 token 后状态距离 S₁ 达 1.103（不是「裁个尾」能恢复的），对应论文「备份 + 回滚 + 重跑」的实现要求。(2) 树验证示例复现了 Figure 3 的逻辑：链在 slot 4 断掉只接 3 token，加入 sibling 与其 child 后沿树最长匹配路径接 5 token。(3) 用 Table 2 两位小数复算比值与 Δ，与论文列的比值/Δ 有 ±0.01 舍入差（如 MATH-500 9.28−5.47=3.81 而论文列 3.82，因原始值未四舍五入），这是正常的显示舍入而非矛盾。
+    </p>
+
+    <h2>实践建议</h2>
+    <ul>
+      <li><strong>给混合模型做推测解码，先确认草稿器能否读到循环状态</strong>：只接 hidden state 的现成 drafter 在 GDN/Mamba 类层占比高的模型上先天缺一半条件；状态读的代价与上下文长度无关，是性价比最高的第一处改动。</li>
+      <li><strong>分离「循环收益」与「草稿器收益」再报数</strong>：DFlash2→DASH 的 1.62× 里，把链换成 16-token 树并重新微调就吃掉了约 2.15 token/轮；评估新草稿器时务必固定解码循环。</li>
+      <li><strong>用 τ 时确认是否含 bonus token</strong>：本文 τ 不含首个不匹配处目标自己产生的 token，与报 τ+1 的论文相差整整 1；跨论文比较加速前先对齐口径。</li>
+      <li><strong>树分支的 GDN 状态复制是隐藏成本</strong>：Transformer 的树验证只多一份 tree mask，混合模型还要在分支点复制 fp32 循环状态，batch 越大、分支越多越贵；论文 H200 batch=1 只快 3.6–9.3% 就是警示。</li>
+      <li><strong>零初始化 + 分阶段 warm-start 值得借鉴</strong>：每加一个新模块都从恒等映射起步，既保证中间检查点可回退，也让消融归因更干净。</li>
+      <li><strong>注意适用边界</strong>：单目标 Qwen3.8-27B、greedy 解码、batch=1 H200 吞吐；thinking on、大 batch、非 greedy 采样下的收益论文未给出完整结论。</li>
+    </ul>
+
+    <h2>思考题</h2>
+    <details>
+      <summary>1. 为什么在 GDN 混合目标上，链验证需要「备份状态 + 回滚 + 重跑已提交 token」，而不能像 Transformer 那样直接丢弃被拒 token 的 KV？</summary>
+      <p>Transformer 的 KV cache 是按位置存的：前 a 个已提交 token 的 K/V 与被拒位置的 K/V 在存储上相互独立，丢弃尾部即可回到位置 a。GDN 的状态 <code>S</code> 是随时间不断覆写的固定大小矩阵，第 a+1…a+15 个（含被拒）token 已经把 <code>S</code> 改写成另一个矩阵，不存在「按位置裁掉」的操作；要恢复到位置 a 的状态只能事先保存副本，接受后再从该副本重跑已提交的 token 以刷新卷积/状态。树验证同理，每个分支会沿不同 token 序列改写 S，因此必须为分支各存一份。</p>
+    </details>
+    <details>
+      <summary>2. DASH 报告 14 个基准 τ 提升 1.62×，但 vLLM 单 H200 吞吐只快 3.6%。列出至少三个会造成这个落差的工程因素。</summary>
+      <p>(1) 草稿器本身不是免费的：5 层 5,120 宽 drafter + 4 处 GDN 状态读 + 二次起草 + refiner + selector，每轮都要额外前向；(2) 树验证要在每个分支点复制 fp32 GDN 状态并跑 tree mask，注意力/状态访存和 kernel launch 开销上升；(3) 接受长度 τ 是每轮平均值，但每轮耗时并不相等（长 accepted 前缀触发更多后续计算，且被拒后要回滚重跑已提交 token）；(4) 接受长度在不同基准间差异极大（MATH-500 9.28 vs Arena-Hard v2 4.57），96 条混合 prompt 的端到端 tok/s 还受输出长度分布影响；(5) batch=1 时目标本身已接近显存带宽瓶颈，草稿器和树管理的固定开销占比高。</p>
+    </details>
+    <details>
+      <summary>3. 为什么说「添加一个新部件时让它零初始化」不只是训练技巧，也改善了实验可解释性？</summary>
+      <p>零初始化保证加入部件的那一刻，整个草稿器的输出分布与加入前逐位相同，所以任何后续指标变化都只能来自该部件被训练出来的参数，而不是「换了个架构/换了随机种子」带来的阶跃。它同时提供了天然的分阶段 warm-start：先训状态读，再开二次起草、refiner、carry，每一步都有可回退的基线；消融时也能干净地「把 W_o 置零」来关掉状态读而不改变其它路径。代价是零初始化参数在初期梯度可能较小，需要相应的学习率与训练预算。</p>
+    </details>
+    <details>
+      <summary>4. 状态读的 query 来自草稿器 hidden state，而 GDN 自身的输出用目标当前 token 的 query。两者读的是同一份 S，为什么仍然能补上信息差？</summary>
+      <p>GDN 的 <code>S</code> 是关于已提交前缀的完整固定大小摘要，本身不依赖「下一个 token 是什么」；<code>o = Sᵀ q</code> 只是决定从这个摘要里投影出哪个方向。目标处理已提交前缀时用的是目标自己的 query，而草稿器要预测的是 <em>前缀之后</em> 的 15 个槽位，需要读出与「接下来可能生成什么」相关的方向。让草稿器用自己的 <code>h_t</code> 生成 <code>q_t</code>（16 head×128 维，共享 48 个 value head，fp32 计算）再 <code>RMSNorm</code> 投影回宽度，等价于让草稿器自己决定向这份记忆查询什么，而代价只是每槽每 head 一次矩阵乘、与上下文长度无关。</p>
+    </details>
+
+    <h2>参考链接</h2>
+    <ul>
+      <li><a href="https://arxiv.org/abs/2612.38234" target="_blank" rel="noopener">arXiv:2612.38234 · DASH: Drafting from Activations and State of Hybrids（Lu, Wan, Clark；Celeris，2026-12-23）</a></li>
+      <li>相关：<a href="https://arxiv.org/abs/2412.06464" target="_blank" rel="noopener">Gated Delta Networks（arXiv:2412.06464）</a> · <a href="https://arxiv.org/abs/2406.06484" target="_blank" rel="noopener">DeltaNet / Parallelizing Linear Transformers with the Delta Rule（arXiv:2406.06484）</a> · <a href="https://arxiv.org/abs/2602.06036" target="_blank" rel="noopener">DFlash（arXiv:2602.06036）</a> · <a href="https://arxiv.org/abs/2605.29727" target="_blank" rel="noopener">BASTION（arXiv:2605.29727）</a> · <a href="https://arxiv.org/abs/2608.02438" target="_blank" rel="noopener">XPress（arXiv:2608.02438）</a> · <a href="https://arxiv.org/abs/2609.04010" target="_blank" rel="noopener">Uno（arXiv:2609.04010）</a> · <a href="https://arxiv.org/abs/2305.09781" target="_blank" rel="noopener">SpecInfer（arXiv:2305.09781）</a></li>
+      <li>站内：
+        <a href="daily-2026-09-07-speculative-decoding.html">推测解码经典机制</a> ·
+        <a href="daily-2026-11-20-algo-gated-deltanet.html">Gated DeltaNet</a> ·
+        <a href="daily-2026-12-21-frontline-perry-kv-restoration.html">Perry / KV 恢复停顿</a> ·
+        <a href="daily-2026-12-22-algo-embedkv.html">EmbedKV</a> ·
+        <a href="daily-2026-12-23-frontline-artisan.html">今日一线：ARTISAN</a> ·
+        <a href="daily-2026-12-23-harness-leah.html">今日 Harness：LEAH</a> ·
+        <a href="daily-2026-12-23-algo-coverpipe.html">今日算法：CoverPipe</a> ·
+        <a href="daily-2026-12-24-harness-glass-box-compaction.html">今日 Harness：Glass-Box Compaction</a> ·
+        <a href="daily-2026-12-24-algo-threshold-kernels-ste.html">今日算法：Threshold Kernels</a></li>
+    </ul>
+  </article>
+
+  <footer>
+    <p>© 2026 Xuanbo Guo · Built with ♥ and hosted on GitHub Pages</p>
+  </footer>
+
+  <script src="../assets/main.js"></script>
+</body>
+</html>

@@ -1468,6 +1468,27 @@
       "domain": "algo infra",
       "topic": "CoverPipe / A New Communication Protocol for Low-Bandwidth Pipeline Parallelism 经典并行策略深度讲解（Hyunji Jung POSTECH 人工智能研究生院、Jinseok Chung POSTECH、Namhoon Lee POSTECH，arXiv:2612.36109 v1 2026-12-22，cs.LG，ICLR 2027）。理论诊断：把 SSN（正交基 U+固定高分组件 s）与 ResBM（非线性编解码器）统一为瓶颈压缩 x_1=P b+s+f_1(D(b))、b=Pᵀ(x_{m-1}−s)+C(f_m)；残差流跨阶段雅可比中的恒等项 I_H 被 Π=PPᵀ 取代，Null(Π) 梯度只剩雅可比连乘项，且 Π 与输入无关、跨边界共用 → 同一批正交方向反复缺乏直通梯度（ρ=64 时仅 1.5625% 隐藏维有直接路径）。协议两招：(1) Sparse Core Communication 按样本选 I=G∪S，G 为 ℓ1 最大的 r 个跨样本共享坐标（索引只传一次）、S 为剩余坐标中 |x_j| 最大的 k 个专属坐标，α 保范数重标定，反向缓存前向索引做精确反传（Eq.17），k_max 满足 k·n_b+L_idx(k)≤(h−r)n_b、L_idx=⌈log₂C(H−r,k)⌉，枚举编码 co-lex 秩 R=ΣC(c_j,j) 达信息论下界，线对齐包 r+k+m(k)≤h，编码 O(k·m(k))、解码 O(k·m(k)log(H−r))，ρ=8 时二项式表仅 1.010MB；(2) Residual Overlap 把掩码后的额外坐标 E^ℓ 在 1F1B 链路空闲窗口从 stage ℓ 跨 ℓ+1 直传 ℓ+2，合成 x_0^{ℓ+1}=α^ℓx̃^ℓ+x̂^{ℓ−1}，梯度亦直传 ℓ−1，η∈{8,16,32,64} 按 TPS 相对 SSN 下降 ≤2% 选取，与 ρ 解耦。实验：Llama 式 8 层 H=1024 205.7M（7 压缩边界）、OpenWebText、120K 步=3.93B token≈20 tok/param、BF16 通信、60/100/200/500 Mbps、10 小时墙钟、ρ=64，η_Dense=8/8/16/32、η_MoE=16/16/32/64（MoE E=8 top-2 dropless 690M 总/275M 激活）；Dense 与 MoE 四带宽均最低 10h 损失、MoE 计算窗口更长收益更大；Chinchilla 固定 token 预算下 η=0 的稀疏核心在 ρ=8×–128× 全胜 SSN/ResBM，叠加旁路的收益随 η、ρ 增大；规模 65.1M/205.7M/1028.0M 差距随规模收窄；独立前后向选索引训崩，backward matching+索引压缩+重标定稳定；Figure7 梯度幅值全隐藏维非 negligible；SSN 恢复 s 还需每 token 16bit 未计入预算（ρ=64 等效 60 而非 64）；附录 D.2 有 2B 模型。box 纯 Python 逐行复算 Appendix Table1/3 五档预算（k=37/18/8/4/2、Lidx=222/127/65/36/19、m=14/8/5/3/2、wire=224/128/80/48、Mtable 1.010→0.012MB）、枚举编码 364/364 双射与 1/ρ 直接路径比例（非论文实测）。",
       "file": "posts/daily-2026-12-23-algo-coverpipe.html"
+    },
+    {
+      "date": "2026-12-24",
+      "domain": "infra",
+      "source": "frontline",
+      "topic": "DASH / Drafting from Activations and State of Hybrids（Wentao Lu、Li Wan、Jesse Clark，Celeris，arXiv:2612.38234 v1 12-23，cs.LG）混合注意力推测解码：目标 Qwen3.8-27B 共 64 层含 48 层 GDN + 16 层全注意力，GDN 状态 S∈R^(128×128) fp32；DFlash2 基座（5 层、hidden 5120、MLP 17408、16 槽块、融合读目标 5/19/33/47/61 层）之外加四处零初始化组件：草稿器第 2–5 层读目标 GDN 9/25/41/57 层状态（q=normalise(W_q h)、o=Sᵀq、W_o RMSNorm，共 +167.8M）、共享权重二次起草（+26.2M）、rank-256 低秩因果 logit refiner（+5.8M）、被拒位置目标 hidden state carry；15 节点树按到达概率 best-first 选主链+兄弟+兄弟一个孩子，GDN 状态需备份回滚与分支复制。训练 2.6M 行/5.85B token 蒸馏贪心续写；MACRO-14 thinking off 平均 τ 7.07 vs DFlash2 4.37（1.62×），MATH-500 9.28 vs 5.47、HumanEval 9.23 vs 5.32、GSM8K 8.97 vs 5.41、Arena-Hard v2 4.57 vs 3.03；DSpine off pooled 6.36 vs 3.95，thinking on 4.58 vs 3.03（1.51×）；同循环 Table4 FT27 6.52、V1 6.60（新组件额外 +0.46~0.54 token/轮）；vLLM 0.28 单 H200 batch1 264.6 vs 255.4 tok/s（+3.6%），SGLang 0.5.23 one-pass 266.4 vs 243.6（+9.3%）。box 纯 Python 复算 GDN 状态回滚、树 sibling+child 3→5 token 与 Table2 比值。",
+      "file": "posts/daily-2026-12-24-frontline-dash-hybrid-speculative.html"
+    },
+    {
+      "date": "2026-12-24",
+      "domain": "harness agent",
+      "source": "harness",
+      "topic": "Glass-Box Your Compaction: Explaining and Controlling Agent Working Memory with Graph Edits（Bofeng Cao、Ruqi Yang 共同一作、Jiatong Yan、Shixiao Liang、Li Lucy、Haotian Ma，署名含 UW–Madison 物理/计算机等系，arXiv:2612.37982 v1 12-22，cs.AI）把 agent 压缩变成可审计图编辑：Object/State/Dependency 三种无损图表示（1,505 份图逐字恢复原历史，542+963 份审计重评得分一致；混合工具子组未编辑图增加 27–56% 输入 token 且 Qwen/Muse 反应相反）；合法删除 D_v={v}∪{u:u→*v} 且 D_v∩P=∅ 级联不补旁路，合法合并只留共享非状态字段（F={status,success,validity}）且无外部依赖；Oracle 可用未来信息但只输出候选 ID、确定性代码执行，冻结主干的 LoRA 风险模型以均衡 BCE 学 Oracle 偏好（非校准成功率）；固定点 pilot 1,008 次续跑（12 条件×28 臂×3 重复，GPT-5.1）Identity 14/36，Object/Oracle 三档均 15/36、目标 0.30 时 ρ=0.36 输入 6807 vs 13307 token（调用 95 vs 83），Table10 风险模型一致率 Object 13.68% > 随机 6.33%/最小记忆 7.37%，State/Dependency 输给最小记忆基线；规则监督研究 38 题 Table11 Identity 25/38、2,632,888 token，State 27/38、1,753,420（省 33.4%），Dependency 22/38、1,611,599（省 38.8%），Object 25/38（省 35%）；域间差异大且两项研究不可合并。box 纯 Python 复算级联删除/合并合法性与 33.4%/38.8%。",
+      "file": "posts/daily-2026-12-24-harness-glass-box-compaction.html"
+    },
+    {
+      "date": "2026-12-24",
+      "domain": "algo",
+      "source": "algo",
+      "topic": "Threshold Kernels: How Discrete Jumps Govern Dense Low-Bit Training 经典 STE/量化训练理论深度讲解（Arian Eamaz，邮箱 aeamaz2@uic.edu，arXiv:2612.38260 v1 12-23，stat.ML/cs.LG，44 页）用「阈值穿越频率」替代 NTK/Gram 梯度内积：反例 X={(5,0,0),(0,5,0),(-5,-5,1)} 与 X'={(5,0,-4),(0,5,-4),(-5,-5,1)} 对任意二值权重 ζ∈{±1}³ 有 sgn(5ζ_j−4ζ3)=ζ_j，部署损失逐点恒等，但三层宽 65536 STE 训练至 Ση=16 后 X 从 0.99→0.14、X'→2.86；Theorem3.1 给 X 按 2.06/T 衰减、X' 至少线性增长，Gram 却预测 1.80/T vs 0.155/T（难集反被判便宜 11.6 倍）。一阶穿越律 h·φ1(t)·ΔQ(t)，阈值核 K_ij 可非对称（反例 K_31,K_32 从 −2.18→−3.45；前两项自加 4.62、第三项自加 4.94 且压低前两项各 3.77）；对角稳定下 Theorem4.1 T_k L_k→c_K、d_k^obs→q，Theorem4.2 对称核 c_K=margin^-2，Theorem4.4 无偏 minibatch 保极限，Theorem4.8/4.10 给有效时长 log T≤√m/(log m)^β2 与 log T≥(2+κ1)W_max²√m 发散；冲突标签 x=1,2 偏向大输入极限概率 0.568。UCI 手写数字 40 样本 W4A4 间距 1/4、T=1025、m=16384、像素 ±1：实测 8.37±0.06 vs 阈值核 8.32（+0.6%，平均 +1.2±0.3%，摘要 2% 内）vs Gram 3.81（低估 54.5%）；SiLU 指数 1.27 却终损最大 30.84/55.82，LSQ 缩小初始间距差至 0.69±1.42。box 纯 Python 穷举反例符号条件、Monte Carlo 校验 h·φ1(t)=0.007041 vs 0.007325 与 Table10 误差复算。",
+      "file": "posts/daily-2026-12-24-algo-threshold-kernels-ste.html"
     }
   ]
 }

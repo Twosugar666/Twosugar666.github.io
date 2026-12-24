@@ -1,0 +1,175 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>学习笔记｜Threshold Kernels：为什么 STE 量化训练会在两堆损失恒等的样本上走向相反结局——用「阈值穿越频率」替代 NTK 梯度内积，宽 16,384 的 4-bit 损失预测误差 2% 以内 · Xuanbo Guo</title>
+  <link rel="stylesheet" href="../assets/style.css" />
+</head>
+<body>
+  <nav class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="../index.html">Xuanbo&nbsp;Guo</a>
+      <div class="nav-links">
+        <a href="../index.html#blog">Blog</a>
+        <button id="theme-toggle" aria-label="切换主题">◐</button>
+      </div>
+    </div>
+  </nav>
+
+  <article class="post-body">
+    <a class="back-link" href="../index.html#blog">← 返回博客列表</a>
+    <h1>学习笔记｜Threshold Kernels：为什么 STE 量化训练会在两堆损失恒等的样本上走向相反结局——用「阈值穿越频率」替代 NTK 梯度内积，宽 16,384 的 4-bit 损失预测误差 2% 以内</h1>
+    <p class="post-meta">2026-12-24 · 收藏夹：算法 · 学习笔记<br />
+      来源：Arian Eamaz（首页署名邮箱 aeamaz2@uic.edu，UIC；论文首页未另列机构栏）· <em>Threshold Kernels: How Discrete Jumps Govern Dense Low-Bit Training</em>（<a href="https://arxiv.org/abs/2612.38260" target="_blank" rel="noopener">arXiv:2612.38260</a>，stat.ML / cs.LG，v1 2026-12-23，44 页 8 图，12/24 公告批次）。
+      所有定理与实验数字均为论文自报；本文聚焦三层稠密网络 + STE 的低比特训练理论，与量化后训练（GPTQ/AWQ/SmoothQuant）是不同问题。「box 小验证」为本文纯 Python 复算反例符号条件、穿越频率一阶律与 Table 10 误差口径，非论文实测。
+      交叉：
+      <a href="daily-2026-11-24-algo-quantization.html">GPTQ / AWQ / SmoothQuant 量化三岔路</a>、
+      <a href="daily-2026-09-09-algo-attention.html">Scaled Dot-Product Attention</a>、
+      <a href="daily-2026-09-01-algo-gumbel-softmax.html">Gumbel-Softmax / Straight-Through</a>、
+      <a href="daily-2026-12-09-algo-random-reshuffling.html">随机重排 vs SGD 理论</a>、
+      <a href="daily-2026-12-23-frontline-artisan.html">今日一线：ARTISAN</a>、
+      <a href="daily-2026-12-23-harness-leah.html">今日 Harness：LEAH</a>、
+      <a href="daily-2026-12-23-algo-coverpipe.html">今日算法：CoverPipe</a>。</p>
+
+    <h2>一句话结论</h2>
+    <p>
+      低比特训练里，真正决定部署损失下降快慢的不是 STE 梯度内积（NTK/Gram 矩阵），而是<strong>连续影子权重与隐藏激活跨过量化阈值的频率与跳幅</strong>。论文据此构造一个可非对称的「阈值核」<code>K</code>，在宽网络极限下给出 <code>T_k · L_k → c_K</code> 的显式损失律，既能解释「两堆逐点损失恒等的样本被 STE 训成 0.14 与 2.86」的反直觉现象，又在 4-bit 手写数字实验上把宽 16,384 的缩放损失预测到 0.6%（而 Gram 预测低估约 55%）。
+    </p>
+
+    <h2>背景与动机</h2>
+    <p>
+      量化感知训练（QAT）的常规做法：优化器维护连续<strong>影子权重</strong>，前向用四舍五入后的<strong>码</strong>（code）计算；由于取整在绝大多数区间导数为 0，训练依赖 STE（<a href="https://arxiv.org/abs/1308.3432" target="_blank" rel="noopener">Bengio et al., 2013</a>）把梯度当作恒等映射穿过去。本站此前在 <a href="daily-2026-09-01-algo-gumbel-softmax.html">Gumbel-Softmax / Straight-Through</a> 讲过 STE 的松弛思路，在 <a href="daily-2026-11-24-algo-quantization.html">量化三岔路</a> 讲过训练后量化，但「STE 到底为什么有时收敛、有时突然爆炸」一直没有干净的解析工具。
+    </p>
+    <p>
+      直觉上，宽网络 + 梯度内积（NTK，<a href="https://arxiv.org/abs/1806.07572" target="_blank" rel="noopener">Jacot et al., 2018</a>）应该能预测训练动态。本文用一个极简反例说明这个直觉在量化网络里<strong>系统性失效</strong>：反向传播（STE）把「被忽略的输入坐标」悄悄写进了更新，而实际部署的损失只会在某个权重/激活<strong>跨过取整边界</strong>时发生阶跃。两者根本不是同一件事。
+    </p>
+
+    <h2>机制拆解</h2>
+    <h3>① 反直觉反例：两堆恒等的损失，训出相反的结局</h3>
+    <p>二分类，三个输入、同一标签，三层网络权重与隐藏激活都二值化到 ±1：</p>
+    <pre><code>X  = {(5,0,0), (0,5,0), (-5,-5,1)}
+X' = {(5,0,-4), (0,5,-4), (-5,-5,1)}
+
+对任意二值权重 (ζ1,ζ2,ζ3) ∈ {±1}³，j=1,2：
+  sgn(5ζ_j − 4ζ3) = ζ_j = sgn(5ζ_j)     # 第 3 坐标被「压」掉了
+⇒ 每个第一层单元在 X 与 X' 上给出完全相同的码
+⇒ 在任意权重设置下，两个数据集的交叉熵逐点恒等</code></pre>
+    <p>
+      然而从同一个高斯初始化训练三层、宽度 65,536，当步长累计到 <code>Ση = 16</code>（即 <code>T = 1 + Ση = 17</code>）时：X 上的平均交叉熵从 0.99 降到 <strong>0.14</strong>，X′ 上却从 0.99 涨到 <strong>2.86</strong>（Figure 3a）。Theorem 3.1 证明在宽网络极限下 X 的损失按 <code>2.06/T</code> 衰减，而 X′ 的损失至少随 <code>T</code> 线性增长，且这个增长区间随宽度变长。
+    </p>
+    <p>
+      更讽刺的是 NTK/Gram 矩阵的排序完全反了：把 STE 梯度代入初始化 Gram 矩阵 <code>G⁰_ij = lim_{m→∞}⟨∇̂f_c(x_i), ∇̂f_c(x_j)⟩</code>，它在两堆样本上都正定，并预测损失分别按 <code>1.80/T</code> 与 <code>0.155/T</code> 衰减——「难集」看起来反而便宜 <code>1.80/0.155 ≈ 11.6</code> 倍。根因在反向路径：STE 把第一个样本中第三个坐标的 <code>−4</code> 乘进第三列权重更新，尽管该坐标对前两个样本的码毫无影响；而在第三个样本上，<code>ζ1 = −ζ2</code> 时前两项抵消，全靠第三个权重决定码。于是前两个样本持续把第三个权重推过阈值，系统性压低第三个样本的 margin。
+    </p>
+
+    <h3>② 阈值核 K：按「穿越频率」给离散跳变加权</h3>
+    <p>
+      部署网络的输出只在更新让影子权重或隐藏激活<strong>跨过取整阈值</strong>时改变。论文逐层数这些穿越并追踪每次跳变如何改写类别分数，得到训练前就由输入、量化网格与初始化律唯一确定的算子 <code>K</code>：<code>K_ij</code> 测量「来自输入 <code>x_j</code> 的单位训练信号，引起输入 <code>x_i</code> 上类别分数的变化」。
+    </p>
+    <pre><code># 一阶直觉（Figure 1b / §2）：阈值 t 附近宽度 h 的平移
+# 影子权重 w ~ N(0,1) 落入 (t−h, t) 的期望比例 ≈ h · φ_1(t)
+# 每次穿越带来固定码跳变 ΔQ(t) ⇒ 平均码变化 ≈ h · φ_1(t) · ΔQ(t)
+# 步长变大只是拓宽穿越区间，跳幅 ΔQ(t) 不变 ⇒ 稳定步长范围与光滑网络不同
+
+# 与 Gram 矩阵的关键差别：K 可以非对称
+# 因为 j 决定「更新往哪走」，i 决定「这次跳变在谁身上生效」</code></pre>
+    <p>
+      在上面的反例里，把最后一个坐标改成 <code>−4</code> 只改变 <code>K_31</code> 与 <code>K_32</code>：两者从 <code>−2.18</code> 掉到 <code>−3.45</code>；前两个样本各自给自己加分 <code>4.62</code>，第三个样本给自己加 <code>4.94</code>、却把前两个各压低 <code>3.77</code>。于是<strong>不存在任何非负的信号组合能同时抬高三个样本的 margin</strong>——这是 Gram 矩阵完全看不见的结构。把第一层步长减半可以恢复收敛（§3）。
+    </p>
+
+    <h3>③ 主定理：T_k · L_k 收敛到显式常数，且小批量无偏采样不改极限</h3>
+    <p>
+      称 <code>K</code> <strong>对角稳定</strong>（diagonally stable），若存在正对角权 <code>D</code> 使 <code>sym(DK) ≻ 0</code>。记 <code>T_k = 1 + Σ_{t&lt;k} η_t</code>，对每个样本 <code>i</code> 把每个竞争类概率除以正确类概率、再乘 <code>π_i T_k</code>，堆叠成 <code>d_k^obs</code>。Theorem 4.1：在有界非负步长、<code>m, T_k → ∞</code> 且 <code>log T_k = o(m^γ)</code>（固定 <code>0 &lt; γ &lt; 1/18</code>）下，
+    </p>
+    <pre><code>T_k · L_k  →_P  c_K ,      d_k^obs  →_P  q ,      c_K = Σ_{i,c} q_ic
+
+q_ic / c_K  给出「样本 i 与竞争类 c 这一对比较」占极限损失的份额
+对称核时 c_K 等于 margin 的倒数平方（Theorem 4.2）
+Theorem 4.4：有界无偏的 minibatch 权重保持两个极限不变</code></pre>
+    <p>
+      适用时长也有双侧界（Theorem 4.8）：对 <code>T·L</code> 在 <code>log T</code> 上做平均可把常数维持到 <code>log T ≤ √m / (log m)^{β₂}</code>，甚至 <code>log T</code> 为 <code>√m</code> 量级时仍成立（差对数因子）；而在 <code>log T ≥ (2+κ₁) W_max² √m</code> 后连平均都发散（Theorem 4.10 指出此时缩放损失可有随机极限）。冲突标签下论文还推出平衡态与采样额外代价：两个等权、异标输入 <code>x=1, 2</code> 在三元网格上最优统一预测是 1/2，但训练偏向较大的输入，其标签极限概率约 <code>0.568</code>（Appendix C.3）。
+    </p>
+
+    <h3>④ 手写数字实验：2% vs 55%</h3>
+    <p>
+      §9.3 / Appendix I.2 用 UCI 手写数字（1,797 张 8×8 图，2×2 平均池化成 16 维，每类取 4 张共 40 个样本，W4A4，间距 1/4）。Table 10 给出 <code>T = 1025</code> 的缩放损失 <code>T·L</code>：
+    </p>
+    <table>
+      <thead><tr><th>像素编码</th><th>宽度 m</th><th>实测 T·L</th><th>阈值核预测</th><th>Gram 预测</th><th>对阈值核末点误差</th></tr></thead>
+      <tbody>
+        <tr><td>±1</td><td>1,024</td><td>8.88 ± 0.05</td><td>8.31</td><td>3.80</td><td>+6.8 ± 0.7%</td></tr>
+        <tr><td>±1</td><td>4,096</td><td>8.50 ± 0.04</td><td>8.30</td><td>3.80</td><td>+2.3 ± 0.4%</td></tr>
+        <tr><td>±1</td><td>8,192</td><td>8.47 ± 0.04</td><td>8.28</td><td>3.79</td><td>+2.3 ± 0.4%</td></tr>
+        <tr><td><strong>±1</strong></td><td><strong>16,384</strong></td><td><strong>8.37 ± 0.06</strong></td><td><strong>8.32</strong></td><td><strong>3.81</strong></td><td><strong>+0.6 ± 0.6%</strong></td></tr>
+        <tr><td>±1/4</td><td>1,024</td><td>29.3 ± 0.2</td><td>30.5</td><td>29.4</td><td>−3.9 ± 0.4%</td></tr>
+        <tr><td>±1/4</td><td>16,384</td><td>约 30.5（平均超 Gram 4.9 ± 0.4%）</td><td>约 30.5（c_K=33.48）</td><td>29.4（c_G=32.27）</td><td>见正文口径</td></tr>
+      </tbody>
+    </table>
+    <p>
+      摘要里的「within 2%, 低估约 55%」对应的正是 <code>±1</code> 像素、<code>m = 16,384</code> 这一行：实测 8.37 与阈值核 8.32 只差 <code>+0.6%</code>（log-time 平均误差 <code>+1.2 ± 0.3%</code>，都在 2% 内），而 Gram 的 3.81 相对实测低估 <code>(8.37−3.81)/8.37 ≈ 54.5%</code>。论文也比较了 mask、ReLU、SiLU、8 样本 SGD 与 <a href="https://arxiv.org/abs/1902.08153" target="_blank" rel="noopener">LSQ（Esser et al., 2020）</a> 五种变体：SiLU 的衰减指数更陡（1.27 / 1.26）却给出最大的缩放损失（30.84 / 55.82），说明「斜率好看」不等于「终点损失低」；可 learn 的量化间距把两种初始间距的损失差从显著压到 0.69 ± 1.42。
+    </p>
+
+    <h2>box 小验证（纯 Python，非论文实测）</h2>
+    <pre><code>=== BOX C: Threshold Kernels — 玩具反例与阈值穿越频率 ===
+C1 8 组二值权重 × 2 个首层单元：sgn(5ζ_j-4ζ3)=ζ_j=sgn(5ζ_j) 全部成立 = True
+C1 故 X={(5,0,0),(0,5,0),(-5,-5,1)} 与 X'={(5,0,-4),(0,5,-4),(-5,-5,1)} 的 deployed loss 恒等
+C1 Gram 预测 1.80/T vs 0.155/T：难集看起来容易 11.61 倍；阈值核 2.06/T vs 随 T 增长
+C1 宽 65536、Ση=16 (T=17)：2.06/17 = 0.1212 ≈ 实测 0.14；Gram 对 X' 给 0.155/17 = 0.0091
+C2 m=16384: 实测=8.37 阈值核=8.32 (+0.60%) Gram=3.81 (低估 54.5%)
+C3 t=0.5, h=0.02: 理论 h·φ1(t)=0.007041  Monte Carlo=0.007325</code></pre>
+    <p>
+      读法：(1) 穷举全部 8 组 <code>(ζ₁,ζ₂,ζ₃) ∈ {±1}³</code>，逐条验证 <code>sgn(5ζ_j − 4ζ₃) = ζ_j = sgn(5ζ_j)</code>，因此两个数据集的部署损失确实逐点恒等；<code>1.80/0.155 = 11.61</code> 复现「难集在 Gram 看来反而容易近 12 倍」。<code>2.06/T</code> 在 <code>T=17</code> 给 0.1212，与实测 0.14 同量级（渐近律 + 有限宽度/时间差），而 Gram 给 X′ 的 0.0091 与实测 2.86 完全背离。(2) Table 10 位数的 0.60% / 54.5% 复现摘要的 2% / 55%。(3) 用 40 万次标准正态抽样检验一阶穿越律 <code>h·φ₁(t)</code>，理论 0.007041 vs 实测 0.007325，误差约 4%，可直接看到「阈值穿越频率」如何随阈值 <code>t</code> 的密度衰减。
+    </p>
+
+    <h2>实践建议</h2>
+    <ul>
+      <li><strong>诊断低比特训练别只看 STE 梯度范数或 NTK 特征值</strong>：它们可能把「会炸」的样本排成最容易的；至少要做一组「影子权重跨阈值次数 / 跳变方向」的 instrumentation。</li>
+      <li><strong>步长与量化网格间距是耦合的</strong>：一阶律 <code>h·φ₁(t)ΔQ(t)</code> 说明，步长 <code>h</code> 变大拓宽穿越区间但跳幅固定，网格越细（间距越小）阈值越密、穿越事件越多；论文数字实验里固定细网格（0.25）反而比粗网格（0.50）有更高的终点缩放损失，LSQ 学到的间距能抹平大部分差距。</li>
+      <li><strong>别把「更陡的 log-log 衰减指数」当成功指标</strong>：SiLU 变体指数 1.27 却拿到最大终损 30.84/55.82，报告 QAT 结果应同时看终损与指数。</li>
+      <li><strong>注意理论边界</strong>：三层稠密网络、高斯初始化、对角稳定核、<code>log T = o(m^γ)</code> 且 <code>γ &lt; 1/18</code>；并不直接覆盖现代 Transformer 的 QAT、非对称/逐通道量化、Adam 动量或权重共享。</li>
+      <li><strong>冲突标签下不要期待「全零损失」</strong>：等权异标输入的最优统一预测本来就是 1/2，阈值核给出的是带偏置的平衡态和采样额外代价，而不是收敛到最优分类器。</li>
+      <li><strong>与后训练量化分工看</strong>：本站 <a href="daily-2026-11-24-algo-quantization.html">GPTQ/AWQ/SmoothQuant</a> 处理「训练完怎么压」，本文处理「带 STE 从零训低比特时到底在学什么」，两者问题设定不同，不要混用结论。</li>
+    </ul>
+
+    <h2>思考题</h2>
+    <details>
+      <summary>1. 为什么阈值核 K 可以非对称，而初始化 NTK/Gram 矩阵总是对称的？这个非对称性在反例中扮演什么角色？</summary>
+      <p>Gram 矩阵 <code>G_ij = ⟨∇f(x_i), ∇f(x_j)⟩</code> 是同一个内积，交换 <code>i,j</code> 不变。阈值核的 <code>K_ij</code> 分属两个角色：<code>j</code> 是「信号的来源」，决定哪一部分 shadow weight / 隐藏码被推过阈值（以及往哪个方向推）；<code>i</code> 是「跳变影响的样本」，其输入决定这次码跳变在分数上投出多大权重。来源与受体不是同一个函数，所以 <code>K_ij ≠ K_ji</code>。反例中 <code>K_31, K_32</code> 从 −2.18 掉到 −3.45 正是这种非对称性的体现：前两个样本推动第三列权重越阈值，却反过来压低第三个样本的分数，而第三个样本对自己加分 4.94。</p>
+    </details>
+    <details>
+      <summary>2. 两个数据集在所有权重设置下交叉熵恒等，为什么 STE 训练仍能把它们分开？「部署损失恒等」与「训练动态」之间的桥梁是什么？</summary>
+      <p>恒等只说明「同一个 <code>w</code> 下 <code>L_X(w) = L_X'(w)</code>」，并不说明从同一个 <code>w₀</code> 出发、由 STE 定义的更新序列 <code>w_{k+1} = w_k − η∇̂L(w_k)</code> 相同。<code>∇̂L</code> 把真实输入坐标乘进第一层误差，所以第三列的 <code>−4</code> 直接改变了更新方向；桥梁就是「影子权重的连续更新 ≠ 部署码的离散变化」，而后者由阈值穿越决定。论文用 <code>K</code> 把「连续信号 → 离散跳变 → 部署损失」写成一条可计算的链，从而解释为什么两个恒等的目标面会走出 0.14 与 2.86 两条轨迹。</p>
+    </details>
+    <details>
+      <summary>3. 一阶穿越律 h·φ₁(t)·ΔQ(t) 与「增大步长会延长失败区间」有什么关系？为什么梯度诊断会给出错误的临界步长？</summary>
+      <p>步长 <code>h</code> 增大时，落在 <code>(t−h,t)</code> 内的权重比例按 <code>h·φ₁(t)</code> 增长，但每个权重跨过阈值时的码跳幅 <code>ΔQ(t)</code> 是固定的；因此响应是分段线性的、由阈值密度 <code>φ₁(t)</code> 控制，而不是由光滑 Surrogate 的局部斜率控制。梯度/Ste 诊断（<code>G⁰</code>）假设分数随影子权重平滑变化，于是给出一套「振荡/稳定」的临界步长曲线（Figure 1b 的 <code>g_b</code>），真实网络遵循的是另一条（<code>k_b</code>），两条曲线之间的区域里 Gram 预测振荡而实际收敛到等概率，或者反过来。在反例里，过大的第一层步长把第三列权重反复推过阈值，使失败随累计步长 <code>T</code> 线性增长；把第一层步长减半即可恢复收敛。</p>
+    </details>
+    <details>
+      <summary>4. Theorem 4.4 说有界无偏 minibatch 采样不改变极限常数 c_K，那是不是意味着 batch size 对低比特训练完全没有影响？</summary>
+      <p>不是。定理说的是「leading constant 不变」：当 <code>m,T → ∞</code> 且采样权重 <code>β_{i,k}</code> 有界、<code>E[β_{i,k}|F_k] = π_i</code> 时，有限时间下的累积波动在损失趋小时量级为 <code>O(η_k/T_k)</code> 且平方可和，不改变 <code>T·L</code> 的极限值。但冲突标签下波动可持续存在，论文 Theorem 5.5 专门给出采样造成的额外损失；此外小 batch 的随机性可能把权重推过不同阈值组合，影响有限宽度/有限时间的轨迹与收敛速度。数字实验里的 8 样本 SGD 也是作为变体单独评估的，不能据此宣称 batch size 无关。</p>
+    </details>
+
+    <h2>参考链接</h2>
+    <ul>
+      <li><a href="https://arxiv.org/abs/2612.38260" target="_blank" rel="noopener">arXiv:2612.38260 · Threshold Kernels: How Discrete Jumps Govern Dense Low-Bit Training（Arian Eamaz，2026-12-23）</a></li>
+      <li>相关：<a href="https://arxiv.org/abs/1308.3432" target="_blank" rel="noopener">STE / Estimating or Propagating Gradients Through Stochastic Neurons（arXiv:1308.3432）</a> · <a href="https://arxiv.org/abs/1609.07061" target="_blank" rel="noopener">Quantized Neural Networks（arXiv:1609.07061）</a> · <a href="https://arxiv.org/abs/1806.07572" target="_blank" rel="noopener">Neural Tangent Kernel（arXiv:1806.07572）</a> · <a href="https://arxiv.org/abs/1902.08153" target="_blank" rel="noopener">LSQ / Learned Step Size Quantization（arXiv:1902.08153）</a> · <a href="https://arxiv.org/abs/2405.15539" target="_blank" rel="noopener">Generalized NTK for Surrogate Gradient Learning（arXiv:2405.15539）</a> · <a href="https://arxiv.org/abs/2504.11130" target="_blank" rel="noopener">Divergence of Empirical NTK（arXiv:2504.11130）</a></li>
+      <li>站内：
+        <a href="daily-2026-11-24-algo-quantization.html">GPTQ / AWQ / SmoothQuant 量化三岔路</a> ·
+        <a href="daily-2026-09-01-algo-gumbel-softmax.html">Gumbel-Softmax / Straight-Through</a> ·
+        <a href="daily-2026-09-09-algo-attention.html">Scaled Dot-Product Attention</a> ·
+        <a href="daily-2026-12-09-algo-random-reshuffling.html">随机重排 vs SGD 理论</a> ·
+        <a href="daily-2026-12-23-frontline-artisan.html">今日一线：ARTISAN</a> ·
+        <a href="daily-2026-12-23-harness-leah.html">今日 Harness：LEAH</a> ·
+        <a href="daily-2026-12-23-algo-coverpipe.html">今日算法：CoverPipe</a> ·
+        <a href="daily-2026-12-24-frontline-dash-hybrid-speculative.html">今日一线：DASH</a> ·
+        <a href="daily-2026-12-24-harness-glass-box-compaction.html">今日 Harness：Glass-Box Compaction</a></li>
+    </ul>
+  </article>
+
+  <footer>
+    <p>© 2026 Xuanbo Guo · Built with ♥ and hosted on GitHub Pages</p>
+  </footer>
+
+  <script src="../assets/main.js"></script>
+</body>
+</html>

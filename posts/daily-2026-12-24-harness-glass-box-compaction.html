@@ -1,0 +1,187 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>学习笔记｜Glass-Box Your Compaction：把上下文压缩变成可审计的图编辑——对象/状态/依赖三种图 + 级联删除与共享属性合并，38 道 BFCL 题省 33.4%–38.8% executor token · Xuanbo Guo</title>
+  <link rel="stylesheet" href="../assets/style.css" />
+</head>
+<body>
+  <nav class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="../index.html">Xuanbo&nbsp;Guo</a>
+      <div class="nav-links">
+        <a href="../index.html#blog">Blog</a>
+        <button id="theme-toggle" aria-label="切换主题">◐</button>
+      </div>
+    </div>
+  </nav>
+
+  <article class="post-body">
+    <a class="back-link" href="../index.html#blog">← 返回博客列表</a>
+    <h1>学习笔记｜Glass-Box Your Compaction：把上下文压缩变成可审计的图编辑——对象/状态/依赖三种图 + 级联删除与共享属性合并，38 道 BFCL 题省 33.4%–38.8% executor token</h1>
+    <p class="post-meta">2026-12-24 · 收藏夹：Harness / Agent · 学习笔记<br />
+      来源：Bofeng Cao、Ruqi Yang（共同一作）、Jiatong Yan、Shixiao Liang、Li Lucy、Haotian Ma；署名机构栏含 University of Wisconsin–Madison（Department of Physics / Department of Computer Sciences）及 Department of Civil and Environmental Engineering / Department of Forest and Wildlife Ecology（首页机构栏未对后者重复写校名）· <em>Glass-Box Your Compaction: Explaining and Controlling Agent Working Memory with Graph Edits</em>（<a href="https://arxiv.org/abs/2612.37982" target="_blank" rel="noopener">arXiv:2612.37982</a>，cs.AI，v1 2026-12-22，12/24 公告批次）。
+      论文结果分两项独立研究（1,008 次固定点 pilot 与 38 题规则监督研究），口径不同、不合并统计；「box 小验证」为本文纯 Python 复算编辑合法性与表格算术，非论文实测。
+      交叉：
+      <a href="daily-2026-09-07-harness-compaction.html">Context Compaction 经典机制</a>、
+      <a href="daily-2026-10-27-harness-compact-bench.html">Compaction 基准</a>、
+      <a href="daily-2026-12-01-harness-model-driven-context.html">模型自管上下文 NOOA</a>、
+      <a href="daily-2026-12-15-harness-harnesskg.html">HarnessKG 超图记忆</a>、
+      <a href="daily-2026-12-18-harness-frames-prompt-cache.html">Frames / Prompt Cache</a>、
+      <a href="daily-2026-12-23-frontline-artisan.html">今日一线：ARTISAN</a>、
+      <a href="daily-2026-12-23-harness-leah.html">今日 Harness：LEAH</a>、
+      <a href="daily-2026-12-23-algo-coverpipe.html">今日算法：CoverPipe</a>。</p>
+
+    <h2>一句话结论</h2>
+    <p>
+      现有上下文压缩只看「压到多少 token」和「任务成没成」，中间发生了什么全是黑箱。这篇论文把交互历史编译成<strong>可编辑的图</strong>，用两条硬性合法性规则（级联删除不能碰到受保护用户请求；合并只留共享属性且不能破坏外部依赖）把「删/并什么」变成可审计、可复算的操作序列，再用风险模型学着挑编辑；在 38 道配对 BFCL 题上比全历史基线少用 33.4%–38.8% 的累计 executor token，同时诚实指出不同图表示和不同模型上的收益并不一致。
+    </p>
+
+    <h2>背景与动机</h2>
+    <p>
+      Agent 每执行一步工具调用就往上下文里追加一次调用与返回，长程任务很快被历史淹没。压缩（compaction）的常见做法是摘要或观察掩码，但两者都只报告长度和成功率，<strong>没有显式说明哪些信息被保留、删除、合并或改写</strong>：一旦任务失败，很难判断是压掉了关键证据，还是改写引入了错误。本站此前在 <a href="daily-2026-09-07-harness-compaction.html">Context Compaction</a> 与 <a href="daily-2026-10-27-harness-compact-bench.html">Compaction 基准</a> 里讨论过 bound / prune / checkpoint 与评测口径，本文补的是「可解释、可控的中间表示」这一层。
+    </p>
+
+    <h2>机制拆解</h2>
+    <h3>① 三种图表示：无损编译，但「解释成本」要付</h3>
+    <p>在压缩点把历史 <code>H_t</code> 确定性编译为 <code>G = Φ(H_t) = (V, E, R)</code>（系统提示、工具定义与当前用户请求不变），序列化图替换原历史。论文给出三种表示：</p>
+    <table>
+      <thead><tr><th>表示</th><th>节点/边</th><th>适合回答的问题</th></tr></thead>
+      <tbody>
+        <tr><td>Object（对象中心）</td><td>对象、属性事实（带版本号与有效区间 <code>[6,7)</code>、<code>[7,∞)</code>）、工具事件；事实之间 <code>supersedes</code></td><td>「ticket 987654 现在是什么状态、谁说的」</td></tr>
+        <tr><td>State（状态中心）</td><td>观察状态快照 + 工具转移边（参数、返回、执行状态）；用户请求挂到发出时的快照</td><td>「执行到第 7 步时目录里有什么」</td></tr>
+        <tr><td>Dependency（依赖中心）</td><td>消息记录、解析后的结构化记录、共享标识符锚点；结果指向产生它的调用</td><td>「这段结果出自哪条调用、同一个 ID 出现过几次」</td></tr>
+      </tbody>
+    </table>
+    <p>
+      无损性有硬证据：论文重建了 1,505 份 object/state 序列化图，<strong>每一份都逐字恢复原始可见历史与消息顺序</strong>；另一轮审计覆盖文件系统研究 542 份与混合工具研究 963 份图，并重新用官方 BFCL 评测器复算得分，全部一致。但无损 ≠ 无成本：表 1 在 Qwen3.8-27B / Muse-Glimmer-30B / GPT-4.1 三模型上，全量触发前缀的任务成功率变化约 ≤2.5 个百分点且配对 95% bootstrap 区间均含 0；而在<strong>混合工具子组</strong>，未编辑的图会让输入 token 增加约 27–56%，且 Qwen 的成功率下降（state 图显著）、Muse 反而上升——说明「显式结构化」本身对不同模型是双刃剑。
+    </p>
+
+    <h3>② 两种合法图编辑：级联删除与共享属性合并</h3>
+    <p>论文把压缩操作限定为两类确定性图变换，每类都带可检查的合法性条件（<code>P</code> 为受保护的用户请求节点，<code>(u,r,w) ∈ E_req</code> 表示 <code>u</code> 依赖 <code>w</code>）：</p>
+    <pre><code># 删除：被删节点 + 所有传递依赖它的节点一并移除，且不补旁路
+D_v = {v} ∪ {u : u →* v}
+Delete(v)(G) = G[V \ D_v]
+legal ⇔ D_v ∩ P = ∅
+
+# 合并：只保留类型相同、属性名和值都相同、且不属于状态/成功/有效性字段的属性
+φ(v̂) = { (p,x) : p ∉ F,  φ(v1)[p] = φ(v2)[p] = x },  F = {status, success, validity}
+legal ⇔ κ(v1)=κ(v2) 且 S∩P=∅ 且 ∄(u,r,w)∈E_req: u∉S, w∈S
+# 内部边消失，外部依赖退化为中性的非依赖链接，roots 重定向</code></pre>
+    <p>
+      这两条规则的意义在于「<strong>不改变事实，只改变承载方式</strong>」：删除必须连带清掉所有引用了它的下游证据（图 3 中 <code>cat(x)</code> 被删时，依赖它的 <code>f: content of x</code> 级联消失），合并则刻意丢掉会断言状态、成功或当前有效性的字段，只留共享的 <code>ls(d)</code> 这类共同内容，绝不会把「open」和「Resolved」揉成新事实。候选集 <code>C(G) = {Stop} ∪ Select_{K−1}(A(G))</code>，其中 <code>A(G)</code> 只保留能让序列化长度严格变短的合法编辑；保留率定义为 <code>ρ = |M(G_n)| / |H_t^tool|</code>（含图、编码说明与嵌入的用户请求，不含固定系统提示与工具定义），注意它<strong>不是</strong>「删掉了多少图 token」。
+    </p>
+
+    <h3>③ Oracle 轨迹与风险模型：教师可以偷看未来，但未来不能进记忆</h3>
+    <p>
+      固定点 pilot 中，Oracle 是强语言模型，能拿到未来请求和参考轨迹（privileged information / Vapnik &amp; Vashist 2009），按「先保任务所需信息、再减记忆」挑一个候选 ID；<strong>真正执行编辑的是确定性代码</strong>，因此未来信息只能影响选择，绝不会写进 agent 的记忆。每个决策 <code>d</code> 把被选编辑标 1、其余候选标 0，训练一个带标量打分头、冻结主干的 LoRA 风险模型，用均衡 BCE（正负两边各占 1/2 权重）：
+    </p>
+    <pre><code>L_d = −(1/2) log σ(r_θ(e*_d)) − (1/(2|N_d|)) Σ_{e∈N_d} log(1 − σ(r_θ(e)))
+推理：ê_n = argmax_{e ∈ C(G_{n−1})} r_θ(e)，直到 Stop 或达到步数上限</code></pre>
+    <p>
+      关键限定：<code>σ(r_θ(e))</code> 是「预测 Oracle 偏好」，<strong>不是</strong>校准过的任务成功率，也不是成功率增量；论文明确没有做「逐编辑 rollout 过滤」来给标签背书。
+    </p>
+
+    <h3>④ 两项独立实验：固定点 pilot 与 38 题规则监督研究</h3>
+    <p><strong>固定点 pilot（1,008 次官方评分续跑）</strong>：12 个留出 BFCL 条件 × 28 个臂 × 3 次重复，GPT-5.1 从同一归档前缀续跑；目标保留率 0.30/0.50/0.80，风险模型为 Qwen3-4B 在 32 个任务族上训练的 rank-8 LoRA。摘 Table 2（Success / 达到的 ρ / 每请求完整输入 token）：</p>
+    <table>
+      <thead><tr><th>方法</th><th>目标 0.30</th><th>目标 0.50</th><th>目标 0.80</th></tr></thead>
+      <tbody>
+        <tr><td>Identity（全历史）</td><td colspan="3">14/36 成功；13,307 输入 token/请求</td></tr>
+        <tr><td>Object / Oracle</td><td>15/36，ρ=0.36，6,807</td><td>15/36，ρ=0.58，9,880</td><td>15/36，ρ=0.80，11,805</td></tr>
+        <tr><td>State / Oracle</td><td>11/36，ρ=0.35，5,752</td><td>9/36，ρ=0.45，6,044</td><td>10/36，ρ=0.60，6,602</td></tr>
+        <tr><td>Dependency / Oracle</td><td>7/36，ρ=0.41，6,363</td><td>6/36，ρ=0.48，6,652</td><td>9/36，ρ=0.88，12,426</td></tr>
+        <tr><td>Object / risk v1</td><td>12/36，ρ=0.38，6,749</td><td>14/36，ρ=0.59，9,865</td><td>13/36，ρ=0.86，11,754</td></tr>
+        <tr><td>ACON 迁移指南 / 观察掩码</td><td>10/36，5,599 / 12/36，8,601</td><td>12/36，5,442 / 12/36，8,530</td><td>13/36，5,475 / 12/36，8,588</td></tr>
+      </tbody>
+    </table>
+    <p>
+      读法要克制：Object/Oracle 在三个目标都是 15/36，比 Identity 的 14/36 只多 1 次，论文明确说<strong>不足以说明可靠提升</strong>；而且请求变小不等于动作变少（目标 0.30 这一臂执行 95 次工具调用，Identity 是 83 次）。验证集上三种风险模型与 Oracle 选择的一致率（Table 10）为 Object 13.68% > 随机 6.33% / 最小记忆 7.37%，但 State 10.61%、Dependency 16.67% 都<strong>输给了「总选最小记忆」的 11.37% / 33.33%</strong>——即只有对象中心的 learned policy 真正学到了超出简单启发式的偏好。
+    </p>
+    <p><strong>规则监督研究（Table 11，38 道配对 BFCL 题）</strong>：Qwen2.5-1.5B + rank-8 LoRA 风险模型在 120 个任务族上训练（State 5,301 个决策 / 52,324 个候选；Dependency 11,239 个决策 / 436,522 个候选），冻结的领域规则当教师，GPT-4.1 做执行器；累计 executor 输入+输出 token（含失败任务、不含本地风险模型打分）：</p>
+    <table>
+      <thead><tr><th>方法</th><th>成功</th><th>累计 executor token</th><th>节省</th></tr></thead>
+      <tbody>
+        <tr><td>Historical Identity</td><td>25/38</td><td>2,632,888</td><td>—</td></tr>
+        <tr><td>State + risk model</td><td><strong>27/38</strong></td><td>1,753,420</td><td>33.4%</td></tr>
+        <tr><td>Dependency + risk model</td><td>22/38</td><td>1,611,599</td><td>38.8%</td></tr>
+        <tr><td>Object + risk model（正文 §4.3）</td><td>25/38</td><td>未列精确 token</td><td>35%</td></tr>
+      </tbody>
+    </table>
+    <p>
+      域间差异很大：Trading 上 object/dependency 都追平 Identity 的 9/10 并省 57.6%/66.0% token；Vehicle 上 state 从 3/9 提到 7/9 且 token 基本不变；但 Filesystem 上 state 成功率持平 4/9 却多花 17.0% token，Travel 上三种策略都降了 token 却都少完成任务。论文特别声明：两项研究的监督方式与执行协议不同，<strong>不可合并或当作受控比较</strong>；38 题公共子集排除了第 10、82 题，dependency 那次运行第 10 题超时未评分，不能当作完整测试集。
+    </p>
+
+    <h3>⑤ 案例研究：为什么「可审计」比「省 token」更值钱</h3>
+    <p>
+      论文拆解了 <code>multi_turn_long_context_8</code>（Table 3，目标 ρ=0.30）：用户先要求逐字贴出文件 diff，后续又要求加注释。Object/Oracle 保留了精确 diff（<code>a₂</code>）与认证（<code>a₃</code>），ρ=0.73、3 次重复调用数为 2/3/3、3/3 成功；Object/risk model 留下了 grep（<code>a₁</code>）却删掉了 <code>a₂</code> 与 <code>a₃</code>，ρ=0.42、调用数 4/4/4，依然 3/3 成功（靠多调几次工具补回证据）。ACON 迁移指南与观察掩码则都是 0/3。<strong>因为每一步编辑都记录了参数、被删节点/边与前后大小，这种「删错了但靠额外调用补回来」的因果链才能被复盘</strong>——这是黑箱摘要给不了的。
+    </p>
+
+    <h2>box 小验证（纯 Python，非论文实测）</h2>
+    <pre><code>=== BOX B: Glass-Box — 图编辑合法性与 Table 11 算术 ===
+B Delete(a3): D_v=['a3', 'f'] legal=True
+B Delete(f): D_v=['f'] legal=True
+B Delete(r): D_v=['r'] legal=False
+B Delete(a1): D_v=['a1'] legal=True
+B Merge(a1,a2): legal= True  仅保留共享属性= {'tool': 'ls', 'dir': 'd'}
+B Merge(a1,a3): legal= False shared= {}
+B Table11 Identity=2632888 State=1753420 省=33.40%  Dep=1611599 省=38.79%
+B Table11 成功率: Identity 25/38=65.8%  State 27/38=71.1%  Dep 22/38=57.9%</code></pre>
+    <p>
+      读法：(1) 复现 Figure 3 的级联删除：<code>f</code> 依赖 <code>a3</code>，删 <code>a3</code> 必须连带删 <code>f</code>；受保护的用户请求 <code>r</code> 被拒绝删除。(2) 合并 <code>a1</code>（<code>ls(d)→[x]</code>）与 <code>a2</code>（<code>ls(d)→[x,y]</code>）只留下共享的 <code>tool=ls, dir=d</code>，不同的返回值与状态/成功/有效性字段被丢弃；<code>a1</code> 与 <code>a3</code> 类型/属性不同，合并非法。(3) Table 11 的 33.4% / 38.8% 与摘要的 33%–39% 逐项对上（38.79% 四舍五入为 38.8%）。
+    </p>
+
+    <h2>实践建议</h2>
+    <ul>
+      <li><strong>把压缩操作从「重写文本」降级为「在结构化载体上执行确定性算子」</strong>：文本摘要无法审计，而 delete/merge 带参数、影响节点集与前后大小，天然适合放进回放日志与 CI 回归。</li>
+      <li><strong>合法性规则要硬编码，不要交给 LLM 自觉</strong>：级联删除与「合并不得覆盖状态字段 / 不得有外部依赖」是图上的纯函数检查，成本远低于一次额外模型调用，也避免教师「顺手改内容」把未来信息泄漏进记忆。</li>
+      <li><strong>风险模型的分数不要当成功率校准值用</strong>：它学的是教师偏好；想设 stopping threshold，必须先做真实续跑标定，否则会出现「分高但任务挂」。</li>
+      <li><strong>别只看总 token 节省</strong>：State 在 Filesystem 省 token 反而变负、Travel 三家都掉成功率；压缩的收益与工具域、模型、是否允许并行调用强耦合，上线前必须按域分层评测。</li>
+      <li><strong>警惕基线口径</strong>：文中历史 Identity 允许并行工具调用，而图策略用单工具响应；Table 11 的 token 差既包含记忆压缩，也包含执行协议差异，论文没有把表示本身单独隔离出来。</li>
+      <li><strong>与 prompt cache / 长期记忆配合看</strong>：图编辑省的是每请求输入 token，而 <a href="daily-2026-12-18-harness-frames-prompt-cache.html">Frames</a> 指出 cache 写入可能占花费大头；两者一个降 prefill 长度、一个降缓存写入频率，需要一起算账。</li>
+    </ul>
+
+    <h2>思考题</h2>
+    <details>
+      <summary>1. 为什么删除规则要求「级联移除所有传递依赖 v 的节点」且不补旁路边，而不是只删 v 并把它的依赖直接接到父节点？</summary>
+      <p>依赖边 <code>E_req</code> 表示「u 的语义成立需要 w 的证据」。如果只删 w 而把 u 的依赖改接到别的节点，等于凭空断言「别处也能证明 u」，这在信息论上是伪造证据；补旁路还会让「哪些节点依赖哪些证据」的追溯链失真。级联删除直接删掉所有失去证据支撑的节点，保证留下的每条依赖都仍指向真实存在的来源。合法性条件 <code>D_v ∩ P = ∅</code> 则保证用户请求及其传递依赖永不会被顺带删掉。</p>
+    </details>
+    <details>
+      <summary>2. 为什么合并规则要把 status / success / validity 字段排除在共享属性之外，还要求「不存在外部节点依赖 S 中任一节点」？</summary>
+      <p>这些字段描述的是「当前是否有效、是否成功、是否仍然成立」，一旦把两条不同事件的属性取交集或合并，就必须决定保留哪一份时效与结论，极易把旧状态误当成新状态（例如把 <code>status: open</code> 和 <code>status: Resolved</code> 混成一条）。外部依赖的要求则是为了避免「S 中某个节点正被 S 之外的证据引用时，把它替换成一个只保留共同属性的聚合 v̂ 后，外部引用的语义被悄悄改变」。两条限制合起来保证合并只压缩冗余的描述性内容，不改写实体身份与状态结论。</p>
+    </details>
+    <details>
+      <summary>3. 教师（Oracle）能看到未来请求，为什么论文还要强调「未来信息不能进入记忆」？这样的标签训练出的风险模型在部署时公平吗？</summary>
+      <p>这是 Vapnik &amp; Vashist 的 learning using privileged information 设定：教师在标注阶段多拿信息，能挑出「真正会影响后续任务」的编辑，而学生（风险模型）只拿可见上下文 <code>C̄_t</code>、当前图与候选编辑作输入，推理时也不需要未来信息。关键工程约束是「教师只输出候选 ID，执行由确定性代码完成」，因此特权信息不会以文字形式被写进图里泄漏给未来的执行器。公平性上，Table 10 的验证一致率说明这种监督并非总能被学生学会（只有 Object 超过随机与最小记忆基线），所以论文把它定位为「可解释操作点」而非「已解决的任务保真」。</p>
+    </details>
+    <details>
+      <summary>4. ρ 定义为「序列化图 + 编码说明 + 用户请求」相对「原始工具调用与返回」的 token 比，为什么它不等于「图被压缩了多少」，也不等于「最终省了多少 executor token」？</summary>
+      <p>分母是原始工具历史，分子是序列化后的图记忆，所以 ρ 衡量的是相对原历史的保留率；而「图被压缩了多少」的分母是未编辑图的 token 长度，论文 Appendix E.3 专门区分了两者（还指出大图压缩可能伴随很小甚至为负的 executor token 节省）。至于 executor token，它取决于续跑期间又发了多少请求、模型输出了多少 token、是否因删错而补调工具——例如 Object/Oracle 目标 0.30 把每请求输入从 13,307 压到 6,807，工具调用却从 83 次涨到 95 次。三者分母不同，不能互相替代。</p>
+    </details>
+
+    <h2>参考链接</h2>
+    <ul>
+      <li><a href="https://arxiv.org/abs/2612.37982" target="_blank" rel="noopener">arXiv:2612.37982 · Glass-Box Your Compaction: Explaining and Controlling Agent Working Memory with Graph Edits（Cao, Yang, Yan, Liang, Lucy, Ma；2026-12-22）</a></li>
+      <li>相关：BFCL（Patil et al., ICML 2025）、ACON（Kang et al., ICML 2026）、Shi et al. (ICML 2023) <em>Large Language Models Can Be Easily Distracted by Irrelevant Context</em>、AppWorld（Trivedi et al., ACL 2024）——以上四篇论文正文给出会议/卷页出处，本页未臆测 arXiv 编号；<a href="https://arxiv.org/abs/2310.08560" target="_blank" rel="noopener">MemGPT（arXiv:2310.08560）</a> · <a href="https://arxiv.org/abs/2408.08921" target="_blank" rel="noopener">Graph RAG 综述（arXiv:2408.08921）</a></li>
+      <li>站内：
+        <a href="daily-2026-09-07-harness-compaction.html">Context Compaction 经典机制</a> ·
+        <a href="daily-2026-10-27-harness-compact-bench.html">Compaction 基准</a> ·
+        <a href="daily-2026-12-01-harness-model-driven-context.html">模型自管上下文 NOOA</a> ·
+        <a href="daily-2026-12-15-harness-harnesskg.html">HarnessKG 超图记忆</a> ·
+        <a href="daily-2026-12-18-harness-frames-prompt-cache.html">Frames / Prompt Cache</a> ·
+        <a href="daily-2026-12-23-frontline-artisan.html">今日一线：ARTISAN</a> ·
+        <a href="daily-2026-12-23-harness-leah.html">今日 Harness：LEAH</a> ·
+        <a href="daily-2026-12-23-algo-coverpipe.html">今日算法：CoverPipe</a> ·
+        <a href="daily-2026-12-24-frontline-dash-hybrid-speculative.html">今日一线：DASH</a> ·
+        <a href="daily-2026-12-24-algo-threshold-kernels-ste.html">今日算法：Threshold Kernels</a></li>
+    </ul>
+  </article>
+
+  <footer>
+    <p>© 2026 Xuanbo Guo · Built with ♥ and hosted on GitHub Pages</p>
+  </footer>
+
+  <script src="../assets/main.js"></script>
+</body>
+</html>
