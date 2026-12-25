@@ -1,0 +1,200 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>一线追踪｜先平衡节点再收紧 staleness：59 次 Async RL 运行证明 Wmax 不是主旋钮，Qwen3-4B 节点比 1:7→2:6 把 300 步耗时压到 1.94–2.11× · Xuanbo Guo</title>
+  <link rel="stylesheet" href="../assets/style.css" />
+</head>
+<body>
+  <nav class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="../index.html">Xuanbo&nbsp;Guo</a>
+      <div class="nav-links">
+        <a href="../index.html#blog">Blog</a>
+        <button id="theme-toggle" aria-label="切换主题">◐</button>
+      </div>
+    </div>
+  </nav>
+
+  <article class="post-body">
+    <a class="back-link" href="../index.html#blog">← 返回博客列表</a>
+    <h1>一线追踪｜先平衡节点再收紧 staleness：59 次 Async RL 运行证明 Wmax 不是主旋钮，Qwen3-4B 节点比 1:7→2:6 把 300 步耗时压到 1.94–2.11×</h1>
+    <p class="post-meta">2026-12-25 · 收藏夹：RL / Infra · 一线追踪<br />
+      来源：Kazuki Fujii、Hayate Iso（共同一作）、Yueying Li、Pavani Majety、Pantea Zardoshti、Zichao Yue、Shreya Gupta、Rahul Raman、Akash Mehra、Parth Mannan、Terry Kong、Jon Barker、Vitaly Kurin、Jorge Albericio Latorre、Preyesh Dalmia、Jonathan Raiman、Saurabh Mishra、Ashwath Aithal、Mohammad Shoeybi、Bita Darvish Rouhani · <em>Asynchronous RL Done Right: Balance the Nodes Before Bounding Staleness</em>（<a href="https://arxiv.org/abs/2612.39594" target="_blank" rel="noopener">arXiv:2612.39594</a>，cs.LG / cs.DC，v1 2026-12-23，12/24 公告批次；论文首页仅标注「* Equal contribution」，未列出机构，故本文不臆测单位）。
+      论文实验数字均为自报：59 次推理 RL 运行（Qwen3-4B、Qwen3-30B-A3B，miles / NeMo-RL）+ 多轮 agentic RL（Nemotron-3.5-Lightning-30B-A3B，16×GB200）；「box 小验证」为本文纯 Python 队列模拟器与表格算术复算，非论文实测。
+      交叉：
+      <a href="daily-2026-12-11-frontline-coroll.html">CoRoll / 混合版本 rollout</a>、
+      <a href="daily-2026-12-14-algo-pipetempo.html">PipeTempo / 异步流水线</a>、
+      <a href="daily-2026-12-15-frontline-unison.html">Unison / 权重同步</a>、
+      <a href="daily-2026-12-16-frontline-qwenkeep.html">QwenKeep / 工作集调度</a>、
+      <a href="daily-2026-12-24-frontline-dash-hybrid-speculative.html">今日之前一线：DASH</a>、
+      <a href="daily-2026-12-25-harness-layered-control.html">今日 Harness：The Harness</a>、
+      <a href="daily-2026-12-25-algo-linear-indexer.html">今日算法：Linear Indexer</a>。</p>
+
+    <h2>一句话结论</h2>
+    <p>
+      分离式异步 RL（disaggregated Async RL）里，大家习惯一上来就调最大权重陈旧度 <code>W_max</code>，但真正决定 step time 与数据陈旧度的是 <strong>train:rollout 节点比</strong>。论文用 59 次运行把这件事钉死：在 trainer-bound 配置上只收紧 <code>W_max</code>，虽然能避免崩塌，却依然被 trainer 卡住、耗时约 2×；把节点比移到平衡点附近，Qwen3-4B 平均 step time 从 338 s 降到 157 s（2.15× 更新吞吐）、300 步墙钟从 25.1–27.2 h 降到 12.9–13.4 h（1.94–2.11×），且陈旧度自然维持在 2.8–3.2。
+    </p>
+
+    <h2>背景与动机</h2>
+    <p>
+      同步 RL 里 rollout 与 update 串行，长尾轨迹会让 GPU 空转；分离式 Async RL 把训练节点与 rollout 节点拆开、用一个 FIFO 数据缓冲连接：rollout 引擎持续产出打分后的 prompt group 入队，trainer 每步出队一个 batch、做优化器更新并广播新权重。出队时如果某个 group 的权重版本差超过 <code>W_max</code>，就被退回重新生成（regeneration）。
+    </p>
+    <p>
+      既有工作大多把「陈旧度」当成单一上界参数来调，但 <code>W_max</code> 只是<strong>准入闸门</strong>：如果 rollout 供给本来就远大于 trainer 消费，队列会堆满，实际陈旧度直接顶到 <code>W_max</code>；如果 trainer 消费更快，缓冲始终接近空，无论把 <code>W_max</code> 放松到多少，陈旧度都不会再涨。也就是说，不看节点比就调 <code>W_max</code>，很容易在不同机制之间做无意义的对比。这与本站此前 <a href="daily-2026-12-11-frontline-coroll.html">CoRoll</a> 的多版本 rollout、<a href="daily-2026-12-15-frontline-unison.html">Unison</a> 的 CXL 权重同步关注同一条主线：异步吞吐的瓶颈到底在哪一侧。
+    </p>
+
+    <h2>机制拆解</h2>
+    <h3>① 两类机制与平衡点：max 而非 sum</h3>
+    <p>论文 §3.1 给出单步墙钟时间（式 2）：</p>
+    <pre><code>T_step ≈ max( T_train(N_train) + T_ovh^train,
+               T_rollout(N_rollout) + T_ovh^rollout )
+
+# train-bound : 训练分支更慢 -> 完成 group 在数据缓冲里堆积
+# rollout-bound: rollout 分支更慢 -> 缓冲近似为空，trainer 周期性空转
+# 平衡点       : 两条分支相等；两侧 5% 以内称 near-balanced</code></pre>
+    <p>
+      关键细节是 <code>T_ovh^train</code> 与 <code>T_ovh^rollout</code> 并不相同：前者含权重广播、batch 传输与准备、trainer 侧 MoE R3 元数据处理；后者含权重更新暂停与 rollout 侧 R3 元数据序列化传输。因此不能仅按「训练 FLOPs vs 生成 token 数」猜平衡点，必须用短 profiling 跑出两条分支的真实曲线。
+    </p>
+
+    <h3>② 用 Little's Law 写出陈旧度（式 3）</h3>
+    <p>
+      定义陈旧度 <code>S</code> 为 prompt group 从初始 prefill 到被 trainer 消费之间的权重版本差。设 <code>C</code> 为在途 group 数、<code>Q</code> 为缓冲内已完成 group 数、<code>λ</code> 为每优化步出队的 group 数（有效 batch <code>B</code> 加上被退回重生成的 stale group），则由 Little's Law：
+    </p>
+    <pre><code>E[S] ≈ h + C/λ + Q/λ
+         │   └── pre-queue ──┘ └ in-queue ┘
+
+# h: 版本记录约定与离散步边界带来的小常数偏移
+#    miles sweeps 拟合 h = 0.84；NeMo-RL sweeps 中接近 0
+# rollout-bound（无重生成）: Q≈0, λ=B -> E[S] ≈ h + C/B  ("empty-buffer staleness")
+# train-bound（缓冲饱和）  : 饱和于 min(W_max, h + (C+Q_max)/B)</code></pre>
+    <p>
+      这个式子一次解释了三个现象：<strong>(a)</strong> rollout-bound 时陈旧度只由在途并发与 batch 的比值 <code>C/B</code> 决定，放放松 <code>W_max</code> 毫无作用；<strong>(b)</strong> train-bound 时队列等待贡献 89–99.8% 的陈旧度（near-balanced 的 1:7 R3-on 也有 79–85%）；<strong>(c)</strong> agentic RL 的长尾多轮轨迹需要更大的 <code>C/B</code> 防止 trainer 饿死，所以即便缓冲为空，陈旧度也比推理 RL 更高。
+    </p>
+
+    <h3>③ 墙钟收益要拆成「每步效率 × 更新吞吐」</h3>
+    <p>论文沿用 PipelineRL（Piché et al., 2026，TMLR）的分解（式 4）：</p>
+    <pre><code>dP/dt = (dP/dU) · (dU/dt)
+         ↑每更新效率     ↑更新吞吐 = 1/T_step</code></pre>
+    <p>
+      <code>dU/dt</code> 能靠短 profiling 测准，但 <code>dP/dU</code> 受陈旧度分布影响，必须跑长训练才能比较「到目标精度的墙钟时间」。这正是为什么只看 step time 会误判，而论文同时报了 300 步耗时与到目标 AIME 分数的耗时。
+    </p>
+
+    <h2>核心实验数字</h2>
+    <p>表 3 是 Qwen3-4B / Qwen3-30B-A3B 在 sample-level loss 下、对 <code>W_max ∈ {12,16,28}</code> 取均值的节点比扫描：</p>
+    <table>
+      <thead>
+        <tr><th>模型</th><th>train:rollout</th><th>T_step (s)</th><th>train step (s)</th><th>rollout step (s)</th><th>trainer idle</th><th>陈旧度 W_max=12/16/28</th><th>机制</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>Qwen3-4B</td><td>1:7</td><td>338†</td><td>338†</td><td>198†</td><td>0.0%</td><td>12.0 / 15.9 / 27.3†</td><td>train-bound</td></tr>
+        <tr><td>Qwen3-4B</td><td>2:6</td><td><strong>157</strong></td><td>155</td><td>156</td><td>1.4%</td><td><strong>3.2 / 2.8 / 3.2</strong></td><td>rollout-bound (near-balanced)</td></tr>
+        <tr><td>Qwen3-4B</td><td>3:5</td><td>167</td><td>107</td><td>167</td><td>36.0%</td><td>2.2 / 2.2 / 2.2</td><td>rollout-bound</td></tr>
+        <tr><td>Qwen3-30B-A3B (R3 off)</td><td>1:7</td><td>483</td><td>483</td><td>231†</td><td>0.0%</td><td>12.0 / 16.0 / 27.6</td><td>train-bound</td></tr>
+        <tr><td>Qwen3-30B-A3B (R3 off)</td><td>2:6</td><td>268</td><td>268</td><td>234†</td><td>0.0%</td><td>11.4 / 14.9 / 21.8</td><td>train-bound (mild)</td></tr>
+        <tr><td>Qwen3-30B-A3B (R3 off)</td><td>3:5</td><td>268</td><td>168</td><td>268</td><td>37.3%</td><td><strong>2.2 / 2.1 / 2.1</strong></td><td>rollout-bound</td></tr>
+      </tbody>
+    </table>
+    <p>
+      † 表示排除了持续缓冲反压的运行，或数值仅算到崩塌前的 checkpoint。注意 Qwen3-30B-A3B 的 2:6 与 3:5 <strong>step time 完全相同（268 s）</strong>，但 2:6 仍 train-bound、陈旧度随 <code>W_max</code> 爬到 21.8，而 3:5 缓冲为空、陈旧度稳在 2.1–2.2——「同吞吐」不等于「同稳定性」，这是本文最实用的一条判据。
+    </p>
+    <p>
+      墙钟指标同样给出干净结论：Qwen3-4B 在 <code>W_max ∈ {4,8,12,16}</code> 上，2:6 完成 300 步用 12.9–13.4 h，1:7 用 25.1–27.2 h（1.94–2.11×）；到 55% AIME 用 7.7–7.9 h vs 11.4–15.2 h（1.47–1.92×）。Qwen3-30B-A3B 上，2:6/3:5 完成 300 步 21.1–22.2 h vs 1:7 的 37.7–39.4 h（1.70–1.87×），到 68% AIME 10.0–12.4 h vs 19.2–22.7 h（1.81–2.24×）。
+    </p>
+
+    <h2>稳定性：崩塌信号比训练奖励早得多</h2>
+    <h3>① 59 次运行中 8 次崩塌，全部在陈旧度 &gt; 15 的 train-bound 侧</h3>
+    <p>
+      44 次陈旧度 &lt; 15 的运行零崩塌；15 次 &gt; 15 的运行有 8 次崩塌，最低崩塌前陈旧度为 15.9。同一陈旧度 15.9 下，sample-level loss 的 Qwen3-4B 跑到 59.8% AIME，token-level loss 却崩到 0.0%：崩塌前二者 logprob diff 相差不超过 0.005，但被截断的长回复在 token-level loss 中占 30% 权重、在 sample-level 中只占 19%。所以「容忍度」是目标函数属性，不是固定常数。
+    </p>
+
+    <h3>② 用自身早期均值归一化 logprob diff，AUROC 0.98</h3>
+    <p>
+      论文用 <code>|log π_train − log μ_inf|</code> 度量 train–rollout 失配，并除以该次运行第 11–30 步的均值来消除模型/R3 初始基线差异（Qwen3-4B 约 0.01，Qwen3-30B-A3B 无 R3 约 0.03）。在 538 个崩塌前 25 步区间上，预测下一 checkpoint AIME 下跌 ≥10 pp 的 AUROC：
+    </p>
+    <table>
+      <thead><tr><th>在线信号（前 25 步）</th><th>全部区间 ≥10 pp</th><th>陈旧度 ≥15 子集 ≥10 pp</th></tr></thead>
+      <tbody>
+        <tr><td>平均陈旧度</td><td>0.95</td><td>0.72</td></tr>
+        <tr><td>平均 logprob diff</td><td>0.87</td><td>0.58</td></tr>
+        <tr><td><strong>logprob diff / 早期步均值</strong></td><td><strong>0.98</strong></td><td><strong>0.90</strong></td></tr>
+        <tr><td>训练奖励下降</td><td>0.27</td><td>0.28</td></tr>
+      </tbody>
+    </table>
+    <p>
+      8 次崩塌全部满足：AIME 下跌前归一化 logprob diff 已达 1.5–4.3×，而训练奖励腰斩发生在 AIME 下跌之后 20–59 步；崩塌末 10 步有 96–100% 回复顶满 16,384 token 上限且奖励近零（崩塌前仅 1–20%）。等 reward 掉再停已经太晚。
+    </p>
+
+    <h2>R3 的「改进」可能是假的：实现开销会挪动平衡点</h2>
+    <p>
+      R3（routing replay / rerouting，用于缓解 MoE 训练—推理路由不一致）在前 10 步就把 logprob diff 降了 2.56×，同陈旧度 6–12 上仍有 2.2× 差距，但 13 个稳定配置里最终 AIME 平均只差 −0.19 pp（都在 0.74–0.89 pp 的两倍标准误内）。更麻烦的是 miles-v0.1.2 默认的 base64 JSON 路由元数据把 batch payload 撑过 33 GB，打满 rollout HTTP 连接池并引发 trainer 侧 CPU 线程争抢，rollout token 吞吐掉到 R3-off 的 41–66%，Qwen3-30B-A3B 的平衡点从 2.20 个训练节点左移到 1.03 个——所谓「R3 更稳定」混杂了陈旧度下降。换成 binary int16 line format + 分区 HTTP 池 + 单线程 trainer 准备后，30 步 H200 profiling 中 rollout step time 从 294.0 s 降到 112.2 s。
+    </p>
+
+    <h2>多轮 Agentic RL 与六步配置流程</h2>
+    <p>
+      在 SWE 类多轮 agentic RL（16×GB200，<code>C = 16 × N_rollout</code>，<code>B = 48</code>）上，4:12 是 train-bound，7.8 steps/h，陈旧度在 60 步内从 2.9 涨到 7.5；6:10 最接近平衡点（约 4.3:11.7），吞吐 6.9 steps/h（−11%），但陈旧度稳定，队列等待仅 0.13–0.59 个权重版本。rollout-bound 三档实测 pre-queue 陈旧度 3.23 / 2.56 / 1.28 与解析值 <code>C/B</code> = 3.33 / 2.67 / 1.33 近乎逐项对齐，陈旧度与 train–rollout 概率误差 Spearman ρ=0.85。
+    </p>
+    <p>论文 §8 的六步实操清单，可直接作为异步 RL 集群调参 SOP：</p>
+    <ol>
+      <li>先固定系统配置（并行策略、每引擎请求数、推测解码、低精度），再选节点比。</li>
+      <li>用短 profiling 扫多个节点比，估计 <code>T_train + T_ovh^train = T_rollout + T_ovh^rollout</code> 的平衡点。</li>
+      <li>选平衡点上 step time 更短的一侧；两者接近时优先 rollout-bound，避免队列堆积。</li>
+      <li>用 rollout-bound profiling 估 <code>h + C/B</code>，把 <code>W_max</code> 略设在其上方容忍完成时间方差，不要盲目放松。</li>
+      <li>新增 R3 类稳定机制后回到第 2 步重估平衡点，因为实现开销会移动它。</li>
+      <li>监控归一化 logprob diff 与下游评测，别等训练奖励下滑。</li>
+    </ol>
+
+    <details>
+      <summary>Box A：纯 Python FIFO 队列模拟与表格算术复算（非论文实测）</summary>
+      <p>脚本 <code>/tmp/box_20261225.py</code>（seed 20261225，无 numpy 依赖）：模拟 <code>p</code> 个 group/步入队、<code>c</code> 个/步出队，超过 <code>W_max</code> 的 group 以新版本优先退回队首；train-bound 取 <code>p=3, c=2, qmax=24</code>，rollout-bound 取 <code>p=1, c=2</code> 并加 2 步 pre-queue 延迟。<code>h=0.84</code> 取自论文 miles sweeps。</p>
+      <pre><code>Qwen3-4B throughput 1:7 -&gt; 2:6 = 2.153x (paper 2.15x)
+Qwen3-4B step time 2:6 -&gt; 3:5 = +6.4% (trainer idle 36.0%)
+Qwen3-4B 2:6 Wmax=2 step time 157 -&gt; 201 = +28.0% (paper 28%)
+train-bound p=3 c=2 qmax=24 Wmax= 2 : mean staleness=0.85, regen=396, consumed=404
+train-bound p=3 c=2 qmax=24 Wmax=12 : mean staleness=11.39, regen=0, consumed=800
+train-bound p=3 c=2 qmax=24 Wmax=16 : mean staleness=11.39, regen=0, consumed=800
+train-bound p=3 c=2 qmax=24 Wmax=28 : mean staleness=11.39, regen=0, consumed=800
+Wmax=2 regeneration waste = 396/(396+404) = 49.5% (paper 37-52% at 1:7)
+rollout-bound p=1 c=2 pre=2 Wmax=4/12/16/28/64 : mean staleness=2.84 (h+C/B=2.84), regen=0
+Eq.(3) empty-buffer baseline h + C/B = 0.84 + 160/48 = 4.173 (agentic 6:10: C=160,B=48)
+Eq.(4) 300-step wall clock 25.1h -&gt; 12.9h = 1.95x (paper 1.94-2.11x)</code></pre>
+      <p>
+        读法：train-bound 下 <code>W_max=2</code> 触发持续重生成（49.5% 的消耗槽位被浪费，落在论文 1:7 的 37–52% 区间内），而 <code>W_max ≥ 12</code> 时队列直接顶到 <code>qmax=24</code> 的缓冲上限，陈旧度饱和在 11.39 而不再随 <code>W_max</code> 增长——与论文 1:7 在 <code>W_max=28/64</code> 触达 <code>Q_max=5,760</code> 后饱和于 27.3 / 31.0 是同一机制。rollout-bound 下 <code>W_max</code> 从 4 到 64 陈旧度恒为 <code>h+C/B=2.84</code>，零重生成。以上数值来自玩具参数，<strong>不是论文实测</strong>，只用于校验式 (2)(3)(4) 的方向与算术。
+      </p>
+    </details>
+
+    <h2>读这篇时要避开的三个口径坑</h2>
+    <ul>
+      <li><strong>「1.80–2.15×」是更新吞吐（<code>1/T_step</code>），不是端到端训练加速。</strong>端到端 300 步墙钟加速是 1.70–2.11×，到目标 AIME 的加速是 1.47–2.24×，三者口径不同。</li>
+      <li><strong>2:6 与 3:5 在 30B 上吞吐打平，但稳定性不同。</strong>选点规则应看是否为 rollout-bound，而不是只看最短 step time。</li>
+      <li><strong>「陈旧度 &gt; 15 就崩」不是普适阈值。</strong>论文明确说不稳定区间随学习率、global batch、模型与偏离初始 SFT 策略的程度变化；15.9 只是这组 59 次运行里的最低崩塌点。</li>
+    </ul>
+
+    <h2>小结</h2>
+    <p>
+      这篇工作最值得带走的不是某个 <code>W_max</code> 数值，而是因果顺序：<strong>先定系统、再找节点比平衡点、最后用 <code>h + C/B</code> 校正 <code>W_max</code></strong>。分离式 Async RL 的陈旧度是队列状态的因变量，不是可以独立拨动的旋钮；把这一点看清，很多「加大/收紧 staleness 上界」的实验其实只是在同一个瓶颈上换标签。配合归一化 logprob diff 做早期崩塌预警，整套方法可以直接落到 RL 集群的日常调参里。
+    </p>
+
+    <h2>相关阅读</h2>
+    <ul>
+      <li><a href="daily-2026-12-11-frontline-coroll.html">CoRoll：混合版本 rollout 的锚点链</a> ·
+        <a href="daily-2026-12-14-algo-pipetempo.html">PipeTempo：异步流水线逐 stage 累积</a> ·
+        <a href="daily-2026-12-15-frontline-unison.html">Unison：CXL 池统一权重同步与 offload</a></li>
+      <li><a href="daily-2026-12-16-frontline-qwenkeep.html">QwenKeep：agentic RL rollout 的工作集调度</a> ·
+        <a href="daily-2026-12-23-frontline-artisan.html">ARTISAN：专家—agent 差距阶梯</a> ·
+        <a href="daily-2026-12-24-frontline-dash-hybrid-speculative.html">DASH：混合注意力的推测解码</a></li>
+      <li>来源论文：<a href="https://arxiv.org/abs/2612.39594" target="_blank" rel="noopener">arXiv:2612.39594</a> ·
+        延伸：<a href="https://arxiv.org/abs/2402.03300" target="_blank" rel="noopener">DeepSeekMath / GRPO</a> ·
+        <a href="https://arxiv.org/abs/2503.14476" target="_blank" rel="noopener">DAPO</a></li>
+    </ul>
+  </article>
+
+  <footer>
+    <p>© 2026 Xuanbo Guo · Built with ♥ and hosted on GitHub Pages</p>
+  </footer>
+
+  <script src="../assets/main.js"></script>
+  <script src="../assets/glossary.js"></script>
+</body>
+</html>

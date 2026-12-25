@@ -1,0 +1,171 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>学习笔记｜Linear Indexer：把 64 个加权 query 头精确折叠成一个，DeepSeek 稀疏注意力的线性检索代数与符号结构 · Xuanbo Guo</title>
+  <link rel="stylesheet" href="../assets/style.css" />
+</head>
+<body>
+  <nav class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="../index.html">Xuanbo&nbsp;Guo</a>
+      <div class="nav-links">
+        <a href="../index.html#blog">Blog</a>
+        <button id="theme-toggle" aria-label="切换主题">◐</button>
+      </div>
+    </div>
+  </nav>
+
+  <article class="post-body">
+    <a class="back-link" href="../index.html#blog">← 返回博客列表</a>
+    <h1>学习笔记｜Linear Indexer：把 64 个加权 query 头精确折叠成一个，DeepSeek 稀疏注意力的线性检索代数与符号结构</h1>
+    <p class="post-meta">2026-12-25 · 收藏夹：算法 / Infra · 学习笔记<br />
+      来源：Wangyun Gu、Fangyun Zhou（Tencent）、Zhen Huang（Tongji University）、Jintao Meng（Shenzhen Institutes of Advanced Technology, CAS）、Minwen Deng（Tencent，通讯作者）· <em>Linear Indexer: Understanding and Accelerating DeepSeek Sparse Attention</em>（<a href="https://arxiv.org/abs/2612.38694" target="_blank" rel="noopener">arXiv:2612.38694</a>，cs.LG / cs.AI / cs.CL，v1 2026-12-23，ICLR 2027，12/24 公告批次；机构按 HTML 全文 Affiliation 栏列出，正文不把邮箱与作者强行配对）。
+      论文实验数字均为自报：DeepSeek-V4-Flash 上的 CSA（每 4 token 一个索引 entry、Top-512）、DeepSeek-V3.2 上的 token 级 DSA（Top-2048）、H20 单卡与 8×H20 TP8；「box 小验证」为本文纯 Python 合成数据的代数与算术复算，非论文实测。
+      交叉：
+      <a href="daily-2026-09-09-algo-attention.html">注意力机制入门</a>、
+      <a href="daily-2026-10-08-algo-flashattention.html">FlashAttention</a>、
+      <a href="daily-2026-12-02-algo-nsa.html">Native Sparse Attention</a>、
+      <a href="daily-2026-12-15-algo-treecode-attention.html">Treecode Attention</a>、
+      <a href="daily-2026-12-25-frontline-async-rl-node-balance.html">今日一线：Async RL 节点平衡</a>、
+      <a href="daily-2026-12-25-harness-layered-control.html">今日 Harness：The Harness</a>。</p>
+
+    <h2>一句话结论</h2>
+    <p>
+      DeepSeek 稀疏注意力（DSA/CSA）的 Lightning Indexer 用 64 个 ReLU 头给每个候选 key 打分，预填阶段仍是 <code>O(S² H d)</code> 的二次复杂度；但 indexer 的分数<strong>本身并不参与主注意力，只有它诱导出的 Top-K 集合 matters</strong>。把逐头 ReLU 拿掉后，分数对 key 变成严格线性，64 个加权 query 头可以在全局 key 扫描之前精确折叠成 <code>q̄_t = Σ_h w_{t,h} q_{t,h}</code> 一个向量，把每 key 的 64 次点积降成 1 次，且无需重训：256K 上 indexer 加速 6.0–10.4×、TTFT 1.33–1.39×；V3.2 128K 上 TTFT 从 69.49 s 降到 40.08 s（1.73×），LongBench-v2 0.484 vs Exact DSA 0.481。
+    </p>
+
+    <h2>背景与动机</h2>
+    <p>
+      标准 self-attention（<a href="https://arxiv.org/abs/1706.03762" target="_blank" rel="noopener">Attention Is All You Need</a>）的二次成本让长上下文预填昂贵，稀疏注意力通过只attended 一小部分 token 来缓解。<a href="daily-2026-12-02-algo-nsa.html">NSA</a> 用压缩/选块/滑窗三路，本文聚焦的 DeepSeek-V3.2 DSA（DeepSeek-AI, 2025）则用一个可学习的 <strong>Lightning Indexer</strong> 给全部可见 key 打分再取 Top-K；V4-Flash 进一步用 CSA 把每 4 个 token 合成一个索引 entry 并取 Top-512。
+    </p>
+    <p>
+      问题是 indexer 自己仍要「逐 query 扫全可见上下文」。论文在 V4-Flash 上 profile 出：<strong>256K 上下文时 CSA indexer 占预填 GPU busy time 的 33.3%</strong>（16K 时仅 7.2%）。已有加速路线沿 key 压缩（DeepSeek-V4 CSA 约 4×）、层共享（GLM-5 / Hy4-preview 的 IndexCache）、head 子集（MISA 只用 8/64 头）、query 复用（PIVOT）、层级剪枝（HISA）等维度做减法，但都保留了逐头非线性打分的形式。Linear Indexer 问的是另一个维度：<strong>打分函数本身的代数形式有没有冗余？</strong>
+    </p>
+
+    <h2>核心代数：折叠为什么是精确的</h2>
+    <h3>① Lightning Indexer 原式与复杂度</h3>
+    <p>
+      设 query <code>t</code>、候选 key <code>s</code>、头 <code>h</code>，<code>q_{t,h}, k_s ∈ R^d</code>，<code>w_{t,h}</code> 是依赖 query 的头权重，DSA / CSA 中 <code>H=64, d=128</code>：
+    </p>
+    <pre><code>I_{t,s} = Σ_{h=1..H} w_{t,h} · ReLU(q_{t,h}ᵀ k_s)
+T_t     = TopK_s(I_{t,s})
+
+# 单 query 代价 O(S H d)，预填总代价 O(S² H d) —— 仍是二次</code></pre>
+
+    <h3>② ReLU 分解：符号线性分量与绝对值分量</h3>
+    <p>利用 <code>ReLU(x) = (x + |x|)/2</code> 精确展开（式 2）：</p>
+    <pre><code>I_{t,s} = 1/2 ( L_{t,s} + A_{t,s} )
+L_{t,s} = Σ_h w_{t,h} (q_{t,h}ᵀ k_s)     # 带符号线性分量
+A_{t,s} = Σ_h w_{t,h} |q_{t,h}ᵀ k_s|     # 非线性绝对值分量</code></pre>
+    <p>
+      在 Proposition B.1 的对称假设下（高斯激活），<code>Corr(I, A) &lt; 1/√2 &lt; Corr(I, L)</code>，且 <code>Corr(I, L) = √(π / (2(π−1))) ≈ 0.856</code>。直觉是 <code>|x|</code> 只改变幅度、不改变符号方向，而 <code>x</code> 的符号排序本身已经携带大部分检索信号。这个玩具模型解释了「为什么线性分量天然占优」，但还解释不了训练后 indexer 的高 Top-K 召回——那要靠学到的符号结构。
+    </p>
+
+    <h3>③ 去掉 ReLU 后的精确折叠（式 4）</h3>
+    <pre><code>L_{t,s} = Σ_h w_{t,h} (q_{t,h}ᵀ k_s)
+        = ( Σ_h w_{t,h} q_{t,h} )ᵀ k_s
+        = q̄_tᵀ k_s,      q̄_t := Σ_h w_{t,h} q_{t,h}
+
+# 折叠在 O(Hd) 内做完，之后全局扫描每 key 只需 1 次 d 维点积</code></pre>
+    <p>
+      注意这里的「精确」指的是<strong>折叠这个代数恒等式精确</strong>，不是「线性分数等于原 ReLU 分数」——去掉 ReLU 当然会改变分数，但只改变排序，而主注意力只看 Top-K 集合。两种检索模式（式 5）：<code>B=K</code> 为 direct mode，直接返回线性 Top-K；<code>B&gt;K</code> 为 refined mode，先用线性分数取一个更大的候选集 <code>C_B(t)</code>，再用原 64 头 ReLU 打分对其重排取 Top-K。
+    </p>
+    <p>算术代价对比（不计 Top-K 选择开销）：</p>
+    <pre><code>原 scorer     : O(S H d)
+Linear direct : O(H d + S d)
+Linear refined: O(H d + S d + B H d)
+理想算术缩减比 = SH / (H + S + B H) = H / (1 + H/S + B H/S)
+               → H (当 S ≫ H, B 固定)</code></pre>
+
+    <h2>为什么去掉 ReLU 没坏掉检索：三层机制证据</h2>
+    <h3>① 符号稳定的头：key 流形是一个锥</h3>
+    <p>
+      定义 <code>p_h^all = Pr_{t,s}(q_{t,h}ᵀ k_s &gt; 0)</code>，把 <code>p&lt;0.1</code> 归为负主导（ND）、<code>p&gt;0.9</code> 归为正主导（PD）。训练后的 indexer 中 <strong>23.1% 是 ND、21.1% 是 PD</strong>，呈明显 U 形；等范数随机 query 方向则紧贴在 0.5 附近。成因是压缩 key 几何：在 206 万个压缩 key 上，<strong>99.96% 满足 <code>k_sᵀ μ_k &gt; 0</code></strong>（<code>μ_k</code> 是该层该 prompt 的 key 均值），中位夹角 58°、99 分位 72°——几乎整块落在以 <code>μ_k</code> 为轴的锥内。头与锥轴的对齐度 <code>a_h = E_t cos(q_{t,h}, μ_k)</code> 与 <code>p_h^all</code> 的 Spearman ρ 高达 <strong>0.986</strong>。
+    </p>
+
+    <h3>② 学到的权重把 PD / ND 头「掰向同一方向」</h3>
+    <p>
+      PD 与 ND 头在未加权时方向相反，若直接相加会互相抵消。论文定义主导符号 <code>m_h = 2p_h^all − 1</code> 与权重主导符号 <code>w̃_h = E_t[w_{t,h}] / E_t[|w_{t,h}|]</code>，在 PD/ND 头上二者 Pearson <strong>r = −0.65</strong>，<strong>81% 的头脑符号相反</strong>：PD 头（<code>q_hᵀ μ_k &gt; 0</code>）配负权重，ND 头（<code>q_hᵀ μ_k &lt; 0</code>）配正权重，于是两种情形都给出 <code>(w_h q_h)ᵀ μ_k &lt; 0</code>——加权后的 query 方向一致指向锥的反轴。把头权重打乱或随机化符号，线性检索召回会大幅崩掉，证明这是<strong>学到的配对</strong>而非巧合。
+    </p>
+
+    <h3>③ 去掉 ReLU 恢复的 ND 项是「结构化误差」</h3>
+    <p>
+      对 PD 头，ReLU 保留绝大多数乘积；对 ND 头，ReLU 几乎全压成 0。所以去掉 ReLU 主要<strong>恢复了原分数里被抹掉的 ND 贡献</strong>。令 <code>C_{t,s}^{G} = (Σ_{h∈G} w_{t,h} q_{t,h})ᵀ k_s</code>，在 16,128 个 query–layer 实例上，PD 与 ND 贡献的平均 Pearson <code>r̄ = 0.46</code>、Spearman <code>ρ̄ = 0.44</code>，Top-512 集合重叠 28%（随机期望仅 4.1%）。权重置换后两者转为负相关（<code>r̄ = −0.20</code>）、重叠降到随机水平。这说明被恢复的 ND 项并非随机噪声，而是与 PD 项偏向同一批高分词。
+    </p>
+
+    <h2>检索与系统收益：具体数字</h2>
+    <p>
+      在 6 条 prompt 的 64K pilot 上，线性分数的 Top-512 直接召回 77.1%，把候选预算放到 <code>B=2048</code> 再重排可到 <strong>98.9%</strong>；21 个 CSA 层上带符号线性分数与精确分数的平均 Pearson 为 <strong>0.922</strong>，19/21 层 Top-512 召回高于绝对值分数，而完全无符号分数平均相关为 <strong>−0.205</strong>。
+    </p>
+    <table>
+      <thead><tr><th>模型 / 设置</th><th>方法</th><th>32K</th><th>64K</th><th>128K</th><th>256K</th><th>RULER 均分 / LongBench-v2</th></tr></thead>
+      <tbody>
+        <tr><td>V4-Flash（CSA）</td><td>Exact CSA</td><td>0.954</td><td>0.938</td><td>0.948</td><td>0.942</td><td>0.945 / 0.484</td></tr>
+        <tr><td>V4-Flash（CSA）</td><td>Linear B=2048</td><td>0.952</td><td>0.934</td><td>0.948</td><td>0.944</td><td>0.944 / 0.499</td></tr>
+        <tr><td>V4-Flash（CSA）</td><td>Linear B=1024</td><td>0.959</td><td>0.943</td><td>0.951</td><td>0.944</td><td><strong>0.949</strong> / 0.484</td></tr>
+        <tr><td>V4-Flash（CSA）</td><td>Linear B=512 (direct)</td><td>0.956</td><td>0.939</td><td>0.944</td><td>0.943</td><td>0.945 / 0.484</td></tr>
+        <tr><td>V3.2（DSA）</td><td>Exact DSA</td><td colspan="3">TTFT 10.45 / 25.27 / 69.49 s</td><td>–</td><td>0.889 / 0.481 @128K</td></tr>
+        <tr><td>V3.2（DSA）</td><td>HISA B=8192</td><td colspan="3">TTFT 11.03 / 22.48 / 45.70 s</td><td>–</td><td>0.592 / 0.421 @128K</td></tr>
+        <tr><td>V3.2（DSA）</td><td>MISA h=8</td><td colspan="3">TTFT 9.79 / 21.76 / 52.18 s</td><td>–</td><td>0.814 / 0.424 @128K</td></tr>
+        <tr><td>V3.2（DSA）</td><td><strong>Linear direct B=2048</strong></td><td colspan="3"><strong>TTFT 8.80 / 18.34 / 40.08 s</strong></td><td>–</td><td>0.882 / <strong>0.484</strong> @128K</td></tr>
+      </tbody>
+    </table>
+    <p>
+      速度侧：V4-Flash 在 256K 上 indexer 加速 <strong>6.0–10.4×</strong>、单请求预填 TTFT（8×H20 TP8）加速 <strong>1.33–1.39×</strong>；64K 单 H20 上 <code>B=512</code> / <code>B=2048</code> 相对精确 CSA 分别 6.9× / 2.6×；8K 时 direct 模式已快 2.3×。V3.2 上 direct 模式相对 Exact DSA 的 TTFT 加速从 32K 的 1.19× 增长到 64K 1.38×、128K <strong>1.73×</strong>——因为 token 级 DSA 每层都索引未压缩 key，索引负载更重。质量侧最值得注意的是：<strong>direct B=512 在 256K 之内与精确 CSA 在 RULER 均分（0.945）和 LongBench-v2（0.484）上打平</strong>；短输入（V4 ≤512 entry、V3.2 ≤2048 token）甚至选出完全相同的集合。
+    </p>
+
+    <details>
+      <summary>Box C：纯 Python 复算 ReLU 分解、高斯相关、锥符号与折叠召回（非论文实测）</summary>
+      <p>脚本 <code>/tmp/box_20261225.py</code>（seed 20261225，无 numpy）：(1) 10,000 个随机数验证 <code>ReLU(x)=(x+|x|)/2</code>；(2) 4,000 次 <code>H=64</code> 高斯样本、固定随机权重符号，验证 <code>Corr(I,L)</code> 与理论值；(3) 合成 <code>S=512, d=8, K=16</code> 的锥 key 流形与 32 PD + 32 ND 头（权重与主导符号相反），比较 direct/refined 的 Top-K 召回；(4) 复算理想算术缩减比。</p>
+      <pre><code>ReLU identity max abs error over 10000 samples = 0.00e+00
+Gaussian toy: Corr(I,L)=0.8517 (theory 0.8564), Corr(I,A)=0.5335 (&lt;1/sqrt2=0.7071)
+cone keys with k.mu&gt;0 = 100.00% (paper 99.96%)
+w*q cone-axis alignment: (w q).mu negative for 100.0% of heads
+B= 64: direct Top-16 recall=93.8%, refined recall=100.0%
+B=256: direct Top-16 recall=93.8%, refined recall=100.0%
+cost reduction H/(1+H/S+BH/S) H=64 S=32768 B=512 : 31.97x
+cost reduction H/(1+H/S+BH/S) H=64 S=32768 B=2048 : 12.80x</code></pre>
+      <p>
+        高斯玩具的相关系数 0.8517 与闭式 0.8564 相差 0.0047（4,000 次 Monte Carlo 波动），且 <code>Corr(I,A)=0.5335 &lt; 1/√2</code>，与 Proposition B.1 一致；注意权重必须在多次采样间<strong>固定</strong>，若每次采样都重新随机化 <code>w_i</code>，<code>A</code> 的均值被抹掉，Corr 关系会退化到 1/√2 附近——这也是复现时容易踩的坑。合成锥数据里 100% 的 <code>(w q)·μ_k &lt; 0</code>，direct 召回 93.8%、refined 100%，与论文「线性 proposal 高召回 + 原 scorer 重排兜底」的机制一致。<strong>以上均为玩具数据实测，不是论文实验数字</strong>；算术缩减比 31.97× / 12.80× 是理想 FLOPs 比，实际 H20 加速还受访存、Top-K 选择与 kernel 实现制约，所以论文实测是 6.0–10.4× 而非 32×。
+      </p>
+    </details>
+
+    <h2>边界与延伸</h2>
+    <ul>
+      <li><strong>只改索引、不改主注意力</strong>：论文评测的长上下文任务里，短输入与所选候选集合相同时输出与精确索引器完全一致；质量下降只可能来自 Top-K 集合差异，这也是 <code>B</code> 越小风险越高的原因。</li>
+      <li><strong>训练侧还没吃满</strong>：作者指出同一分解也能用于反向传播，未来可以直接用折叠后的线性分数训练 indexer 以降低长序列训练成本，本文只做 training-free 推理加速。</li>
+      <li><strong>结构泛化已验证</strong>：token 级 DSA、压缩 CSA、层级 CSA2 以及 Qwen3.8-Flash-Next 的 QSA（四头、按 4-token block、无逐头 query 权重）上都观察到高召回线性检索；机制统计还可用于诊断难层（如 V4.1 的 L24）。</li>
+      <li><strong>与已有加速方法正交</strong>：HISA 剪 key 空间、MISA 减头、IndexCache 跨层共享，而 Linear Indexer 改的是打分函数的代数形式，理论上可与它们叠加。</li>
+    </ul>
+
+    <h2>小结</h2>
+    <p>
+      Linear Indexer 是一个很漂亮的「<strong>先看清目标函数实际只需要排序，再动代数</strong>」的例子：indexer 分数不进入注意力权重，所以保留精确 Top-K 比保留精确分数更经济；<code>Σ_h w_h (q_hᵀ k) = (Σ_h w_h q_h)ᵀ k</code> 这一行结合律，前提是训练过程中隐式学出了「锥状 key 流形 + 符号相反的头权重配对」，让 64 个头折叠后仍指向一个一致的检索方向。它和 <a href="daily-2026-10-08-algo-flashattention.html">FlashAttention</a>（IO 感知的精确重排）、<a href="daily-2026-12-02-algo-nsa.html">NSA</a>（多级稀疏结构）、<a href="daily-2026-12-15-algo-treecode-attention.html">Treecode Attention</a>（多极树码近似）一起，构成了长上下文注意力从「算得快」到「选得准且选得便宜」的完整光谱。
+    </p>
+
+    <h2>相关阅读</h2>
+    <ul>
+      <li><a href="daily-2026-09-09-algo-attention.html">注意力机制基础</a> ·
+        <a href="daily-2026-10-08-algo-flashattention.html">FlashAttention</a> ·
+        <a href="daily-2026-12-02-algo-nsa.html">Native Sparse Attention</a></li>
+      <li><a href="daily-2026-12-15-algo-treecode-attention.html">Treecode / Barnes–Hut 注意力</a> ·
+        <a href="daily-2026-12-22-algo-embedkv.html">EmbedKV：KV cache 变换编码</a> ·
+        <a href="daily-2026-12-24-algo-threshold-kernels-ste.html">Threshold Kernels</a></li>
+      <li>来源论文：<a href="https://arxiv.org/abs/2612.38694" target="_blank" rel="noopener">arXiv:2612.38694</a> ·
+        延伸：<a href="https://arxiv.org/abs/1706.03762" target="_blank" rel="noopener">Attention Is All You Need</a> ·
+        <a href="https://arxiv.org/abs/2205.14135" target="_blank" rel="noopener">FlashAttention</a> ·
+        <a href="https://arxiv.org/abs/2412.19437" target="_blank" rel="noopener">DeepSeek-V3</a> ·
+        <a href="https://arxiv.org/abs/2404.06654" target="_blank" rel="noopener">RULER</a></li>
+    </ul>
+  </article>
+
+  <footer>
+    <p>© 2026 Xuanbo Guo · Built with ♥ and hosted on GitHub Pages</p>
+  </footer>
+
+  <script src="../assets/main.js"></script>
+  <script src="../assets/glossary.js"></script>
+</body>
+</html>

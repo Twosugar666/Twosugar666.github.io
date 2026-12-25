@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>学习笔记｜The Harness：把「代码 → 学习策略 → 语言模型」写进分层控制，OSWorld 59.4%、Minecraft 零死亡通关的反面是 Max 与 Fast 不可混比 · Xuanbo Guo</title>
+  <link rel="stylesheet" href="../assets/style.css" />
+</head>
+<body>
+  <nav class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="../index.html">Xuanbo&nbsp;Guo</a>
+      <div class="nav-links">
+        <a href="../index.html#blog">Blog</a>
+        <button id="theme-toggle" aria-label="切换主题">◐</button>
+      </div>
+    </div>
+  </nav>
+
+  <article class="post-body">
+    <a class="back-link" href="../index.html#blog">← 返回博客列表</a>
+    <h1>学习笔记｜The Harness：把「代码 → 学习策略 → 语言模型」写进分层控制，OSWorld 59.4%、Minecraft 零死亡通关的反面是 Max 与 Fast 不可混比</h1>
+    <p class="post-meta">2026-12-25 · 收藏夹：Harness / Agent · 学习笔记<br />
+      来源：Sihan Xu、Zilin Wang、Hui Shen、Zhengjie Xu、Weiyang Jin（共同一作）、Yuwei Niu、Ye Li、Jiechen Zhang、Yinpei Dai、Yunhao Luo、Wenhao Chai、Xuweiyi Chen、Ziwei Liu、Stella X. Yu（University of Michigan、LMMs-Lab、Nanyang Technological University、EPFL、Princeton University、University of Virginia，按论文首页 Affiliation 栏逐一列出）· <em>The Harness: One Agent Harness for Anything that Acts</em>（<a href="https://arxiv.org/abs/2612.39739" target="_blank" rel="noopener">arXiv:2612.39739</a>，cs.AI / cs.CV，v1 2026-12-23，12/24 公告批次；37 页、9 图、22 表）。
+      论文数字均为自报，且严格区分 <strong>Fast</strong>（实测默认部署，消融锚点）与 <strong>Max</strong>（编译技能程序的天花板，零运行时 LLM 调用，并非消融对照）；「box 小验证」为本文纯 Python 事件路由与表格算术复算，非论文实测。
+      交叉：
+      <a href="daily-2026-09-04-harness-openhands-v1.html">OpenHands 平台化</a>、
+      <a href="daily-2026-09-24-harness-anatomy.html">Harness Anatomy</a>、
+      <a href="daily-2026-10-30-harness-spine.html">Spine / 子任务树上下文编译</a>、
+      <a href="daily-2026-12-02-harness-model-or-scaffold.html">Model or Scaffold?</a>、
+      <a href="daily-2026-12-24-harness-glass-box-compaction.html">Glass-Box Your Compaction</a>、
+      <a href="daily-2026-12-25-frontline-async-rl-node-balance.html">今日一线：Async RL 节点平衡</a>、
+      <a href="daily-2026-12-25-algo-linear-indexer.html">今日算法：Linear Indexer</a>。</p>
+
+    <h2>一句话结论</h2>
+    <p>
+      把「agent harness」从 prompts 和工具列表升级成<strong>分层控制系统</strong>：模型只在决策点写程序，程序调用有界的学习策略与解析技能，反应式守卫每步执行且不问模型，最后还有一层不可被模型修改的硬安全 shield 拦住每条命令。同一套 harness 配不同 embodiment profile 就能同时跑机器人和桌面：RoboDojo Fast 39.59（+5.64 over Simate-beta，3.3 次模型调用、$0.006/局），OSWorld 59.36%（+12.96 pp over GUI-Owl-1.5-32B，99.5% 成功来自纯程序），而 Minecraft 从空背包、未知种子出发单次通关击杀末影龙 46 min 02 s、0 死亡、0 游戏指令，反射树条件到动作中位数 0.001 s（模型回复中位数 2.25 s，差 2250×）。
+    </p>
+
+    <h2>背景与动机</h2>
+    <p>
+      从像素出发行动的 agent 长期分成两条互不兼容的路线：一条训练端到端动作模型（VLA / GUI action model），快且熟但只覆盖训练分布；另一条让基础模型逐步决定每一个动作，通用但慢、贵、不安全。论文引 RoboDojo 的定量对照把这种分岔说得很清楚：前沿模型直接选末端执行器目标在开放任务上领先，但精度任务只有 12.7、长程任务 21.5，而最强训练策略分别是 43.0 和 57.8；在物理机器人上还因反复发出不安全动作被中止评测。
+    </p>
+    <p>
+      作者的论点是：这不是「换哪个模型」的问题，而是<strong>控制层级被压扁</strong>的问题。经典机器人架构本就有 deliberative（决定做什么）、sequencing（编排技能）、reactive（快速闭环）三层（Firby 1989；Bonasso 1997；Gat 1998）。每步都问 LLM 等于把三层塌缩到最慢的一层；纯动作模型则完全没有审议层。变化在于今天的前沿模型已经是足够强的 coding agent，可以让它<strong>写下层要跑的程序与守卫</strong>，而不是自己站在最底层逐拍输出动作。这与本站此前 <a href="daily-2026-09-04-harness-openhands-v1.html">OpenHands</a> 把 coding agent 做成可替换模型/工具/基准的开放平台、<a href="daily-2026-10-30-harness-spine.html">Spine</a> 把子任务树编译成上下文、<a href="daily-2026-12-02-harness-model-or-scaffold.html">Model or Scaffold?</a> 用 IRT 拆分模型与脚手架贡献，是同一条「harness 是一等公民」的脉络。
+    </p>
+
+    <h2>机制拆解</h2>
+    <h3>① 形式化：策略是「冻结模型 + harness」的二元组</h3>
+    <pre><code>π = (M, H)
+  M : 预训练基础模型，权重永不更新
+  H : 决定「何时查询 M、允许它做什么、如何把决策变成命令」
+
+# 有界执行 e = (σ, θ, T, Ω, φ)
+#   σ 技能, θ 参数, T 最长秒数, Ω 可影响范围, φ 结束谓词
+# 结束时必产事件：completed / predicate satisfied / timeout /
+#   scope exit / guard triggered / policy stalled / command rejected</code></pre>
+    <p>
+      <code>H</code> 里除技能、shield 规则与连接世界的 worker 外，不含任何 embodiment 专属逻辑；<strong>层级、事件、升级规则</strong>在机器人和桌面之间完全复用。这就是「One Harness for Anything that Acts」里「One」的精确含义。
+    </p>
+
+    <h3>② 决策排序：code → learned policy → language model</h3>
+    <p>
+      高层在决策点（episode 开始、程序结束、事件升级到高层）接收历史 <code>h_k</code>：指令、近期图像、重测状态报告、先前程序及 trace、未解决事件，返回一个 Python 程序 <code>p_k</code>。它<strong>从不直接选单个命令</strong>。程序再按三层下钻：
+    </p>
+    <table>
+      <thead><tr><th>层</th><th>机器人 embodiment</th><th>桌面 embodiment</th><th>是否查询 LLM</th></tr></thead>
+      <tbody>
+        <tr><td>高层（审议）</td><td>读指令、写程序、判成功</td><td>读任务、写 shell/文件/程序</td><td>仅决策点</td></tr>
+        <tr><td>低层（有界执行）</td><td>分割/抓取/运动规划 + VLA / world-action 技能</td><td>shell、文件、无障碍树、GUI grounding + GUI 动作模型</td><td>否</td></tr>
+        <tr><td>反应层（守卫）</td><td>空抓、滑落、卡顿、目标移动</td><td>弹窗、页面加载、屏幕无变化</td><td><strong>否</strong></td></tr>
+        <tr><td>安全 shield</td><td>关节/工作空间越界、单拍跳变</td><td>屏外输入、任务目录外删除、系统设置、消息/支付、越域导航</td><td><strong>否，且模型不可改</strong></td></tr>
+      </tbody>
+    </table>
+    <p>
+      反应层代码必须是「观测与自身状态的纯函数」：不得调用模型、不得做 I/O、必须在固定每步预算内结束，因此响应时间由控制周期上界决定，而不是由模型延迟决定。shield 运行在 worker 里、独立于执行模型代码的进程，<strong>既不缩短也不改写命令</strong>：拒绝时以事件形式返回原因，其余命令原样通过。事件先交给当前程序的 handler，只有没人能处理才升级到模型——每个决策由「最便宜的能处理它的组件」做。
+    </p>
+
+    <h3>③ 有界执行与路由：靠能力描述而非任务名</h3>
+    <p>
+      每个学习策略带一份能力描述（可靠 / 部分 / 不行），绝不出现 benchmark 任务名。首个程序据此三选一：整局交给策略、交给策略后再用自己的技能补尾、或完全不用策略。例如 VLA 只允许从起始位姿开跑，若双臂停滞 runtime 直接终止；「按数字按键」「数出缺失数字」「把数字排成最大数」「把指定物体抬高 10 cm」这类策略读不出来的条件，runtime 按<strong>指令文本</strong>而非任务名强制留在代码侧，并把反向选择重写回来。GUI 动作模型则接收子目标（如「完成某个对话框」），在步数预算耗尽或屏幕不再变化时停止。
+    </p>
+
+    <h3>④ 经验库是「评测前冻结的可逆变更」</h3>
+    <p>
+      四层各自积累经验：高层 notes、程序可召回的 memories、低层 skills、反应层 guards/controllers。每个开发 episode 后反思一步提出一条候选，<strong>只有它在其他开发 seed 上提高分数才入库</strong>；经验库以内容哈希标识，配置加载后若库变化则 runtime 拒绝运行。学习因此发生在评测之前且可度量、可回滚，而不是评测期在线自适应。配置即接口：model file 绑定角色、service manifest 暴露 XPolicyLab 上 50+ 策略或 OpenAI 兼容 GUI 模型、embodiment profile 定义身体与 shield、worker adapter 接基准但向 agent 隐藏评测逻辑。
+    </p>
+
+    <h2>核心实验数字（务必分清 Fast 与 Max）</h2>
+    <table>
+      <thead><tr><th>基准 / 部署</th><th>指标</th><th>单策略</th><th>单 LM</th><th>The Harness</th><th>模型调用/局</th><th>成本</th></tr></thead>
+      <tbody>
+        <tr><td>RoboDojo, Fast（5 维 42 任务）</td><td>Score</td><td>33.95†</td><td>2.99‡</td><td><strong>39.59</strong></td><td>3.3</td><td>$0.006</td></tr>
+        <tr><td>RoboDojo, Max（4 维非 Open 34 任务, seed 3）</td><td>Score</td><td>–</td><td>–</td><td><strong>72.12（64.58% SR）</strong></td><td>0§</td><td>$0.18§</td></tr>
+        <tr><td>OSWorld, Fast（361 任务）</td><td>Success</td><td>46.40</td><td>34.04</td><td><strong>59.36</strong></td><td>18.7</td><td>$0.006</td></tr>
+        <tr><td>OSWorld 2.1, Fast</td><td>Score</td><td>1.2</td><td>3.42</td><td>9.6</td><td>95.2</td><td>$0.05</td></tr>
+      </tbody>
+    </table>
+    <p>
+      † 为维护者硬件上的 leaderboard 结果，‡ 为 RoboProbe + DeepSeek-Flash 每任务 10 局，§ 表示评测时零 LLM 调用但保留 $0.18/局本地成本估计。Max 用编译好的 Python 技能程序 + SAM 3 感知 + 14D ARX-X5 关节控制，<strong>不用 VLA、评测时零运行时 LLM 调用</strong>；34 个非 Open 任务上比 Fast 同四维均值 45.35 高 +26.77，精度维 72.22 / 69.25% SR 甚至超过人类遥操作的 68.06 / 64.00%，记忆维 74.55 / 74.00% 接近人类 75.25 / 74.33%。论文反复强调：<strong>Max 是「编译技能程序天花板」，不是消融对照，Max 与 Fast 的差值不能当成任何某一层的因果贡献</strong>。
+    </p>
+    <p>
+      OSWorld 上 361 个任务里只调用了 5 次 GUI 动作模型，<strong>99.5% 的成功来自纯桌面技能程序</strong>；换成 shell 命令或文件编辑，往往比几十次点击短得多。RoboDojo Fast 的逐任务对比是 12 个任务更高、30 个持平、0 个更低，最大增益恰好落在策略「读不出来」的任务：press_by_number 0.67→88、solve_equation 0→46、arrange_largest_number 11.40→25.30。
+    </p>
+
+    <h2>反应层为什么重要：Minecraft 受控危险试验</h2>
+    <p>
+      在 Minecraft Java 1.16.1（Easy，未见过种子 4103040343007622242，空背包、0 游戏指令）上，从 49 条 notes、12 个 skills（运行中长到 13）和 20 节点反射行为树出发，单次通关耗时 46 min 02 s、0 死亡、128 次模型调用、$14.40。全时长 2,767.8 s 中程序活跃 94.0%（2,602.6 s），模型回复占 15.1%（418.3 s，与程序重叠），反射树以中位数 47 ms 周期 tick 58,829 次、触发 33 次（64.6 s），条件到动作中位数 0.001 s。
+    </p>
+    <table>
+      <thead><tr><th>危险（每类 10 次）</th><th>空树存活 / 首动</th><th>手写树存活 / 首动</th><th>成长树存活 / 首动</th></tr></thead>
+      <tbody>
+        <tr><td>Lava</td><td>0/10 / –</td><td>0/10 / 0.05 s</td><td>0/10 / 0.15 s</td></tr>
+        <tr><td>Fall</td><td>0/10 / –</td><td>10/10 / 0.52 s</td><td>10/10 / 0.54 s</td></tr>
+        <tr><td>Drowning</td><td>0/10 / –</td><td>7/10 / 1.31 s</td><td>10/10 / 8.78 s</td></tr>
+        <tr><td>Hostile mobs</td><td>0/10 / –</td><td>4/10 / 0.23 s</td><td>9/10 / 0.13 s</td></tr>
+        <tr><td>Dragon's breath</td><td>0/10 / –</td><td>2/10 / 0.76 s</td><td>10/10 / 0.19 s</td></tr>
+        <tr><td><strong>合计</strong></td><td><strong>0/50</strong></td><td><strong>23/50</strong></td><td><strong>39/50</strong></td></tr>
+      </tbody>
+    </table>
+    <p>
+      对照组的模型决策中位数 3.2 s：空树 50/50 全在模型回复前死亡；手写树里 <code>e_fball</code> 侧漏导致龙息只活 2/10，成长树 10/10。这里的因果很干净——<strong>把毫秒级反馈从 LLM 调用链里摘出来</strong>，而不是让模型「更聪明一点」。
+    </p>
+
+    <h2>消融里最诚实的一条：分层收益到底归谁？</h2>
+    <p>
+      论文用同一模型、runtime、shield、预算搭了接口阶梯（表 8）：L1 单策略、R0 LM 直接选动作、R1 固定技能词表每次选一个、R2 程序 + 解析技能（无学习技能）、R4 完整 Fast。
+    </p>
+    <table>
+      <thead><tr><th>配置</th><th>学习技能</th><th>RoboDojo</th><th>OSWorld</th><th>OSWorld 2.1</th></tr></thead>
+      <tbody>
+        <tr><td>L1 Policy alone</td><td>✓</td><td>41.6</td><td>46.4</td><td>1.2</td></tr>
+        <tr><td>R0 LM acting directly</td><td>✗</td><td>2.99†</td><td>34.0</td><td>3.4</td></tr>
+        <tr><td>R1 Fixed skills</td><td>✓</td><td>28.2</td><td>–</td><td>–</td></tr>
+        <tr><td>R2 Programs, no learned skills</td><td>✗</td><td>10.7（20.3 calls）</td><td>56.6</td><td>12.3</td></tr>
+        <tr><td><strong>R4 The Harness (Fast)</strong></td><td>✓</td><td><strong>46.0</strong></td><td><strong>59.4</strong></td><td>11.7</td></tr>
+      </tbody>
+    </table>
+    <p>
+      结论很反直觉但很值得记：<strong>机器人侧主要是学习策略在干活</strong>（L1 41.6，去掉学习技能的 R2 只有 10.7，making toast / pouring / packing 全 0），程序的作用是把策略够不着的地方补上；<strong>桌面侧主要是程序在干活</strong>（R2 已 56.6%，加 GUI 模型 R4 59.4%，差异 43 题更好、33 题更差，落在重复运行波动内）。而且默认 RoboDojo agent 根本没写 guards，136 局里 handler 解决事件数为 0、verifier 每局调用 0.1 次——<strong>RoboDojo 上的收益并不能证明模型写的反应层有效</strong>；反应层的证据来自 Minecraft 受控试验。作者把这条写进 Finding 2，是这篇论文最可贵的诚实之处。
+    </p>
+
+    <details>
+      <summary>Box B：纯 Python 分层事件路由 + shield 小验证（非论文实测）</summary>
+      <p>脚本 <code>/tmp/box_20261225.py</code>（seed 20261225）：构造 16 个合成事件（4 次滑落、3 次页面加载、6 次程序内 shell/交接、2 次新指令、1 次越权不可逆命令），按「guard → shield → program → LM」顺序路由，并复算论文表格算术。</p>
+      <pre><code>events=16 -&gt; guard=7 program=6 lm=2 shield_reject=1
+LM escalation rate = 2/16 = 12.5%; guard+program = 81.2%
+reflex/median-LM-reply latency ratio: 0.001 s vs 2.25 s = 2250x
+Table 4 Fast vs Simate-beta: 39.59 - 33.95 = +5.64
+Table 4 OSWorld Fast vs GUI-Owl: 59.36 - 46.40 = +12.96 pp
+Table 5 Max vs Fast 4-dim: 72.12 - 45.35 = +26.77
+Table 7 hazard survival: empty 0/50, hand-written 23/50, grown 39/50 = 78%</code></pre>
+      <p>
+        玩具路由里 81.2% 的事件由 guard 或程序就地解决，只有 12.5% 升级到模型，1 次越权命令被 shield 拦下——对应论文「事件先由最低层能解决的组件处理」的设计。2250× 是论文 Minecraft 反射 0.001 s 与模型回复中位数 2.25 s 的比值；表格差值全部为论文自报数字的算术复核，<strong>玩具事件集本身不是论文实测</strong>。
+      </p>
+    </details>
+
+    <h2>站在 harness 工程视角的四条 takeaway</h2>
+    <ol>
+      <li><strong>把「何时调模型」当成一等设计变量。</strong>不是把所有决策都交给 foundation model，而是让模型产出在低频决策点运行的代码/程序，高频闭环交给 guard 与有界执行。</li>
+      <li><strong>反应层要满足纯函数 + 固定预算 + 禁止 I/O</strong>，否则实时性会被模型延迟和工具 I/O 拖回不确定性；Minecraft 的 0.001 s vs 2.25 s 就是这条约束的直接回报。</li>
+      <li><strong>安全 shield 必须独立于模型代码进程且不可被模型修改</strong>，只拒绝不改写，把拒绝变成可观测事件。</li>
+      <li><strong>经验库要做评测前准入与内容哈希冻结</strong>，并公开区分「实测默认部署」与「编译技能天花板」，否则很容易把 Max 的 72.12 误读成 harness 相对 Fast 的因果增益。</li>
+    </ol>
+
+    <h2>相关阅读</h2>
+    <ul>
+      <li><a href="daily-2026-09-04-harness-openhands-v1.html">OpenHands / 开放 agent 平台</a> ·
+        <a href="daily-2026-09-24-harness-anatomy.html">Harness Anatomy</a> ·
+        <a href="daily-2026-10-30-harness-spine.html">Spine / 子任务树</a></li>
+      <li><a href="daily-2026-12-02-harness-model-or-scaffold.html">Model or Scaffold?</a> ·
+        <a href="daily-2026-12-24-harness-glass-box-compaction.html">Glass-Box Your Compaction</a> ·
+        <a href="daily-2026-12-21-harness-duogate.html">DuoGate / 动作与上下文双闸门</a></li>
+      <li>来源论文：<a href="https://arxiv.org/abs/2612.39739" target="_blank" rel="noopener">arXiv:2612.39739</a> ·
+        延伸：<a href="https://arxiv.org/abs/2407.16741" target="_blank" rel="noopener">OpenHands</a> ·
+        <a href="https://arxiv.org/abs/2404.07972" target="_blank" rel="noopener">OSWorld</a> ·
+        <a href="https://arxiv.org/abs/2607.04434" target="_blank" rel="noopener">RoboDojo</a></li>
+    </ul>
+  </article>
+
+  <footer>
+    <p>© 2026 Xuanbo Guo · Built with ♥ and hosted on GitHub Pages</p>
+  </footer>
+
+  <script src="../assets/main.js"></script>
+  <script src="../assets/glossary.js"></script>
+</body>
+</html>
