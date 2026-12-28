@@ -1,0 +1,189 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>学习笔记｜MacroFit：MXFP4 逐行宏缩放为什么要用稠密激活 Hessian 打分——跨组误差相消让「权重误差更大」的候选赢下输出误差 · Xuanbo Guo</title>
+  <link rel="stylesheet" href="../assets/style.css" />
+</head>
+<body>
+  <nav class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="../index.html">Xuanbo&nbsp;Guo</a>
+      <div class="nav-links">
+        <a href="../index.html#blog">Blog</a>
+        <button id="theme-toggle" aria-label="切换主题">◐</button>
+      </div>
+    </div>
+  </nav>
+
+  <article class="post-body">
+    <a class="back-link" href="../index.html#blog">← 返回博客列表</a>
+    <h1>学习笔记｜MacroFit：MXFP4 逐行宏缩放为什么要用稠密激活 Hessian 打分——跨组误差相消让「权重误差更大」的候选赢下输出误差</h1>
+    <p class="post-meta">2026-12-28 · 收藏夹：算法 / Infra · 学习笔记<br />
+      来源：Lin Zhao、Haoyang Li、Hang Yang、Wei Luo、Xinjun Niu、Ke Wang、Spandan Tiwari、Ashish Sirasao（AMD；Hang Yang 邮箱 hangyang_pku@163.com）· <em>MacroFit: Hardware-Efficient Macro Scaling for MXFP4 Quantization</em>（<a href="https://arxiv.org/abs/2612.40738" target="_blank" rel="noopener">arXiv:2612.40738</a>，cs.LG，v1 页眉日期 2026-12-24，ICML 2026 标注）。
+      数字均为论文自报：Qwen3-8B / Gemma-4-12B / Qwen3.5-35B-A3B 的模拟 MXFP4 W4A4 量化（128 条 Pile 文本、每条 ≤512 token 校准；64 个 WikiText-2 窗口测输出 QSNR），vLLM ROCm Triton 后端在 AMD Instinct MI355X 上 128 并发 × 8K 输入 / 1K 输出测端到端服务性能。主结果中 Qwen3-8B 与 Gemma-4-12B 的六任务均值提升其 paired 95% item-bootstrap 区间包含 0，正文已标出。「box 小验证」为本文纯 Python 复现 E2M1/E8M0 量化与二次型打分，非论文实验。
+      交叉：
+      <a href="daily-2026-11-24-algo-quantization.html">GPTQ / AWQ / SmoothQuant</a>、
+      <a href="daily-2026-10-02-dsv41-nvfp4-gb300.html">NVFP4 on GB300</a>、
+      <a href="daily-2026-12-24-algo-threshold-kernels-ste.html">Threshold Kernels</a>、
+      <a href="daily-2026-10-22-algo-mixed-precision.html">混合精度</a>、
+      <a href="daily-2026-10-23-algo-zero.html">ZeRO</a>、
+      <a href="daily-2026-11-23-algo-expert-parallel.html">专家并行</a>。</p>
+
+    <h2>背景与动机</h2>
+    <p>
+      OCP MXFP4 用 <strong>E2M1（4-bit 浮点）</strong>表示权重/激活，每 <strong>32 个元素</strong>共享一个 <strong>E8M0</strong> block scale——E8M0 只有指数没有尾数，所以 block scale 只能是 2 的幂。这极大简化了硬件乘法，却把量化网格钉死在少数几个位置。例如 Qwen3-8B 上 WikiText-2 PPL：BF16 为 <strong>12.22</strong>，group-32 MXFP4 RTN 退化到 <strong>13.86</strong>，带 E4M3 块缩放的 NVFP4 RTN 为 12.59（见本站 <a href="daily-2026-10-02-dsv41-nvfp4-gb300.html">NVFP4 on GB300</a>）。
+    </p>
+    <p>
+      Macro Block Scaling（MBS）的补救思路是给多个 MXFP4 block 再套一个更高精度的 <strong>macro factor</strong>，用来平移整段的量化网格。粒度越细越灵活，但 GEMM 内核必须对不同段落的部分点积分别反缩放后再求和，代价陡增。在 MI355X 上，<strong>每输出行共享一个 macro factor</strong> 时，只需要在 GEMM epilogue 对已完成的点积反缩放一次：Qwen3-8B vLLM 128 并发实测吞吐仅比 MXFP4 RTN 低 <strong>0.44%</strong>；而 128 列一组则让吞吐掉 <strong>6.03%</strong>、平均 TTFT 升 <strong>11.45%</strong>、TPOT 升 <strong>5.04%</strong>（kernel 延迟 1.45× vs 1.03×）。于是问题收敛为：<strong>在「每行只能选一个 macro factor」这个硬件友好约束下，怎样选得比 MBS 更准？</strong>
+    </p>
+
+    <h2>机制拆解</h2>
+    <h3>① 为什么「权重重建误差最小」不等于「输出误差最小」</h3>
+    <p>
+      MBS 对每一行从 16 个候选 <code>C={1+j/16}<sub>j=0..15</sub></code> 中挑使权重重建误差 <code>‖Δw<sub>r</sub>(c)‖²</code> 最小的那个——把所有通道等权看待。但对线性层 <code>Y=XWᵀ</code> 而言，真正影响模型的是<strong>输出扰动</strong> <code>Δw<sub>r</sub>(c) X̂ᵀ</code>，其中 <code>X̂=Q<sub>a</sub>(X)</code> 是部署时的量化激活。把激活二阶统计引入，就得到 MacroFit 的打分：
+    </p>
+    <pre><code>ŵ_r(c) = Q_w(c · w_r) / c ,   Δw_r(c) = ŵ_r(c) − w_r
+H = X̂ᵀ X̂                                # 量化校准激活的未归一化经验 Hessian / Gram
+L_w^(r)(c) = ‖Δw_r(c)‖²                  # MBS：权重重建误差
+L_H^(r)(c) = Δw_r(c) H Δw_r(c)ᵀ          # MacroFit：权重引起的输出误差
+
+按宽度 B 的分块分解（Eq. 2）：
+  L_H^(r)(c) = Σ_k e_kᵀ H_kk e_k  +  2 Σ_{k&lt;ℓ} e_kᵀ H_kℓ e_ℓ
+               └── 组内（Block-32） ──┘   └── 跨 MXFP4 组的误差相消/叠加 ──┘
+  B=1 → Diagonal（只按通道能量 H_ii）;  B=32 → 只含组内;  B=d → Dense</code></pre>
+    <p>
+      核心洞察全在交叉项 <code>2Σ<sub>k&lt;ℓ</sub>e<sub>k</sub>ᵀH<sub>kℓ</sub>e<sub>ℓ</sub></code>：同一行里不同 MXFP4 group 的舍入误差在 GEMM 的 reduction 里<strong>相加</strong>，因此它们可能相互抵消。一个组内损失略大的 macro factor，只要让跨组误差更负，总分反而更低；MBS / Diagonal / Block-32 都看不到这一项。当 <code>H=I</code> 时两种目标才退化为同一个。
+    </p>
+
+    <h3>② 搜索复杂度与硬件约束为什么天然匹配</h3>
+    <p>
+      若一行有 <code>g</code> 个 MXFP4 group、每个独立从 16 个候选里选，组合数是 <code>16<sup>g</sup></code>；共享一个逐行 factor 后，候选数被硬压到 <strong>16</strong>，与行宽 <code>d</code> 无关。MacroFit 只需对这 16 个完整行重建各算一次二次型。离线打分复杂度：Dense <code>O(Cmd²)</code>、Block-B <code>O(CmdB)</code>、Diagonal <code>O(Cmd)</code>，其中 <code>C=16</code>；<code>H</code> 可以在奇异时直接算（不需要求逆），推理时丢弃 <code>H</code>，只保存标准 MXFP4 权重与每行一个 FP32 factor。
+    </p>
+    <p>
+      推理时的量化点积形式为
+    </p>
+    <pre><code>ŷ_tr = ⟨ Q_MXFP4(c_t^a x_t) , Q_MXFP4(c_r^w w_r) ⟩ / ( c_t^a · c_r^w )
+       # 两个 factor 沿输入通道恒定 → 标准 MXFP4 MAC 循环 + epilogue 反缩放一次</code></pre>
+    <p>
+      对 MoE 路由投影，每个专家用分配给它的校准 token 单独建立 <code>H</code>。Qwen3.5-35B-A3B 的 10,240 个路由专家校准 token 中位数只有 1,242 个，低于 gate/up 的 2,048 输入宽度，因此至少一半 Gram 矩阵在精确算术下奇异——这再次说明<strong>不需要求逆</strong>的二次型打分对工程实现有多重要；没收到校准 token 的专家退回 MBS。
+    </p>
+
+    <h3>③ 主结果：三模型 W4A4 对比（Table 3）</h3>
+    <p>
+      默认配置：group-32 MXFP4、逐行一个权重 macro factor、逐 token 一个激活 macro factor、128 条 Pile 文本校准、embedding 与 LM head 保持 BF16；MBS 与 MacroFit 从同一组 16 个候选里选。六任务是 MMLU-Pro / GSM8K / HellaSwag / WinoGrande / ARC-C / ARC-E。
+    </p>
+    <table>
+      <thead><tr><th>模型</th><th>方法</th><th>WikiText-2 PPL ↓</th><th>六任务均值 ↑</th><th>关键分项</th></tr></thead>
+      <tbody>
+        <tr><td rowspan="4">Qwen3-8B</td><td>BF16</td><td>12.22</td><td>71.48</td><td>MMLU-Pro 60.29 / GSM8K 88.02</td></tr>
+        <tr><td>RTN</td><td>13.86</td><td>66.41</td><td>ARC-C 50.26</td></tr>
+        <tr><td>MBS</td><td>13.82</td><td>67.12</td><td>GSM8K 83.09</td></tr>
+        <tr><td><strong>MacroFit</strong></td><td><strong>13.31</strong></td><td><strong>67.61</strong></td><td>GSM8K 84.53 / WinoGrande 66.69（+1.50）</td></tr>
+        <tr><td rowspan="4">Gemma-4-12B</td><td>BF16</td><td>8.58</td><td>69.60</td><td>GSM8K 64.14</td></tr>
+        <tr><td>RTN</td><td>13.18</td><td>60.12</td><td>GSM8K 41.32</td></tr>
+        <tr><td>MBS</td><td>12.39</td><td>61.20</td><td>GSM8K 44.12</td></tr>
+        <tr><td><strong>MacroFit</strong></td><td><strong>10.93</strong></td><td><strong>61.79</strong></td><td>GSM8K 49.73（+5.61）</td></tr>
+        <tr><td rowspan="4">Qwen3.5-35B-A3B</td><td>BF16</td><td>7.46</td><td>77.52</td><td>MMLU-Pro 76.43</td></tr>
+        <tr><td>RTN</td><td>8.60</td><td>74.54</td><td>MMLU-Pro 68.57</td></tr>
+        <tr><td>MBS</td><td>8.46</td><td>74.67</td><td>MMLU-Pro 71.43</td></tr>
+        <tr><td><strong>MacroFit</strong></td><td><strong>8.36</strong></td><td><strong>75.51</strong></td><td>MMLU-Pro 75.71（+4.28，140 题中多答对 6 题）</td></tr>
+      </tbody>
+    </table>
+    <p>
+      <strong>读数注意</strong>：论文明确给出 Qwen3-8B 与 Gemma-4-12B 六任务均值增益的 paired 95% item-bootstrap 区间均<strong>包含 0</strong>，因此均值提升不应被当作统计显著；PPL 下降和逐层输出 QSNR 提升则是更稳定的信号。
+    </p>
+
+    <h3>④ 为什么跨组项真的重要：从 Block-32 到 Dense</h3>
+    <ul>
+      <li><strong>权重 QSNR 下降，输出 QSNR 上升</strong>：Block-128 打分的 MacroFit 相比 MBS，在 Qwen3-8B 全部 <strong>252</strong> 个线性层里权重 QSNR 都更低，但留出 W4A4 输出 QSNR 在 <strong>247/252</strong> 层更高（98.0%，均值 +0.359 dB；W4A16 98.8%，均值 +0.796 dB）。这正是「权重重建不是目标函数」的直接证据。</li>
+      <li><strong>分块宽度不够</strong>（Table 5，Qwen3-8B，以 Diagonal 为基线）：Block-32 / 128 / 256 只把留出 weight-induced SSE 降了 <strong>0.32% / 0.82% / 1.48%</strong>，而 Dense 降了 <strong>17.79%</strong>（0.2612%→0.2147% 参考输出能量）。相对 Block-256，Dense 在全部 252 个投影上更低，中位降幅 9.45%。</li>
+      <li><strong>候选如何翻盘</strong>（Table 4）：在 1,400,832 行中，Dense 与 Block-32 选不同 factor 的有 <strong>1,056,699 行（75.43%）</strong>；其中 <strong>745,324 行（70.53%）</strong>留出 weight-induced SSE 更低，汇总降幅 21.83%（对 Diagonal 为 70.67% / 22.11%）。对换号的行，跨组项的收益中位值是新增组内损失的 <strong>3.02 倍</strong>；让交叉项权重 λ 从 0 增到 1， competitors 翻盘比例从 0 → 39.51%（λ=0.25）→ 56.76%（λ=0.50）→ 75.43%（λ=1）。</li>
+      <li><strong>哪些行最敏感</strong>：定义 <code>R<sub>r</sub>=Var<sub>c</sub>[C<sub>r</sub>(c)]/Var<sub>c</sub>[ℒ<sub>D,r</sub>(c)]</code>（交叉项与对角项的候选间方差比），中位 3.94、87.98% 的行 R&gt;1；R 从最低到最高四分位，Dense–Block-32 分歧率从 65.94% 升到 83.80%，换号行的留出 SSE 降幅从 17.97% 升到 29.31%。</li>
+    </ul>
+
+    <h3>⑤ 目标函数的边界：MacroFit vs Full</h3>
+    <p>
+      MacroFit 最小化的是固定量化激活 <code>X̂</code> 下的<strong>权重引起误差</strong> <code>‖u<sub>c</sub>‖²</code>，其中 <code>u<sub>c</sub>=X̂e(c)</code>；而完整 W4A4 输出误差是 <code>‖u<sub>c</sub>+v‖²=‖u<sub>c</sub>‖²+2⟨u<sub>c</sub>,v⟩+‖v‖²</code>，<code>v=(X̂−X)w<sub>r</sub>ᵀ</code> 是纯激活量化残差。Full 目标额外利用符号交互项 <code>2⟨u<sub>c</sub>,v⟩</code>：在 Qwen3-8B 上，Full 与 Dense 选不同 factor 的 413,502 行里有 413,493 行是「接受更大的权重扰动，换取更小的完整 W4A4 误差」；留出集上权重项增加 0.00762（占参考能量百分点），符号交互减少 0.01896，净降 0.01134。但端到端 PPL 在 Qwen3-8B 上仍偏向 Dense（13.31 vs 13.44），Gemma-4-12B 偏向 Full（10.88 vs 10.93），六任务均值 Dense 分别高 0.26 / 0.36 pp。论文诚实结论：<strong>MacroFit 是硬件约束下的稳健折中，不是所有指标上的全局最优</strong>。
+    </p>
+    <p>
+      离线代价也不大：Qwen3-8B 上 Dense 累计 + 搜索合计 <strong>284.9 s</strong>，Diagonal 261.6 s，差 23.3 s；252 个 FP32 稠密 Hessian 共占 33.8 GiB（最大单个 0.562 GiB），推理前全部释放。
+    </p>
+
+    <h3>⑥ box 小验证（E2M1 / E8M0 量化 + 16 候选二次型搜索）</h3>
+    <pre><code># 纯 Python 复现 MXFP4 group-32（E2M1 电平 0,±0.5,±1,±1.5,±2,±3,±4,±6；even-rounded E8M0）
+# d=64（2 个 MXFP4 组）、96 个相关校准 token 构造 H，候选 C={1+j/16}
+c      weight_SSE    output_SSE(L_H)   within-group    cross-group
+1.0000      0.74372         176.3305        226.1415       -49.8110
+1.1250      0.58434          57.3697        152.8846       -95.5148
+1.5625      0.64870          71.1161         57.4711       +13.6450
+1.6875      0.48539          53.1443         92.0093       -38.8651   <- MacroFit
+1.7500      0.44254          61.8463         58.7226        +3.1236
+1.8125      0.41793         113.4474         86.0866       +27.3608   <- MBS
+
+MBS picks c=1.8125 (weight SSE 0.41793, L_H 113.4474)
+MacroFit picks c=1.6875 (weight SSE 0.48539, L_H 53.1443)
+MacroFit weight SSE is 1.16x MBS, yet L_H is 53.16% lower
+
+# 论文 Table 2 / Table 3 / Table 4 派生比率（逐项复核）
+PerRow TTFT 15520/15432−1 = +0.57%, tok/s 1845.0/1853.2−1 = −0.44%
+Macro128 TTFT 17199/15432−1 = +11.45%, tok/s 1741.4/1853.2−1 = −6.03%
+1056699/1400832 = 75.43% rows changed ; 745324/1056699 = 70.53% dense wins
+Qwen3-8B PPL 13.82→13.31 (−3.69%), avg 67.12→67.61 (+0.49 pp)
+Gemma-4-12B PPL 12.39→10.93 (−11.78%), Qwen3.5-35B-A3B avg 74.67→75.51 (+0.84 pp)</code></pre>
+    <p>
+      这个玩具行把论文的机制完整演了一遍：MBS 选中的 c=1.8125 权重 SSE 最小（0.41793），但它的跨组项 <code>+27.36</code>（误差同向叠加）使 <code>L_H</code> 高达 113.45；MacroFit 选中的 c=1.6875 权重 SSE 反而高 16%，却靠跨组项 <code>−38.87</code>（误差相消）把 <code>L_H</code> 压到 53.14，低了 53.16%。注意这是本文构造的 2 组 toy，数值不可与论文 Table 5 的 252 层统计直接比较；Table 2 / 3 / 4 的派生比率则与论文一致。
+    </p>
+
+    <h2>实践建议</h2>
+    <ul>
+      <li><strong>先定硬件约束，再设计量化算法</strong>：MacroFit 最值得借鉴的是「反向从 MI355X 的 MFMA / epilogue 能力出发，锁定逐行共享一个 factor」——它把指数级搜索压到 16 个候选、推理只多一次 epilogue 反缩放（吞吐 −0.44%），在此约束下才谈得上换更优的目标函数。这与 <a href="daily-2026-11-24-algo-quantization.html">GPTQ / AWQ / SmoothQuant</a> 三岔路里「等效变换 vs 误差补偿」的设计取舍一脉相承。</li>
+      <li><strong>二阶信息要作用在输出空间</strong>：只要校准激活可得，<code>Δw H Δwᵀ</code> 几乎不增加推理开销，却能把「权重最小」纠偏为「输出最小」；并且 <code>H</code> 不必求逆，奇异也能用，适合 MoE 中校准 token 不足的专家。</li>
+      <li><strong>别把 block-diagonal 当成 dense 的便宜近似</strong>：Block-256 只收回 1.48% 的 SSE 降幅，Dense 是 17.79%；跨组交叉项才是收益主体。若输入维度 <code>d</code> 很大导致 <code>O(d²)</code> 存储吃紧，可考虑按 block 分组混合打分，但要实测是否保住交叉项收益。</li>
+      <li><strong>与误差补偿方法正交</strong>：论文指出 MacroFit 的离线 factor 选择可以放在 GPTQ 或 SoScale 式补偿之前，不冲突（附录 F）。</li>
+      <li><strong>统计显著性要诚实</strong>：六任务均值增益的 bootstrap 区间跨 0，校准只系统测了 Qwen3-8B 的四个 Pile split；跨更多校准语料、架构与部署内核的泛化仍是开放问题。</li>
+    </ul>
+
+    <h2>思考题</h2>
+    <details>
+      <summary>1. 为什么逐行共享 macro factor 会把 16<sup>g</sup> 的联合搜索压成 16，而且推理只需在 epilogue 反缩放一次？</summary>
+      <p>权重行 <code>w<sub>r</sub></code> 被切成 <code>g=d/32</code> 个 MXFP4 group。若每个 group 独立选一个 macro factor，需要 <code>16<sup>g</sup></code> 次组合；逐行共享同一个 <code>c<sub>r</sub></code> 后，整行的候选就是 <code>C={1+j/16}</code> 这 16 个数，选完一次性对 <code>c<sub>r</sub>w<sub>r</sub></code> 做 group-32 量化、再除以 <code>c<sub>r</sub></code>。推理时 <code>c<sub>r</sub><sup>w</sup></code> 沿输入通道 <code>d</code> 恒定、<code>c<sub>t</sub><sup>a</sup></code> 沿 <code>d</code> 也恒定，所以标准 MXFP4 MAC 循环算出完整点积后，只需在 GEMM epilogue 除以 <code>c<sub>t</sub><sup>a</sup>c<sub>r</sub><sup>w</sup></code> 一次；若按 128 列分段共享，则每段部分点积都要先反缩放再相加，MI355X 上 kernel 延迟从 1.03× 涨到 1.45×。</p>
+    </details>
+    <details>
+      <summary>2. 为什么 MacroFit 在 252 层里权重 QSNR 全部下降，输出 QSNR 却 98% 上升？</summary>
+      <p>权重 QSNR 用 <code>‖W‖<sub>F</sub>² / ‖Ŵ−W‖<sub>F</sub>²</code> 衡量，把每个通道的权重误差等权相加；输出 QSNR 用 <code>‖XWᵀ‖<sub>F</sub>² / ‖X̂(Ŵ−W)ᵀ‖<sub>F</sub>²</code> 衡量，误差向量被激活矩阵 <code>X̂</code> 投影后再取范数，等价于用 <code>H=X̂ᵀX̂</code> 加权。宏观上，某些通道激活能量高（<code>H<sub>ii</sub></code> 大）或与其他通道强相关（<code>H<sub>ij</sub></code> 大），在那里减小误差对输出收益远大于在低能量通道省钱。MacroFit 主动牺牲低能量通道的权重精度换取高能量方向与跨组相消，因此权重空间看似更差、输出空间反而更好。</p>
+    </details>
+    <details>
+      <summary>3. 既然 Full 目标直接包含完整 W4A4 误差，为什么不做 Full 而要退回 MacroFit？</summary>
+      <p>三个原因：(1) 完整误差的符号交互项 <code>2⟨u<sub>c</sub>,v⟩</code> 依赖激活量化残差 <code>v</code>，对校准输入的具体量化噪声更敏感，泛化更脆——论文在留出集上 Full 虽降低完整 W4A4 误差，但端到端 PPL 在 Qwen3-8B 上反而比 Dense 差（13.44 vs 13.31）；(2) MacroFit 只以 <code>X̂W<sup>T</sup></code> 为参考，隔离出「权重量化」这一可控变量，目标更稳健；(3) 两者六任务均值差异（+0.26 / +0.36 pp）在 bootstrap 区间内不显著。工程上，MacroFit 是「不知道激活误差能否被权重误差抵消时」的保守选择，而 Full 需要更仔细的激活校准与端到端验证。</p>
+    </details>
+    <details>
+      <summary>4. MoE 专家校准 token 不足导致 H 奇异，为什么不会让 MacroFit 崩溃？</summary>
+      <p>因为 MacroFit 只用 <code>H</code> 做二次型求值 <code>eH eᵀ</code>，全程不需要 <code>H<sup>−1</sup></code>（这与 GPTQ 必须求逆 Hessian 不同，见 <a href="daily-2026-11-24-algo-quantization.html">GPTQ</a>）。<code>H=X̂ᵀX̂</code> 是半正定的，即使秩亏，<code>eH eᵀ=‖X̂eᵀ‖²≥0</code> 依然良定义；Qwen3.5-35B-A3B 的 10,240 个路由专家中位只分到 1,242 个 token（小于 2,048 的输入宽度），至少一半 Gram 在精确算术下奇异，论文仍直接用它打分，只有完全没收到 token 的专家退回 MBS。注意 calibrating 时 MoE 要回放 BF16 router 的分配，保证每个专家的 <code>H</code> 来自真正会被路由到它的 token。</p>
+    </details>
+
+    <h2>参考链接</h2>
+    <ul>
+      <li><a href="https://arxiv.org/abs/2612.40738" target="_blank" rel="noopener">arXiv:2612.40738 · MacroFit: Hardware-Efficient Macro Scaling for MXFP4 Quantization（Lin Zhao et al.，AMD）</a></li>
+      <li>一手背景：<a href="https://arxiv.org/abs/2310.10537" target="_blank" rel="noopener">Microscaling Data Formats for Deep Learning (2310.10537)</a> · <a href="https://arxiv.org/abs/2603.08713" target="_blank" rel="noopener">Unveiling the Potential of Quantization with MXFP4 / MBS (2603.08713)</a> · <a href="https://arxiv.org/abs/2210.17323" target="_blank" rel="noopener">GPTQ (2210.17323)</a> · <a href="https://arxiv.org/abs/2306.00978" target="_blank" rel="noopener">AWQ (2306.00978)</a> · <a href="https://arxiv.org/abs/2308.13137" target="_blank" rel="noopener">OmniQuant (2308.13137)</a> · <a href="https://arxiv.org/abs/2611.16426" target="_blank" rel="noopener">SoScale (2611.16426)</a> · <a href="https://developer.nvidia.com/blog/introducing-nvfp4-for-efficient-and-accurate-low-precision-inference/" target="_blank" rel="noopener">NVIDIA: Introducing NVFP4</a></li>
+      <li>站内：
+        <a href="daily-2026-12-28-frontline-crema.html">今日一线：CREMA</a> ·
+        <a href="daily-2026-12-28-harness-rsi-galaxy.html">今日 Harness：RSI-Galaxy</a> ·
+        <a href="daily-2026-11-24-algo-quantization.html">GPTQ / AWQ / SmoothQuant</a> ·
+        <a href="daily-2026-10-02-dsv41-nvfp4-gb300.html">NVFP4 on GB300</a> ·
+        <a href="daily-2026-12-24-algo-threshold-kernels-ste.html">Threshold Kernels</a> ·
+        <a href="daily-2026-10-22-algo-mixed-precision.html">混合精度</a> ·
+        <a href="daily-2026-10-23-algo-zero.html">ZeRO</a> ·
+        <a href="daily-2026-11-23-algo-expert-parallel.html">专家并行</a></li>
+    </ul>
+  </article>
+
+  <footer>
+    <p>© 2026 Xuanbo Guo · Built with ♥ and hosted on GitHub Pages</p>
+  </footer>
+
+  <script src="../assets/main.js"></script>
+  <script src="../assets/glossary.js"></script>
+</body>
+</html>

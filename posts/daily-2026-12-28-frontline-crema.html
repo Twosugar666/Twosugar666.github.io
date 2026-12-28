@@ -1,0 +1,177 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>一线追踪｜CREMA：去掉重要性采样比和 router replay，score centring + KL-to-EMA 让 512 专家 MoE 异步 RL 稳到 93.2% · Xuanbo Guo</title>
+  <link rel="stylesheet" href="../assets/style.css" />
+</head>
+<body>
+  <nav class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="../index.html">Xuanbo&nbsp;Guo</a>
+      <div class="nav-links">
+        <a href="../index.html#blog">Blog</a>
+        <button id="theme-toggle" aria-label="切换主题">◐</button>
+      </div>
+    </div>
+  </nav>
+
+  <article class="post-body">
+    <a class="back-link" href="../index.html#blog">← 返回博客列表</a>
+    <h1>一线追踪｜CREMA：去掉重要性采样比和 router replay，score centring + KL-to-EMA 让 512 专家 MoE 异步 RL 稳到 93.2%</h1>
+    <p class="post-meta">2026-12-28 · 收藏夹：RL / Infra · 一线追踪<br />
+      来源：Laurence Aitchison（Mistral AI，laurence.aitchison@mistral.ai）· <em>CREMA: Stable RL in LLMs without importance ratios or router replay</em>（<a href="https://arxiv.org/abs/2612.40955" target="_blank" rel="noopener">arXiv:2612.40955</a>，cs.LG，v1 页眉日期 2026-12-24，出现在 12-28 公告批次）。
+      全部性能数字为论文自报：Mistral 5 Nano（512 专家 MoE），Reasoning Gym 六族各 1,536 训练 / 128 留出 prompt，200 步，每配置<strong>单次训练运行</strong>，误差为 768 个留出 prompt 的评估标准误（不含训练 seed 间方差）。「box 小验证」一节为本文用纯 Python 复算命题 1 与表格算术，明确不是论文实验。
+      交叉：
+      <a href="daily-2026-12-25-frontline-async-rl-node-balance.html">Async RL Done Right</a>、
+      <a href="daily-2026-12-03-frontline-moe-rl-silencing.html">Beyond Routing Flips</a>、
+      <a href="daily-2026-12-07-frontline-grpo-critical-batch-size.html">Critical Batch Size</a>、
+      <a href="daily-2026-12-22-frontline-ccd.html">CCD</a>、
+      <a href="daily-2026-10-23-flashnext-rl.html">FlashNext-RL</a>、
+      <a href="daily-2026-09-16-algo-grpo.html">GRPO</a>、
+      <a href="daily-2026-11-23-algo-expert-parallel.html">专家并行</a>。</p>
+
+    <h2>背景与动机</h2>
+    <p>
+      异步 LLM RL 的根源问题很直白：<strong>采样出来的 response 从来不是正在更新的那个策略生成的</strong>。生成器（generator）落后若干优化步、跑在 FP4 而训练在 BF16/FP8，MoE 模型下训练器和生成器的 router 甚至会把同一个 token 送进不同专家。业界标准补丁是两条：PPO / CISPO 的 per-token <strong>重要性采样比 + 截断</strong>，以及 MoE 的 <strong>router replay</strong>（记录生成时每个 token 的专家选择并回放到训练器，见 <a href="daily-2026-10-23-flashnext-rl.html">FlashNext-RL</a> 与 <a href="daily-2026-12-03-frontline-moe-rl-silencing.html">Beyond Routing Flips</a>）。
+    </p>
+    <p>
+      但这两条补丁都有代价：重要性比在高陈旧度下会放大或截断梯度，router replay 要在 rollout 与 trainer 之间同步专家路由元数据。CREMA 问的是一个更激进的问题：<strong>能不能两个都不要，只靠一个正确的目标函数把异步更新稳住？</strong>作者从「三策略」设定出发——trainer <code>Q<sub>θ</sub></code>、生成器 <code>B</code>、参考 <code>P</code>——证明只要把 <em>score centring</em> 和 <em>对固定参考的 token 级 KL 惩罚</em> 组合起来，期望更新就是某个显式损失函数的负梯度，其唯一极小点是「参考策略按生成器动作值做指数倾斜」的已知目标分布。
+    </p>
+
+    <h2>机制拆解</h2>
+    <h3>① 为什么普通 REINFORCE 在 trainer ≠ generator 时会漂</h3>
+    <p>
+      写前缀 <code>h</code>、下一 token <code>a</code>、最终奖励 <code>r</code>，<code>g<sub>θ</sub>(h,a)=∇<sub>θ</sub>log Q<sub>θ</sub>(a|h)</code> 是 score，<code>δ<sub>θ</sub>(h,a)=log[Q<sub>θ</sub>(a|h)/P(a|h)]</code> 是 trainer 相对参考的对数比。若 token 由策略自己采样，<code>E<sub>Qθ</sub>[g<sub>θ</sub>]=0</code>，常数系数不会造成漂移。但 token 来自生成器 <code>B</code> 时，<code>E<sub>B</sub>[g<sub>θ</sub>]=B−Q<sub>θ</sub>≠0</code>，于是连一个常数系数都会产生系统性偏移。
+    </p>
+    <p>
+       remedy 是 <strong>score centring</strong>：减去生成器在<em>同一个前缀</em>下对词表的精确均值 <code>ḡ<sub>θ</sub>(h)=Σ<sub>a′</sub>B(a′|h)g<sub>θ</sub>(h,a′)</code>（只需保存生成器的 next-token 概率，不需要额外采样）。这样更新变成
+    </p>
+    <pre><code>Δθ = c(h,a) · ( g_θ(h,a) − ḡ_θ(h) )
+E[Δθ | h] = Cov_B( c , g_θ )        # 等价于减去前缀条件均值 baseline，但不必学它
+对 logits：centred score = e_a − B  （不是 e_a − Q_θ）</code></pre>
+    <p>
+      关键差别在最后一行：中心化之后 score 的均值是相对于<strong>生成器</strong> <code>B</code> 为零，而不是相对于 trainer <code>Q<sub>θ</sub></code>。这正是异步情形下不漂的原因。
+    </p>
+
+    <h3>② CREMA 更新式与目标分布</h3>
+    <p>
+      CREMA 把 KL 惩罚也一起装进被中心化的系数里（<code>λ</code> 为 KL 强度，<code>r̄</code> 为同 prompt 其他响应的平均奖励，<code>δ̄<sub>θ</sub>(h)=Σ<sub>a′</sub>B(a′|h)δ<sub>θ</sub>(h,a′)</code> 是「KL baseline」）：
+    </p>
+    <pre><code>Δθ = [ (r − r̄) − λ ( δ_θ(h,a) − δ̄_θ(h) ) ] · ( g_θ(h,a) − ḡ_θ(h) )        (Eq. 6)
+
+固定 P 与 B 时的目标（「生成器续写、参考倾斜」）：
+  U_B(h,a) = E_{z~B(·|ha)}[ r(haz) ]                                       (Eq. 7)
+  T_B(a|h) = P(a|h) exp(U_B(h,a)/λ) / Z_B(h)                               (Eq. 9)
+  Z_B(h)   = Σ_{a′} P(a′|h) exp(U_B(h,a′)/λ)
+
+等价损失（命题 1，未归一化重要性比 w_θ = P e^{U_B/λ} / Q_θ）：
+  L(θ) = E_{h~ν}[ (λ/2) Var_{a~B(·|h)}[ log w_θ(h,a) ] ]
+  E[Δθ] = −∇_θ L(θ)，且 L(θ)=0 ⟺ Q_θ(·|h) = T_B(·|h)  ∀ν(h)&gt;0</code></pre>
+    <p>
+      这个结论很漂亮：不需要重要性比，更新仍是在最小化「trainer 与倾斜目标之间的对数重要性权重方差」。通俗地说，最优时每个 token 的 <code>λ log w<sub>θ</sub>(h,a)=U<sub>B</sub>(h,a)−λδ<sub>θ</sub>(h,a)</code> 在同一前缀下都应相等（等于 <code>λ log Z<sub>B</sub>(h)</code>）；任何不一致都会被协方差梯度推平。注意局部 KL 惩罚带来的性质：<strong>后面的 token 的 KL 不会直接回传到前面的选择</strong>，因此目标不是序列级 KL  tilted 分布，而是逐前缀的 <code>T<sub>B</sub></code>；附录 A 还说明把 KL 放进 reward 会诱发重复循环。
+    </p>
+
+    <h3>③ 异步变体：EMA 参考与周期性刷新生成器</h3>
+    <p>
+      真正训练时 <code>B</code> 和 <code>P</code> 不能都固定死。CREMA 取参考 <code>P</code> 为 trainer 权重的 <strong>EMA</strong>（decay 0.85），生成器每 <strong>8 个优化步</strong>刷新一次（staleness 8），每次刷新或 EMA 更新都会换掉当前 <code>L(θ)</code>——命题 1 只在两者冻结的单个更新步内成立，论文明确<strong>不提供跨刷新的收敛保证</strong>。把参考与生成器解耦的好处是：同一异步 batch 里不同年龄的 response 共享同一个在 trainer 上求值的锚点，而不是各自被拉向不同历史 checkpoint（与 KLPO 这类 sampler-anchor 方法对比）。
+    </p>
+    <p>
+      KL baseline <code>λδ̄<sub>θ</sub>(h)</code> 也不是装饰：在目标分布处，无 baseline 的系数是常数 <code>λlog Z<sub>B</sub></code>，乘上中心化 score 纯属噪声；减去 KL baseline 后系数只剩奖励噪声与 <code>r̄</code> 的估计误差。论文 Sec. 4 的两 logit 算例（生成器 1/2、参考选中「好」token 概率 0.02、λ=0.25、K=16）给出的方差轨迹是：无 baseline <strong>0.0166</strong>、只减 <code>r̄</code> <strong>0.0589</strong>（反而更糟）、<code>r̄</code> + KL baseline <strong>0.0083</strong>、精确条件均值 <strong>0</strong>。
+    </p>
+
+    <h3>④ 实验设置与 Table 1 主结果</h3>
+    <p>
+      模型为 <strong>Mistral 5 Nano（512 专家 MoE）</strong>：生成 FP4 + vLLM，训练 BF16/FP8 + FSDP，Muon 优化器学习率 <code>9.6×10<sup>−6</sup></code>（标准 <code>2.4×10<sup>−6</sup></code> 的 4×）。任务为 Reasoning Gym v0.1.25 六族等权混合：Largest Island、Maze、String Insertion、Binary Alternation、Cube Rotation、Path Star；每族 1,536 训练 / 128 留出 prompt，200 步，minibatch 32 组 × 每组 8 条，4,096 token 预算，保留组内奖励不全相同的组，优势用非标准化的 inclusive group mean <code>r−(1/K)Σr<sub>j</sub></code>。评估时每留出 prompt 采样 2 次，共 1,536 次尝试；CREMA 用 <code>λ=0.02</code>、top-32 score centring、无重要性比、无 router replay；CISPO+RR 的重要性比截断在 3。
+    </p>
+    <table>
+      <thead><tr><th>方法（staleness 8, lr 9.6e−6）</th><th>λ</th><th>P@1 (48)</th><th>P@1 (96)</th><th>P@1 (200)</th><th>正常终止率</th></tr></thead>
+      <tbody>
+        <tr><td>SFT 模型（step 0）</td><td>—</td><td>—</td><td>—</td><td>35.0 ± 1.4</td><td>99.0%</td></tr>
+        <tr><td><strong>CREMA</strong></td><td>0.02</td><td>85.5</td><td>90.0</td><td><strong>93.2 ± 0.7</strong></td><td>96.7%</td></tr>
+        <tr><td>CREMA（无 KL baseline）</td><td>0.02</td><td>84.2</td><td>89.2</td><td>91.0 ± 0.8</td><td>98.7%</td></tr>
+        <tr><td>CISPO + router replay</td><td>0</td><td>81.8</td><td>53.3</td><td>47.1 ± 1.6</td><td>73.7%</td></tr>
+        <tr><td>SC only（仅 score centring）</td><td>0</td><td>58.3</td><td>70.8</td><td>63.5 ± 1.6</td><td>79.4%</td></tr>
+        <tr><td>REINFORCE + KL（无 SC）</td><td>0.02</td><td>18.8</td><td>1.4 ± 0.3</td><td>—</td><td>8.0%</td></tr>
+        <tr><td>REINFORCE（无 SC、无 KL）</td><td>0</td><td>0.1</td><td>0.0</td><td>0.0 ± 0.0</td><td>0.6%</td></tr>
+      </tbody>
+    </table>
+    <ul>
+      <li><strong>2×2 消融说明两个组件缺一不可</strong>：去掉 KL（SC only）Path Star 停在 0%，200 步 63.5±1.6%，落后 CREMA 29.7±1.6 点（z=18.3）；去掉 score centring（REINFORCE + KL）第 48 步就跌到 18.8%、第 96 步 1.4±0.3%（正常终止 8.0%），纯 REINFORCE 第 96/200 步直接 0.0%。</li>
+      <li><strong>CISPO + RR 的后期退化</strong>：第 48 步尚有 81.8%，第 96 步掉到 53.3%，第 200 步 47.1%（Path Star 归零）。CREMA 在 step 48 领先 3.6±1.3 点（z=2.8），step 96 领先 36.8±1.7 点（z=21.4），step 200 领先 <strong>46.1±1.6 点（论文 z=28.2）</strong>。</li>
+      <li><strong>KL baseline 的边际贡献</strong>：去掉它后 200 步 91.0±0.8%，落后完整 CREMA 2.2±1.0 点（z=2.3），正常终止率反而更高（98.7% vs 96.7%）。</li>
+    </ul>
+
+    <h3>⑤ box 小验证（命题 1 协方差恒等式与 Table 1 算术）</h3>
+    <pre><code># 3-token 前缀玩具：B=[0.5,0.3,0.2], P=[0.2,0.3,0.5], U_B=[1.0,0.2,-0.5], λ=0.25
+# θ=[0.10,-0.20,0.05]，T_B 解析解与有限差分 ∇L 对照（纯 Python，无 numpy）
+T_B (target) = [0.9369, 0.0573, 0.0058]
+E[Delta]     = [0.21938779, -0.05545744, -0.16393035]
+-grad L      = [0.21938779, -0.05545744, -0.16393035]
+max abs err  = 5.328e-11
+L(theta*)    = 4.930e-33     Var[log w] = 3.944e-32
+
+# 在 Q = T_B 且 B ≠ Q 时， score centring 是否必要：
+score-centring at Q=T_B: uncentred drift= [-0.268232, 0.149010, 0.119222]
+                          centred      = [0.0, 0.0, 0.0]
+
+# Table 1 派生（按论文四舍五入后的数字算）
+93.2−47.1 = 46.1 pp   93.2−63.5 = 29.7 pp   91.0−47.1 = 43.9 pp
+(85.5−81.8)/1.3 = 2.8 z ; (93.2−47.1)/1.6 = 28.8 z   # 论文报 28.2，因差值先按未舍入值计算</code></pre>
+    <p>
+      读法：(1) 协方差恒等式在有限差分下吻合到 5.3e−11，说明「期望更新 = 对数重要性权重方差的负梯度」不是近似；(2) 在目标分布处，未中心化的 score 仍有可观的确定性漂移（三个分量合计约 0.537 的 L1 量级），中心化后严格归零——这解释了为什么 REINFORCE + KL 会崩而 CREMA 不崩；(3) 论文 z 值用未舍入差值计算，与从 Table 1 两位小数直接相除略有出入，属舍入口径差异，不是矛盾。
+    </p>
+
+    <h2>实践建议</h2>
+    <ul>
+      <li><strong>先检查 trainer/generator 的 score 是否对齐</strong>：异步 RL 的第一嫌疑不是学习率，而是 <code>E<sub>B</sub>[g<sub>θ</sub>]≠0</code> 造成的系统性漂移。score centring 只需生成器 next-token 概率，实现成本远低于 importance ratio + router replay。</li>
+      <li><strong>参考锚点要与生成器解耦</strong>：EMA 参考让异步 batch 里不同年龄的 response 共享同一锚点，且锚点移动速度（decay 0.85）可独立于生成器刷新频率（8 步）调节。<a href="daily-2026-12-25-frontline-async-rl-node-balance.html">Async RL Done Right</a> 从节点比与陈旧度另一侧切入，两篇合起来看能覆盖异步 RL 的两个正交旋钮。</li>
+      <li><strong>KL baseline 几乎免费</strong>：它复用 score centring 已经需要的 <code>B</code> 概率分布，只在系数里多减一个 <code>λδ̄<sub>θ</sub>(h)</code>；MoE 下它还能减少 top-k 近似均值带来的偏差（附录 B）。</li>
+      <li><strong>别把结论过度外推</strong>：论文只有一个模型、一个任务混合、每配置单次训练运行，标准误只反映留出评估不确定性；<code>T<sub>B</sub></code> 还依赖「生成器续写」这个假设，改变续写策略会改变目标分布。跨刷新收敛性仍是开放问题。</li>
+      <li><strong>和其他稳定性工作的关系</strong>：<a href="daily-2026-12-07-frontline-grpo-critical-batch-size.html">Critical Batch Size</a> 调的是题间/题内噪声的批量配比，<a href="daily-2026-12-03-frontline-moe-rl-silencing.html">Beyond Routing Flips</a> 做的是 MoE 路由位精确诊断，CREMA 则从目标函数上绕开重要性比；三者解决的是同一问题的不同层。</li>
+    </ul>
+
+    <h2>思考题</h2>
+    <details>
+      <summary>1. 为什么 CREMA 不需要 importance ratio 也能做 off-policy 更新？它到底「付了什么代价」？</summary>
+      <p>因为它优化的并不是生成器采样分布下的期望奖励 <code>J(Q<sub>θ</sub>)</code>，而是另一个显式损失 <code>L(θ)=(λ/2)E<sub>h~ν</sub>Var<sub>a~B</sub>[log w<sub>θ</sub>]</code>。把 score 相对 <code>B</code> 中心化后，期望更新恰好等于 <code>−∇L</code>，其中 <code>B</code> 出现在方差的权重里而不是作为重要性比乘在梯度上。代价是目标分布 <code>T<sub>B</sub></code> 由「生成器续写」的动作值 <code>U<sub>B</sub></code> 定义：生成器越陈旧，<code>U<sub>B</sub></code> 与 trainer 真实动作值差得越远，最优策略也就停在「针对旧生成器的倾斜分布」上；换生成器会换目标，跨刷新没有收敛保证。此外 <code>ḡ<sub>θ</sub>(h)</code> 需要完整的生成器 next-token 分布，论文用 top-32 近似，引入可控偏差。</p>
+    </details>
+    <details>
+      <summary>2. 为什么局部 KL 惩罚要放在 loss 里而不是加进 reward？</summary>
+      <p>论文附录 A 用 K1/K2/K3 估计器与目标分布分析指出：把 per-token KL 放进 reward，会让后续 token 的 KL 通过回报回传到更早的选择，容易产生「重复循环 / 收敛到错误 steering 方向」的激励；而放在 loss 里（如 GRPO / CREMA），每个 token 的 KL 只约束该 token 相对参考的对数比，目标逐前缀分解为 <code>T<sub>B</sub></code>，可以用一次生成器续写无偏估计 <code>U<sub>B</sub></code>，并用命题 1 给出全局极小点。</p>
+    </details>
+    <details>
+      <summary>3. 为什么「只减 r̄」会把方差从 0.0166 抬到 0.0589，而加上 KL baseline 又降到 0.0083？</summary>
+      <p>在目标分布处，<code>r−λδ<sub>θ</sub></code> 已经是一个与 token 无关的常数 <code>λlog Z<sub>B</sub></code>；而 <code>r̄</code> 估计的是「从该 prompt 出发的期望奖励」，与「从该前缀出发的条件期望」可以差很远，减掉它等于往常数系数里注入与当前 token 无关的额外噪声，所以方差变大。KL baseline <code>λδ̄<sub>θ</sub>(h)</code> 恰好消掉了系数中已知无用的那部分常数，只留下奖励随机性与 <code>r̄</code> 估计误差，因此方差显著下降。启示是 baseline 不是「减得越多越好」，而应贴近系数在当前前缀的条件均值。</p>
+    </details>
+    <details>
+      <summary>4. 如果完全不做 router replay，MoE 训练器与生成器路由不一致不会破坏 CREMA 吗？</summary>
+      <p>在这套推导里不需要：trainer 与生成器的不匹配全部被吸收进「生成器分布 <code>B</code>」与「trainer 分布 <code>Q<sub>θ</sub></code>」的差别中，score centring 用的是 <code>Q<sub>θ</sub></code> 的 score 和 <code>B</code> 下的均值，与具体哪些专家被激活无关；参考 <code>P</code> 取 trainer 权重的 EMA，在 trainer 上求值，也不依赖生成器记录的路由。这就是为什么论文能在 512 专家的 Mistral 5 Nano 上、staleness 8、FP4 生成 / BF16 训练的条件下完全去掉 router replay 仍稳定训练。不过这只是该模型与任务上的实证，扩展到更大规模或更长 stale 窗口仍需验证。</p>
+    </details>
+
+    <h2>参考链接</h2>
+    <ul>
+      <li><a href="https://arxiv.org/abs/2612.40955" target="_blank" rel="noopener">arXiv:2612.40955 · CREMA: Stable RL in LLMs without importance ratios or router replay（Laurence Aitchison，Mistral AI）</a></li>
+      <li>论文引用的一手工作：<a href="https://arxiv.org/abs/1707.06347" target="_blank" rel="noopener">PPO (1707.06347)</a> · <a href="https://arxiv.org/abs/2506.13585" target="_blank" rel="noopener">MiniMax-M1 / CISPO (2506.13585)</a> · <a href="https://arxiv.org/abs/2510.11370" target="_blank" rel="noopener">Stabilizing MoE RL by Aligning Routers (2510.11370)</a> · <a href="https://arxiv.org/abs/2609.20807" target="_blank" rel="noopener">Score Centering Stabilizes Off-policy RL (2609.20807)</a> · <a href="https://arxiv.org/abs/2610.08963" target="_blank" rel="noopener">On KL-Regularized Policy Optimization / KLPO (2610.08963)</a> · <a href="https://arxiv.org/abs/2505.24760" target="_blank" rel="noopener">Reasoning Gym (2505.24760)</a> · <a href="https://arxiv.org/abs/2305.18290" target="_blank" rel="noopener">DPO (2305.18290)</a></li>
+      <li>站内：
+        <a href="daily-2026-12-28-harness-rsi-galaxy.html">今日 Harness：RSI-Galaxy</a> ·
+        <a href="daily-2026-12-28-algo-macrofit-mxfp4.html">今日算法：MacroFit</a> ·
+        <a href="daily-2026-12-25-frontline-async-rl-node-balance.html">Async RL Done Right</a> ·
+        <a href="daily-2026-12-03-frontline-moe-rl-silencing.html">Beyond Routing Flips</a> ·
+        <a href="daily-2026-12-07-frontline-grpo-critical-batch-size.html">Critical Batch Size</a> ·
+        <a href="daily-2026-12-22-frontline-ccd.html">CCD</a> ·
+        <a href="daily-2026-10-23-flashnext-rl.html">FlashNext-RL</a> ·
+        <a href="daily-2026-09-16-algo-grpo.html">GRPO</a> ·
+        <a href="daily-2026-11-23-algo-expert-parallel.html">专家并行</a></li>
+    </ul>
+  </article>
+
+  <footer>
+    <p>© 2026 Xuanbo Guo · Built with ♥ and hosted on GitHub Pages</p>
+  </footer>
+
+  <script src="../assets/main.js"></script>
+  <script src="../assets/glossary.js"></script>
+</body>
+</html>

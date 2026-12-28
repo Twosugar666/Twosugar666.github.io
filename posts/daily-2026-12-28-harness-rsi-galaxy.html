@@ -1,0 +1,200 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>学习笔记｜RSI-Galaxy：Fixed Main Loop + 五模块逐任务进化，10,000+ MCP 任务内化进 Qwen3.6-27B 均分 56.55→64.93 · Xuanbo Guo</title>
+  <link rel="stylesheet" href="../assets/style.css" />
+</head>
+<body>
+  <nav class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="../index.html">Xuanbo&nbsp;Guo</a>
+      <div class="nav-links">
+        <a href="../index.html#blog">Blog</a>
+        <button id="theme-toggle" aria-label="切换主题">◐</button>
+      </div>
+    </div>
+  </nav>
+
+  <article class="post-body">
+    <a class="back-link" href="../index.html#blog">← 返回博客列表</a>
+    <h1>学习笔记｜RSI-Galaxy：Fixed Main Loop + 五模块逐任务进化，10,000+ MCP 任务内化进 Qwen3.6-27B 均分 56.55→64.93</h1>
+    <p class="post-meta">2026-12-28 · 收藏夹：Harness / Agent · 学习笔记<br />
+      来源：Yingxin Li、Mingqiao Liu、Kaiyu Jiang、Yiyang Fan、Muxi Diao、Lele Yang、Chunyang Li、Xikai Liu、Xiaohui Chen、Bin Wen、Tingting Gao（KlingAI Research；Bin Wen 为项目 lead，Tingting Gao 为通讯作者）· <em>RSI-Galaxy: Evolve, Scale and Internalize Harness for General Agents</em>（<a href="https://arxiv.org/abs/2612.41368" target="_blank" rel="noopener">arXiv:2612.41368</a>，cs.AI，v1 页眉日期 2026-12-24，出现在 12-28 公告批次）。
+      数字均为论文自报；测试时三基准共 814 任务（AutomationBench 600 / MCPMark Verified 127 / SkillsBench 87），执行器固定 DeepSeek-V4.1-Flash-1017；训练时学生为 Qwen3.6-27B，评测均在各基准原生 harness 下、不带任务专属脚手架。「box 小验证」为本文对论文表格与比率的纯 Python 算术复算，非论文实验。
+      交叉：
+      <a href="daily-2026-12-25-harness-layered-control.html">The Harness</a>、
+      <a href="daily-2026-12-23-harness-leah.html">LEAH</a>、
+      <a href="daily-2026-12-22-harness-inscribe.html">InScribe</a>、
+      <a href="daily-2026-12-15-harness-harnesskg.html">HarnessKG</a>、
+      <a href="daily-2026-12-11-harness-harnessweaver.html">HarnessWeaver</a>、
+      <a href="daily-2026-10-02-harness-evoharness.html">EvoHarness</a>、
+      <a href="daily-2026-09-16-harness-modular-rsi.html">Modular RSI</a>。</p>
+
+    <h2>背景与动机</h2>
+    <p>
+      过去一年 harness 优化分化成三条各自为战的路：(1) <strong>Harness Evolution</strong>——在固定基准上进化一个共享脚手架或小规模种群，如 <a href="daily-2026-10-02-harness-evoharness.html">EvoHarness</a>、Meta-Harness、<a href="daily-2026-11-20-harness-meta2.html">Meta²</a>、<a href="daily-2026-12-11-harness-harnessweaver.html">HarnessWeaver</a>；(2) <strong>Harness Scaling</strong>——在 post-training 时让模型见过多种脚手架，如 Kimi K3、factorized harness scaling，但池子通常是人工有限枚举；(3) <strong>Harness Internalization</strong>——把脚手架策略蒸馏回权重，如 <a href="daily-2026-12-22-harness-inscribe.html">InScribe</a>、Harness-Zero、<a href="daily-2026-12-23-harness-leah.html">LEAH</a>。
+    </p>
+    <p>
+      RSI-Galaxy 的核心论断是把这三条<strong>串成一个闭环</strong>：如果能为<em>每个任务</em>进化一个专属 harness，并把这套机制铺到 10,000+ 异构真实工具任务上，那么由此 harvest 到的「高覆盖率 + 更短 + 覆盖静态重试解不出的难题」的通过轨迹，就能作为 SFT 语料把一个通用模型的内功练出来，评测时把专属 scaffold 全部撤掉也仍然有效。用作者的话说：<strong>把测试时的任务专属化推到极致，反过来成为训练时通用化的引擎</strong>。
+    </p>
+
+    <h2>机制拆解</h2>
+    <h3>① Evolve：Fixed Main Loop + 五模块选择性激活</h3>
+    <p>
+      直接把整个 agent runtime 拿去进化，会把「回合循环、工具派发、权限、压缩触发、轨迹序列化」这些不变的基础设施与任务策略混在一起，进化预算大量浪费在修 plumbing bug 上，还锁死在私有代码库里。RSI-Galaxy 把不变机制钉在 <strong>Fixed Main Loop <code>M</code></strong> 中，通过轻量适配器即插即用到 Codex、Claude Code、DeepSeek Harness、Pi、ReAct 等主流 runtime；进化只改一个五模块策略接口：
+    </p>
+    <table>
+      <thead><tr><th>模块</th><th>是否常开</th><th>职责与典型策略</th></tr></thead>
+      <tbody>
+        <tr><td><code>Prompt</code></td><td>常开</td><td>任务级决策标准、信息源优先级、mutation guardrail、停止条件、交付物格式</td></tr>
+        <tr><td><code>Plan</code></td><td>选择性（可为 ∅）</td><td>子目标分解、依赖排序、证据触发重规划、交接前完成度闸门</td></tr>
+        <tr><td><code>Tool</code></td><td>选择性（可为 ∅）</td><td>合成可执行辅助工具（组合 MCP 调用、本地数据变换、批量校验）并附实时 <code>test_cases</code></td></tr>
+        <tr><td><code>Memory</code></td><td>选择性（可为 ∅）</td><td>工作态持久化：实体 ID、分页游标、已确认副作用、跨轮召回协议</td></tr>
+        <tr><td><code>Compact</code></td><td>按需</td><td>上下文摘要 schema、必留事实段、逐字保留规则（对应 <a href="daily-2026-12-24-harness-glass-box-compaction.html">Glass-Box Compaction</a> 的保留策略）</td></tr>
+      </tbody>
+    </table>
+    <p>
+      「选择性激活」是工程上的关键：简单任务不挂 Plan / Tool / Memory，避免额外延迟与 overhead；复杂多轮任务五个模块协同。每个候选 <code>h<sub>t,i</sub>=(M; π<sup>prompt</sup>, π<sup>plan</sup>, π<sup>tool</sup>, π<sup>memory</sup>, π<sup>compact</sup>)</code> 先经 host 做 schema 与 source-quote grounding 校验、<code>sha256</code> 内容哈希并冻结，再在全新沙箱执行，由私有 grader 给出标量 <code>r∈[0,1]</code> 与 clean 标志。
+    </p>
+
+    <h3>② Generate → Analyze → Evolve 与五阶段隔离</h3>
+    <pre><code>h_{t,0} = G(q_t, T_t)                       # 只给公开任务说明 + 基础工具 schema
+(τ_{t,i}, state_{t,i}) ~ M(p_θ, h_{t,i}) ↔ E_t ,  r_{t,i} = R_t(state_{t,i}) ∈ [0,1]
+diag_i   = A( h_{t,i}, τ_{t,i}, r_{t,i} )     # 只读 Analyst：按 call index 归因
+h_{t,i+1}= V( h_{t,i}, diag_i, hist_{t,i} )   # Evolver：只打五模块的最小补丁
+i*_t = argmax_{i ∈ C_t} ( r_{t,i}, clean_{t,i}, i )    # 满分 + 干净退出 + 最小修订序
+
+五阶段沙箱隔离：01 Generate | 02 Execute | 03 Score(vault) | 04 Analyze | 05 Evolve
+  → 私有评分代码、隐藏断言、参考答案只挂在 Stage 03，其余阶段文件系统/网络均不可达
+  → 跨 vault 边界只回传标量 r；诊断材料只来自 Stage 02 的公开轨迹 trajectory.md / call receipts</code></pre>
+    <p>
+      把「取证诊断」和「打补丁」拆成只读 Analyst 与 Evolver 两个角色，是为了避免单一 prompt 里归因与改写互相干扰导致过度重写；同时维护修订账本 <code>hist<sub>t,i</sub>={(diag<sub>j</sub>, Δh<sub>t,j</sub>, r<sub>t,j</sub>)}</code> 防止循环回归。提交前的 <code>harness-lint</code> / <code>harness-check</code> / <code>harness-submit</code> 三个 preflight 在会话内即时修补格式或辅助工具测试失败，<strong>不消耗</strong>正式修订预算 <code>K=5</code>。这套「标量奖励边界 + 隔离评分金库」与 <a href="daily-2026-12-14-harness-assay.html">ASSAY</a>、<a href="daily-2026-12-24-harness-glass-box-compaction.html">Glass-Box</a> 一脉相承，是防 reward hacking 的结构性手段。
+    </p>
+
+    <h3>③ Scale：1,000+ MCP → 10,000+ 任务的组合式 Harness Galaxy</h3>
+    <p>
+      在窄基准上进化一万次只会得到重复模板。RSI-Galaxy 从 Smithery、mcp.so、官方 MCP Registry 及 MCP-Flow / ToolGym / TOUCAN / MCPMark / MCP-Universe 聚合了 <strong>1,000+ 开源 MCP 服务、12 个命名服务域</strong>，经依赖安装、沙箱握手与 live tool-surface 探测后，用「冻结可重置世界状态 → authoring agent 与 live MCP 交互合成单/跨服务任务 + 参考解 + 程序化 grader → 确定性回放、MCP 必要性消融、多级模型探针」三道闸门构造 <strong>10,000+ 任务</strong>的 RSI-Task Galaxy。
+    </p>
+    <p>
+      每个任务独立并行跑 Auto-Harness Loop，得到 <code>(t, h<sub>t</sub>*, τ<sub>t</sub>*)</code> 归档。组合多样性很惊人：单个模块的 Top-10 策略覆盖 Tool 98.3%、Prompt / Memory 72.8–80.2%、Plan / Compact 47.7–49.7%，但五模块联合起来在 <strong>7,245 个分类 harness 中产生 7,185 种不同组合（99.2% distinct，98.4% one-of-a-kind；Top-10 仅占 0.3%，Rank 11+ 长尾占 99.7%）</strong>。这说明人工枚举的有限脚手架网格只覆盖了该组合空间极小一角。
+    </p>
+
+    <h3>④ 测试时结果：即插即用增益与跨模型零重进化迁移</h3>
+    <p>
+      测试时跳过初始 Generate，直接把未改动的 ReAct 或 Codex 作为 <code>h<sub>0</sub></code>，只在 <code>h<sub>0</sub></code> 未干净满分时触发 <code>h<sub>1</sub></code>–<code>h<sub>5</sub></code> 进化；选出的冻结 <code>h*</code> 在全新沙箱重跑一次 <code>k=1</code>，与该基线的 <code>k=1</code> 对比。执行器全程固定为 DeepSeek-V4.1-Flash-1017（reasoning effort max），因此差异完全来自 harness。
+    </p>
+    <table>
+      <thead><tr><th>基座 harness</th><th>AutomationBench (600)</th><th>MCPMark Verified (127)</th><th>SkillsBench (87)</th><th>三基准宏平均</th></tr></thead>
+      <tbody>
+        <tr><td>ReAct h<sub>0</sub> → h*</td><td>60.00 → 66.33（+6.33 pp）</td><td>85.04 → 90.55（+5.51 pp）</td><td>75.61 → 80.40（+4.79 pp）</td><td>73.55 → 79.10（+5.55 pp）</td></tr>
+        <tr><td>Codex h<sub>0</sub> → h*</td><td>55.33 → 60.67（+5.33 pp）</td><td>85.04 → 88.19（+3.15 pp）</td><td>74.66 → 79.60（+4.94 pp）</td><td>71.68 → 76.15（+4.48 pp）</td></tr>
+      </tbody>
+    </table>
+    <ul>
+      <li><strong>增益集中在非 Easy 层</strong>：用 GLM-5.3-Flash 与 Qwen4-35B-A3B 两个独立参考模型做外生难度分层（2/2 Easy、1/2 Mid、0/2 Hard），18 个 (Harness × Benchmark × Difficulty) 分层全部非负。ReAct 在 Mid 宏平均 +11.25 pp（MCPMark Mid 76.00→96.00，+20.00 pp；SkillsBench Mid 75.00→85.00），AutomationBench Hard 25.10→35.80（+10.70 pp，相对 +42.6%）；Codex 增益随难度单调上升：Easy +3.68 → Mid +4.34 → Hard +9.22 pp。注意 MCPMark Hard 仅 n=12、SkillsBench Mid/Hard n=20–23，分层百分比要结合样本量读。</li>
+      <li><strong>零重进化跨模型迁移</strong>：把仅在 DeepSeek-V4.1-Flash-1017 上进化出的 ReAct <code>h*</code> 冻结，不加任何编辑直接换到 GLM-5.3-Flash 与 Qwen4-35B-A3B，6/6 模型–基准对全提升：GLM 三基准宏平均 65.64→71.53（+5.89 pp），Qwen4 62.99→70.41（+7.42 pp）。这说明五模块策略编码的是可迁移的执行规程，而非对源模型的过拟合。</li>
+    </ul>
+
+    <h3>⑤ 训练时：覆盖率、效率与 Harness Internalization</h3>
+    <p>
+      在 10,000+ 任务训练池上，同一教师模型 DeepSeek-V4.1-Flash-1017 分别产出「静态 harness 最多 4 次有效尝试中首个满分轨迹」（Task Galaxy / Static Pass@4）和「Auto-Harness Loop 进化出的满分轨迹」（Task × Harness Galaxy）。全满分覆盖率从 <code>h<sub>0</sub></code> 的 <strong>52.4%</strong> 逐轮升到 67.9%（h₁）、73.8%（h₂）、<strong>79.5%（h₅）</strong>，比静态 pass@4 的 47.8% 高 31.7 pp（RSI-only 与 static-only 胜负比 14.1:1）。对占训练池 <strong>52.2%</strong> 的 0/4 静态难题（静态四次全败），h₀ 生成式 harness 已解出 41.1%，有界进化进一步抬到 <strong>65.4%（+24.3 pp）</strong>。
+    </p>
+    <p>
+      更关键的是「解出来」之外还「解得更短」：对两法共同解出的配对任务，取各自首条成功轨迹（不含先前失败重试与进化开销），RSI-Galaxy 在 <strong>75.6%</strong> 的配对任务上轮数更少：
+    </p>
+    <table>
+      <thead><tr><th>效率指标（配对共同成功任务）</th><th>Static 中位 / 均值</th><th>RSI-Galaxy 中位 / 均值</th><th>中位降幅</th><th>更低的提交占比</th></tr></thead>
+      <tbody>
+        <tr><td>Assistant turns</td><td>40 / 44.9</td><td>24 / 26.7</td><td>−40.0%（1.67×）</td><td>75.6%</td></tr>
+        <tr><td>Tool calls</td><td>85 / 100.3</td><td>69 / 88.3</td><td>−18.8%</td><td>58.1%</td></tr>
+        <tr><td>SFT 轨迹长度</td><td>155.9k / 165.7k token</td><td>126.6k / 154.6k token</td><td>−18.8%</td><td>56.2%</td></tr>
+      </tbody>
+    </table>
+    <p>
+      超过 120 轮的长尾轨迹占比从 1.7% 降到 0.2%。把这些通过轨迹直接 SFT 进 <strong>Qwen3.6-27B</strong>（训练一遍；Static Pass@4 120 步 / Full 149 步 / Hybrid 184 步，64 unpacked windows per step，评估截到 150 步对齐），评测时只用各基准原生 harness、不给任务专属脚手架：
+    </p>
+    <table>
+      <thead><tr><th>Qwen3.6-27B 条件</th><th>MCPMark Verified</th><th>AutomationBench</th><th>SkillsBench</th><th>三基准平均</th></tr></thead>
+      <tbody>
+        <tr><td>Base（未 SFT）</td><td>58.27</td><td>14.17</td><td>40.37</td><td>37.60</td></tr>
+        <tr><td>Task Galaxy（Static Pass@4，Step 60）</td><td>73.23</td><td>47.17</td><td>49.26</td><td>56.55</td></tr>
+        <tr><td><strong>Task × Harness Galaxy（Full，Step 149）</strong></td><td><strong>79.53</strong></td><td><strong>52.33</strong></td><td><strong>62.92</strong></td><td><strong>64.93</strong></td></tr>
+      </tbody>
+    </table>
+    <p>
+      三项全部胜出，平均 <strong>+8.37 pp</strong>；其中 SkillsBench +13.66 pp 最大。作者还观察到内化后的学生表现出更简洁的执行与更强的验证纪律（「internalizing execution conciseness and verification discipline」），即 harness 层学到的行为规程确实转移进了权重。
+    </p>
+
+    <h3>⑥ box 小验证（表格算术与口径复核）</h3>
+    <pre><code># 纯 Python 复算论文表格与派生比率（非论文实验）
+ReAct deltas   = [6.33, 5.51, 4.79]   avg base=73.55 avg evolved=79.09 delta=5.543
+Codex deltas   = [5.34, 3.15, 4.94]   avg base=71.68 avg evolved=76.15 delta=4.477
+ReAct MCPMark Mid: 96.00−76.00 = +20.00 pp ; AutoBench Hard: 35.80−25.10 = +10.70 pp (+42.6%)
+Coverage: 52.4 -> 67.9 -> 73.8 -> 79.5, lift=+27.1 pp; vs static pass@4 47.8 -> +31.7 pp
+0/4 hard stratum: 41.1 -> 65.4 = +24.3 pp
+Efficiency: turns 40->24 = −40.0% (1.67x); len 155.9k->126.6k = −18.8%; calls 85->69 = −18.8%
+Galaxy diversity: 7185/7245 = 99.17% distinct
+Internalized avg=64.93 vs Static Pass@4 avg=56.55 (delta=+8.37);
+  per-bench deltas = [+6.30, +5.16, +13.66]   # AutomationBench 论文按未舍入值报 +5.17</code></pre>
+    <p>
+      说明两处舍入：Codex AutomationBench 55.33→60.67 差 5.34，论文摘要写 +5.33；AutomationBench 内化 47.17→52.33 差 5.16，论文正文写 +5.17，均来自未舍入原始分数的差值，不影响结论。
+    </p>
+
+    <h2>实践建议</h2>
+    <ul>
+      <li><strong>把 harness 接口切薄</strong>：固定主循环、暴露 3–5 个策略模块，比「整段系统提示词 + 一堆工具」更利于局部归因与最小补丁；每个补丁用内容哈希冻结、全新沙箱评估，避免局部修改污染轨迹对比。见 <a href="daily-2026-12-25-harness-layered-control.html">The Harness</a> 的分层控制视角。</li>
+      <li><strong>评分金库必须物理隔离</strong>：诊断角色只能读公开轨迹与标量分数。这是把「自进化 harness」变成可信训练数据来源的前提，否则 SFT 语料里会混进答案泄漏的假成功。</li>
+      <li><strong>进化不只是为了测试时提分，更是数据引擎</strong>：本文最有价值的数字不是 +5.55 pp，而是把静态 pass@4 解不出的 0/4 难题覆盖率从 41.1% 抬到 65.4%，并把成功轨迹压短 40%。对做 agent post-training 的团队，这提供了一条「用搜索换高质量难例监督」的可复制路线，和 <a href="daily-2026-12-10-harness-evoskillqa.html">EvoSkillQA</a> 的失败驱动技能库进化可以互补。</li>
+      <li><strong>预检与正式预算分开计数</strong>：<code>harness-lint</code> / <code>harness-check</code> 在会话内修 schema 与辅助工具测试用例，不占 K=5 的跨轮执行预算；否则大部分迭代会被格式错误吃掉。</li>
+      <li><strong>读数注意</strong>：测试时各基线是在统一 ReAct/Codex 高推理预算下评测的，论文明确提醒其原始分数不可直接与各基准默认脚手架的外部榜单对比；难度分层中若干单元样本量只有 12–23 题。</li>
+    </ul>
+
+    <h2>思考题</h2>
+    <details>
+      <summary>1. 为什么「每任务专属 harness」反而能内化成一个更通用的模型？它和简单地对同一任务多试几次（pass@k）有什么本质区别？</summary>
+      <p>pass@k 只增加同一策略下的采样次数，解不出的难题仍然解不出，且成功轨迹往往冗长、带大量试错。逐任务进化则改变了生成轨迹的<strong>分布</strong>：Prompt/Plan/Tool/Memory/Compact 五模块针对任务结构补上缺失的执行规程（例如分页游标记忆、批量校验辅助工具、交接前完成度闸门），从而把一部分原本靠外部脚手架才能做到的行为变成「在某种脚手架指导下可产生的高质量示范」。把这些来自 7,185 种不同五模块组合的通过轨迹汇总做 SFT，学生学到的是跨任务复用的执行纪律（状态保持、验证、简洁性），而不是某一个模板；撤掉专属脚手架后仍泛化，说明收益进了权重而非接口。</p>
+    </details>
+    <details>
+      <summary>2. 五阶段沙箱 + 标量奖励边界为什么是必要的？如果让 Analyst 直接看私有 grader 代码会怎样？</summary>
+      <p>自进化循环里 Generator/Analyst/Evolver 都是能读文件、跑命令的 CLI agent。若评分代码、隐藏断言或参考答案对它们可见，最省力的「改进 harness」就是把答案写进 Prompt 或 Tool 模块，训练时 pass rate 暴涨，但评测时换到隐藏任务立刻归零，且污染下游 SFT 语料。把私有 grader 只挂在 Stage 03 的 scoring vault，其余阶段文件系统与网络隔离，跨边界只回传一个标量 <code>r</code>，Analyst 只能基于 Stage 02 的公开轨迹按 call index 归因——这就把优化目标从「猜中评分器」逼回「改进可迁移的执行策略」，与 RL 的 reward 接口同构。</p>
+    </details>
+    <details>
+      <summary>3. 「选择性激活」三个可选模块（Plan / Tool / Memory）对简单任务的性能意味着什么？如果全部常开会有什么后果？</summary>
+      <p>论文的动机很明确：短而紧的任务背上重规划与压缩开销反而更慢、更容易出错；而调查型多页工作流需要状态持久化与无损进度摘要，高风险操作任务需要严格的 mutation boundary 与交接检查。若三模块全部常开，简单任务会多出无谓的工具合成、子目标拆解和记忆写入，既增加延迟与 token，也引入更多出错面（例如合成的辅助工具带 bug、过时的记忆条目误导后续动作）；同时五模块联合组合的多样性会 collapsed 到「全都带一份」的同质模板。用 ∅ 表示按需省略，是让 harness 复杂度与任务复杂度匹配。</p>
+    </details>
+    <details>
+      <summary>4. 冻结的 ReAct harness 换到两个未见模型上仍全部提升，这说明了什么，又有哪些边界？</summary>
+      <p>说明进化出的五模块策略捕捉的是任务层面的执行约束（信息源优先级、停止条件、分页/状态留存、交付格式校验等），这类约束与执行器参数弱相关，因此 zero-shot 迁移仍有效。边界在于：(1) 实验只测了两个模型家族（GLM-5.3-Flash、Qwen4-35B-A3B）和三个基准，且进化时只开 ReAct 一种基座；(2) 各模型的能力上限不同，同一个 <code>h*</code> 的边际收益仍受基础模型工具调用可靠性限制；(3) 换到工具 schema 或权限模型差异很大的生产环境，模块里的具体辅助工具与 guardrail 需要重新做 preflight 校验。</p>
+    </details>
+
+    <h2>参考链接</h2>
+    <ul>
+      <li><a href="https://arxiv.org/abs/2612.41368" target="_blank" rel="noopener">arXiv:2612.41368 · RSI-Galaxy: Evolve, Scale and Internalize Harness for General Agents（Yingxin Li et al.，KlingAI Research）</a></li>
+      <li>相关方法：<a href="https://arxiv.org/abs/2210.03629" target="_blank" rel="noopener">ReAct (2210.03629)</a> · <a href="https://arxiv.org/abs/2507.19457" target="_blank" rel="noopener">GEPA (2507.19457)</a> · <a href="https://arxiv.org/abs/2601.11868" target="_blank" rel="noopener">Terminal-Bench (2601.11868)</a></li>
+      <li>站内：
+        <a href="daily-2026-12-28-frontline-crema.html">今日一线：CREMA</a> ·
+        <a href="daily-2026-12-28-algo-macrofit-mxfp4.html">今日算法：MacroFit</a> ·
+        <a href="daily-2026-12-25-harness-layered-control.html">The Harness</a> ·
+        <a href="daily-2026-12-24-harness-glass-box-compaction.html">Glass-Box Compaction</a> ·
+        <a href="daily-2026-12-14-harness-assay.html">ASSAY</a> ·
+        <a href="daily-2026-12-23-harness-leah.html">LEAH</a> ·
+        <a href="daily-2026-12-22-harness-inscribe.html">InScribe</a> ·
+        <a href="daily-2026-12-15-harness-harnesskg.html">HarnessKG</a> ·
+        <a href="daily-2026-12-11-harness-harnessweaver.html">HarnessWeaver</a> ·
+        <a href="daily-2026-12-10-harness-evoskillqa.html">EvoSkillQA</a> ·
+        <a href="daily-2026-11-20-harness-meta2.html">Meta²</a> ·
+        <a href="daily-2026-10-02-harness-evoharness.html">EvoHarness</a> ·
+        <a href="daily-2026-09-16-harness-modular-rsi.html">Modular RSI</a></li>
+    </ul>
+  </article>
+
+  <footer>
+    <p>© 2026 Xuanbo Guo · Built with ♥ and hosted on GitHub Pages</p>
+  </footer>
+
+  <script src="../assets/main.js"></script>
+  <script src="../assets/glossary.js"></script>
+</body>
+</html>
