@@ -1,0 +1,199 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>一线追踪｜Tarot：用在线决策树预测「有用组」+ 组效用感知调度，把 RL 后训练 rollout 浪费砍在生成途中——四负载平均 1.21×，Terminal-Bench 达目标精度 29.6h→19.5h · Xuanbo Guo</title>
+  <link rel="stylesheet" href="../assets/style.css" />
+</head>
+<body>
+  <nav class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="../index.html">Xuanbo&nbsp;Guo</a>
+      <div class="nav-links">
+        <a href="../index.html#blog">Blog</a>
+        <button id="theme-toggle" aria-label="切换主题">◐</button>
+      </div>
+    </div>
+  </nav>
+
+  <article class="post-body">
+    <a class="back-link" href="../index.html#blog">← 返回博客列表</a>
+    <h1>一线追踪｜Tarot：用在线决策树预测「有用组」+ 组效用感知调度，把 RL 后训练 rollout 浪费砍在生成途中——四负载平均 1.21×，Terminal-Bench 达目标精度 29.6h→19.5h</h1>
+    <p class="post-meta">2026-12-29 · 收藏夹：RL / Infra · 一线追踪<br />
+      来源：Gangmuk Lim、Aneesh Durg（共同一作）、Brighten Godfrey、Christopher J. Rossbach、Aashaka Shah、Roshan Dathathri（University of Illinois Urbana-Champaign / University of Texas at Austin / Microsoft / Microsoft Research；主要工作完成于 MSR 实习）· <em>Tarot: Optimizing RL Post-Training with Predictive Filter and Group-Utility-Aware Scheduler</em>（<a href="https://arxiv.org/abs/2612.41639" target="_blank" rel="noopener">arXiv:2612.41639</a>，cs.LG，v1 2026-12-25，出现在 12-28 公告批次）。
+      实现基于开源 RL 框架 <a href="https://github.com/THUDM/slime" target="_blank" rel="noopener">slime</a>；全部数字为论文自报，硬件为最多 2 台 × 8 NVIDIA H100。「box 小验证」一节为本文用纯 Python 复算论文表格与概率公式，非论文实测。
+      交叉：
+      <a href="daily-2026-11-25-frontline-arc-rollout-control.html">ARC 组粒度闭环控制</a>、
+      <a href="daily-2026-11-27-frontline-splice-options.html">SPLICE 全失败组插短选项</a>、
+      <a href="daily-2026-12-25-frontline-async-rl-node-balance.html">Async RL Done Right</a>、
+      <a href="daily-2026-12-28-frontline-crema.html">CREMA</a>、
+      <a href="daily-2026-12-07-frontline-grpo-critical-batch-size.html">GRPO 临界批大小</a>、
+      <a href="daily-2026-12-21-frontline-perry-kv-restoration.html">Perry KV 恢复停顿</a>、
+      <a href="daily-2026-12-29-harness-engram-shared-memory.html">今日 Harness：Engram</a>、
+      <a href="daily-2026-12-29-algo-sourcekv.html">今日算法：SourceKV</a>。</p>
+
+    <h2>背景与动机</h2>
+    <p>
+      组相对策略优化（<a href="daily-2026-09-16-algo-grpo.html">GRPO</a> / <a href="https://arxiv.org/abs/2402.03300" target="_blank" rel="noopener">DeepSeekMath, arXiv:2402.03300</a>、<a href="https://arxiv.org/abs/2503.14476" target="_blank" rel="noopener">DAPO, arXiv:2503.14476</a>）给同一个 prompt 采样 <code>G</code> 条轨迹，用组内奖励差做优势。如果整组全过或全挂，所有优势为 0，梯度也是 0——<strong> rollout 花掉的 token 全打水漂</strong>。论文给出代价的量级：单轮推理工作负载 rollout 占一个训练步的 63–87%，轨迹到 32K token 时超过 95%；多轮 agent 负载占 70–95%。
+    </p>
+    <p>
+      DAPO 在生成后丢掉 0%/100% 通过率的组，但这只省训练不省 rollout；MAI-Thinking-1 技术报告（Microsoft AI, 2026）提出 <strong>early filter</strong>：每组 128 条轨迹先只发 16 条 <em>probe</em>，等全部 16 条跑完，探针通过率落在保守带 <code>[0.05, 0.8]</code>（即 1–12 条通过，见 box）才继续生成余下 112 条 <em>retainee</em>。论文实测这个基线仍有两个漏洞：
+    </p>
+    <ul>
+      <li><strong>浪费仍大</strong>：Qwen3-8B + Terminal-Bench 上 25% 的生成 token 最终无用，其中约一半是已经通过 early filter、跑完全部 128 条后才被 rollout 末尾的 <code>[0.1, 0.8]</code> 有用带筛掉的；一个负载平均只有 <strong>37%</strong> 的组有用。</li>
+      <li><strong>等待 16 条探针拉长关键路径</strong>：16 条探针的中位完成延迟是 2 条最快探针的 <strong>2.8×</strong>；已保留组完成延迟的 P90/P10 达 <strong>4.1×</strong>（3.9 vs 15.8 分钟），而探针通过数与之只有弱相关。过早用「最快 2 条」判断又有样本偏差：有用组的前 2 条最快探针把通过率高估 <strong>12 个百分点</strong>（前 4 条 +9 pp，前 8 条 +5 pp），因为通过的轨迹更短（中位 4 轮 vs 失败的 6 轮）。</li>
+    </ul>
+    <p>
+      Tarot 的答案是：别只看最快探针的<strong>通过数</strong>，也别傻等全部 16 条；把运行中轨迹的轮数与命令结果一起喂给<strong>在线学习的决策树</strong>，在 k = 2、4、8、16 条探针完成时逐次判定「保留 / 丢弃 / 再等」，并且让调度器按组的到达顺序和预测效用排优先级。
+    </p>
+
+    <h2>机制拆解</h2>
+    <h3>① 有用组预测：从「通过数」到「轨迹内特征」</h3>
+    <p>
+      每条 probe（含尚未结束的）记录：reward、长度、轮数、每轮生成 token、工具输出字节数、命令执行成功/失败/解析失败的次数。预测器不看原始逐轮序列，而是分别统计<strong>已结束</strong>与<strong>运行中</strong>探针的均值、标准差、最大值、P90 以及已结束组的总数——输入维度与 k 无关，也不依赖探针完成顺序。已知 k 条探针的通过数 <code>s_k</code> 后，决策树只估计剩余 <code>G−k</code> 条的通过率 <code>f̂</code>，每个 k 单独训一棵梯度提升决策树。
+    </p>
+    <p>
+      在 784 个组（前 392 拟合、后 392 打分）的回放里，用「最快 k 条探针」判有用性的 AUC：
+    </p>
+    <table>
+      <thead><tr><th>已结束探针数 k</th><th>仅用通过数</th><th>用全部探针轨迹特征</th><th>增益</th></tr></thead>
+      <tbody>
+        <tr><td>2 / 16</td><td>0.70</td><td><strong>0.81</strong></td><td>+0.11</td></tr>
+        <tr><td>4 / 16</td><td>0.78</td><td><strong>0.87</strong></td><td>+0.09</td></tr>
+        <tr><td>8 / 16</td><td>0.90</td><td><strong>0.91</strong></td><td>+0.01</td></tr>
+      </tbody>
+    </table>
+    <p>
+      轨迹特征的价值集中在信息最少的 k = 2、4；到 k = 16 时仅凭通过数就够（AUC 0.96，用 16 条全特征反而 0.95），所以 k ≥ K 后不再调用树模型。
+    </p>
+
+    <h3>② 把点估计变成概率：Beta-Binomial 与在线重拟合</h3>
+    <pre><code>X ~ BetaBinomial(G - k, a, b)
+P_k = Pr[ ceil(rho_min * G) <= s_k + X <= floor(rho_max * G) ]
+ rho_min = 0.1, rho_max = 0.8, G = 128  ==>  13 <= s_k + X <= 102
+
+k < K :  a = f_hat * n_k ,  b = (1 - f_hat) * n_k
+k >= K:  a = a_K + s_K   ,  b = b_K + K - s_K   # 近期组通过率的 Beta 先验更新
+
+每 10 步用最近 50 步的观测重拟合决策树、置信度 n_k 与 (a_K, b_K)；
+CPU 后台重拟合约 10 秒，不阻塞 rollout。</code></pre>
+    <p>
+      <code>n_k</code> 是模型预测置信度（伪计数）：近期误差小就调大，让 <code>P_k</code> 尖锐；误差大就调小，让 <code>P_k</code> 保持中间值。<strong>不做这个不确定性建模，就无法把「概率」和「继续生成的成本」放在同一单位比较。</strong>
+    </p>
+
+    <h3>③ 过滤策略：把概率换成「剩余成本 vs 期望收益」</h3>
+    <p>
+      用 50 步滚动窗估计三项成本/收益（全部以时间为单位）：探针剩余成本 <code>C_K = t_K^avg − t</code>；retainee 成本 <code>C_{G−K} = t · (t_{G−K}^avg / t_K^avg)</code>（用当前组的探针延迟 <code>t</code> 缩放，因为最慢 retainee 与最慢探针的秩相关达 <strong>0.92</strong>，中位只慢 1.21×）；一个有用组的收益 <code>B_useful = t_G^avg · (n_total / n_useful)</code>，有用组越稀缺收益越高。于是 <code>B_k = P_k · B_useful</code>。
+    </p>
+    <ul>
+      <li><strong>k &lt; K</strong>：仅当 <code>B_k &lt; C_K</code> 才丢弃（此时最多省下未完成的探针，误杀代价高，故保守）；若 <code>P_k &gt; 0.9</code> 立即保留（回放中这类组 95–100% 最终确实有用）；否则继续等下一批探针。</li>
+      <li><strong>k ≥ K</strong>：成本换成 <code>C_{G−K}</code>，判据更果断；在 32、64 条轨迹完成时只做丢弃判定，不再保留。</li>
+      <li><strong>无需为不同负载调阈值带</strong>：有用带 <code>[0.1, 0.8]</code> 仍用于定义 trainer 是否学习，但过滤阈值由实测成本自动导出。随着模型变强，有用组从 steps 20–99 的 43% 降到末 100 步的 33%，<code>B_useful</code> 上升 28%，16 探针处的丢弃概率阈值自动从 0.35 降到 0.32——固定区间跟不上这种漂移。</li>
+    </ul>
+
+    <h3>④ 组效用感知调度：让同组轨迹共享优先级与 KV 前缀</h3>
+    <p>
+      FIFO 调度下不同轨迹的轮次交错，彼此把 KV cache 挤出，返回轮次常常要重做 prefill；在 early filter 基线下超过一半 prompt token 未命中缓存。Tarot 把<strong>到达顺序作为整组所有轨迹所有轮次的统一优先级</strong>，组被保留后优先级再抬升一个常数；同时用在飞保留组占比做节流，避免新探针饿死。新轨迹选最空的推理引擎，返回轮次路由回上一轮所在引擎以保住前缀缓存。
+    </p>
+
+    <h2>实验与数字</h2>
+    <p>四个负载，8 或 16 张 H100 均分给 rollout 与训练；多轮任务上限 24 轮 / 每轮 8K token / 32K 上下文，单轮任务单响应 8K token。异步训练用截断重要性采样（权重上限 2.0）修正策略滞后。基线为 early filter + 默认 FIFO，两者均实现在 slime 中。</p>
+    <table>
+      <thead><tr><th>负载（模型；rollout+trainer GPU）</th><th>步数</th><th>Early filter 时间</th><th>Tarot 时间</th><th>精度（同一步）</th><th>达目标精度：基线 → Tarot</th></tr></thead>
+      <tbody>
+        <tr><td>Terminal-Bench（Qwen3-8B；4+4）</td><td>200</td><td>31.3 h</td><td><strong>23.9 h（1.31×）</strong></td><td>0.799 → <strong>0.830</strong></td><td>29.6 h → <strong>19.5 h（1.52×）</strong>，目标 0.807</td></tr>
+        <tr><td>SWE-smith（Qwen3.5-9B；8+8）</td><td>100</td><td>53.4 h</td><td><strong>44.4 h（1.20×）</strong></td><td>0.358 → <strong>0.382</strong></td><td>43.8 h → <strong>25.9 h（1.69×）</strong>，目标 0.373</td></tr>
+        <tr><td>DeepScaleR（Qwen3-8B；4+4）</td><td>60</td><td>13.9 h</td><td><strong>12.2 h（1.14×）</strong></td><td>0.705 → 0.712</td><td>13.1 h → 11.4 h（1.15×），目标 0.706</td></tr>
+        <tr><td>Dolci（Qwen3-8B；4+4）</td><td>60</td><td>14.0 h</td><td><strong>11.6 h（1.20×）</strong></td><td>0.646 → 0.655</td><td>14.0 h → 11.6 h（1.20×），目标 0.646</td></tr>
+      </tbody>
+    </table>
+    <p>
+      口径提示：摘要写「四个负载平均 1.21×」，正文 §5.2 与 §7 分列「多轮平均 1.26×、单轮平均 1.17×」，两者一致（box 复算 1.2146× / 1.2562× / 1.1731×）。达目标精度则是多轮平均 1.60×、单轮平均 1.18×。
+    </p>
+    <h3>组件消融：为什么多轮必须「过滤器 + 调度器」一起用</h3>
+    <ul>
+      <li><strong>Terminal-Bench（KV 缓存命中率）</strong>：完整 Tarot 46% → <strong>82%</strong>，goodput 1.28×，每生成 1 token 只需 prefill 1.8 token（基线 5.3），有用组完成延迟 −30%，retainee 请求中位排队 16.8 s → <strong>5.9 s</strong>。只用过滤器不用调度器：并发轨迹升到 345（基线 300）却把命中率砸到 <strong>34%</strong>，goodput 0.93×、速度 0.88×——<strong>提前放行的收益必须靠调度器保住前缀才能兑现</strong>。只用调度器：命中率 78%，但保留得晚、并发只有 283，goodput 1.08×，轨迹还长 9%，总时间 0.99× 基本没赚。</li>
+      <li><strong>单轮 DeepScaleR / Dolci</strong>：几乎全靠过滤器（单独 1.13× / 1.13×），有用 token 占比 54%→62%、60%→67%；调度器单独只有 0.97× / 1.03×，因为单轮轨迹没有前序轮次要缓存。早期丢弃让被弃组的 token 成本分别降 43% / 33%；Dolci 上保留后又废弃的组从 21% 降到 11%。</li>
+      <li><strong>提前保留的延迟收益</strong>：Tarot 保留的组里有 47% 在第 16 条探针完成前就放行（中位提前 144 s 启动余下轨迹），若一律等 16 条，中位延迟会高 27%、最高高 85%；SWE-smith 上对应 44% / 276 s / 19%。</li>
+    </ul>
+    <h3>在线学习 vs 离线预训练预测器</h3>
+    <p>
+      「阴影模式」（只记日志不丢弃）下，G = 64 的 Terminal-Bench 实验丢掉 82% 的无用组、误丢 13.5% 的有用组，且两条比例全程不漂移。用此前一次无过滤运行训好的离线预测器对比：前 20 步略快（5.8 vs 6.3 分钟/步），之后被在线预测器反超（7.3 vs 8.2 分钟/步），整轮 26.4 h vs <strong>23.9 h</strong>，最终精度 0.826 vs <strong>0.830</strong>。在线跟踪模型漂移比「拿历史数据训一个大预测器」更实用，也和本站 <a href="daily-2026-11-25-frontline-arc-rollout-control.html">ARC</a> / <a href="daily-2026-12-25-frontline-async-rl-node-balance.html">Async RL Done Right</a> 强调的闭环控制同源。
+    </p>
+
+    <h2>box 小验证（纯 Python 复算阈值、概率与表格）</h2>
+    <pre><code>G=128 useful band [0.1,0.8] -> pass count 13 .. 102
+early filter band [0.05,0.8] on K=16 probes -> 1 .. 12 successes
+Table1 AUC gains (features vs pass count): [(2, 0.70, 0.81, +0.11),
+                                           (4, 0.78, 0.87, +0.09),
+                                           (8, 0.90, 0.91, +0.01)]
+  P_2(s2=2, fhat=0.55, nk=4.0)  = 0.8274
+  P_2(s2=2, fhat=0.55, nk=12.0) = 0.9616
+  P_2(s2=2, fhat=0.55, nk=40.0) = 0.9985
+  P_2(s2=2, fhat=0.85, nk=12.0) = 0.2651
+  Terminal-Bench  steps 1.310x  time2acc 1.518x  time -23.6%
+  SWE-smith       steps 1.203x  time2acc 1.691x  time -16.9%
+  DeepScaleR      steps 1.139x  time2acc 1.149x  time -12.2%
+  Dolci           steps 1.207x  time2acc 1.207x  time -17.1%
+  4-workload arithmetic mean of step speedups = 1.2146x (abstract 1.21x)
+  2 multi-turn mean = 1.2562x, 2 single-turn mean = 1.1731x</code></pre>
+    <p>
+      读法：(1) <code>ceil(0.1×128)=13</code>、<code>floor(0.8×128)=102</code>，正好解释有用带；early filter 的 <code>[0.05,0.8]</code> 作用在 16 条探针上就是论文说的「1 到 12 条成功就保留」。(2) Beta-Binomial 口径下，<code>n_k</code> 越大（预测越可信）分布越集中：<code>f̂=0.55</code> 时 <code>P_2</code> 从 0.8274 升到 0.9985；而若模型高估 <code>f̂=0.85</code>，<code>P_2</code> 掉到 0.2651，体现不确定性惩罚。(3) 四个负载的加速比逐行与 Table 2 吻合，均值为 1.2146×，对应摘要的 1.21×。以上均为本文复算，非论文新增实验。
+    </p>
+
+    <h2>实践建议</h2>
+    <ul>
+      <li><strong>把「组是否有用」当成一等调度信号</strong>：现有 rollout 系统（<a href="https://arxiv.org/abs/2509.21009" target="_blank" rel="noopener">RollPacker, arXiv:2509.21009</a>、ThunderAgent 等）主要优化长尾和到达延迟，Tarot 证明「少生成无用组 + 让组内轮次连续」可以叠加在同一套异步 RL 栈上，与 <a href="daily-2026-12-28-frontline-crema.html">CREMA</a> 的算法侧稳定化是正交方向。</li>
+      <li><strong>多轮 agent 中过滤器与调度器耦合</strong>：提前放行会增加并发，若调度不保前缀，KV 命中率会从 46% 跌到 34%、比基线更慢。上线顺序应是先改调度（按组固定优先级、返回轮次亲和路由），再逐步前移过滤点。</li>
+      <li><strong>在线、轻量、可解释</strong>：树模型每 10 步 CPU 后台重拟合约 10 秒，不需要第二个策略大小的网络；相比 <a href="https://arxiv.org/abs/2510.01135" target="_blank" rel="noopener">PCL, arXiv:2510.01135</a> 这类生成前预测，Tarot 用运行中轨迹信息，覆盖首轮也无需历史 epoch。</li>
+      <li><strong>读数注意</strong>：阴影模式 13.5% 的有用组误丢率意味着这不是无损优化；此外所有对比基线是 early filter + FIFO，不是所有 RL 系统实现，且 Terminal-Bench / SWE-smith 的多轮结果仅各一次训练运行。</li>
+    </ul>
+
+    <h2>思考题</h2>
+    <details>
+      <summary>1. 为什么「最快 2 条通过数」会高估有用组的通过率，而 Tarot 的特征模型能把 k=2 的 AUC 从 0.70 提到 0.81？</summary>
+      <p>在 Terminal-Bench 这类多轮任务里，通过的轨迹更短（中位 4 轮 vs 失败 6 轮），所以先完成的探针天然偏向通过；论文实测前 2 条最快探针把有用组的通过率高估 12 个百分点。但轨迹里不止有「通过/失败」：第 0 轮命令执行无误的轨迹最终通过率 45%，解析错误只有 17%；后续轮次结果又与上一轮高度相关；轮数、token 数、工具输出大小都携带奖励相关信息。把已结束与运行中探针的这些统计量（均值/标准差/最大/P90）喂给决策树，就能部分校正「快 = 容易通过」的选择偏差，尤其在样本量最小的 k=2、4 时增益最大（+0.11/+0.09），到 k=8 时只剩 +0.01。</p>
+    </details>
+    <details>
+      <summary>2. 为什么 k &lt; K 时的丢弃判据 B_k &lt; C_K 是「保守」的，而 k ≥ K 时可以更激进？</summary>
+      <p>k &lt; K 时组还在探针阶段，丢弃最多只省下未完成的探针（C_K = t_K^avg − t）；误杀一个有用组却损失整组原本能提供的梯度信号，所以只有当预期收益 B_k 明确小于这点节省时才丢。k ≥ K 时所有 16 条探针已完成，继续保留要付出最慢 retainee 的代价 C_{G−K}，而这个代价通常是探针阶段剩余成本的很多倍；此时不丢的「沉默成本」才是大头，判据自然更果断，并且还可在 32、64 条轨迹完成时补做丢弃决策。代价估算用当前组探针延迟 t 按 t_{G−K}^avg / t_K^avg 缩放，而不是用固定的平均延迟，因为最慢探针与最慢 retainee 的秩相关 0.92，个人化缩放的中位误差只有 15%（固定均值假设误差 48%）。</p>
+    </details>
+    <details>
+      <summary>3. 只用预测过滤器在 Terminal-Bench 上为何反而变慢（0.88×），而单轮任务上调度器几乎无效？</summary>
+      <p>过滤器提前放行让并发轨迹数上升（300→345），多轮轨迹每一轮都要复用前几轮的 KV 前缀；FIFO 下不同组、不同轨迹的轮次交错，缓存互相驱逐，prompt 命中率从 46% 暴跌到 34%，prefill 成本吞掉了少生成无用组的收益（goodput 0.93×）。完整 Tarot 的调度器给同组所有轮次统一高优先级、返回轮次亲和路由，把命中率抬到 82%，每生成 1 token 只 prefill 1.8 token（基线 5.3），才把提前放行转成 1.28× goodput。单轮任务每个轨迹只有一次请求，没有「跨轮前缀」可保，所以调度器单独只有 0.97×/1.03×，收益完全来自过滤掉无用组。</p>
+    </details>
+    <details>
+      <summary>4. 「有用组越稀缺，单个有用组的收益 B_useful 越高」在公式里如何体现？为什么这让固定通过率区间失效？</summary>
+      <p>B_useful = t_G^avg · (n_total / n_useful)，即平均组耗时乘以总组数与有用组数之比，把「有用组稀缺性」折算成时间单位。模型变强后直接解出的题变多、落入 [0.1,0.8] 有用带的组变少（Terminal-Bench 上 steps 20–99 的 43% 降到末 100 步的 33%），寻找有用组的边际成本上升，B_useful 上升 28%；于是 16 探针处的丢弃阈值 P_k 自动从 0.35 降到 0.32，边界组也值得保留。固定的 early filter 区间 [0.05,0.8] 不含收益项，无法随这个漂移调整；在线重拟合的优势也体现在这里（前 20 步输给离线预测器，之后反超）。</p>
+    </details>
+    <details>
+      <summary>5. （开放题）Tarot 的「组级预测过滤」能否迁移到多轮推理/测试时 compute 分配？风险是什么？</summary>
+      <p>可以直接类比：把「一组的 G 条轨迹」换成「一次任务的 K 个候选解题路径」，用前几个未完成路径的轮数、工具结果、长度预测这次任务是否会产出有效解，提前终止无望分支或把算力让给更有希望的分支。风险有三：(1) 分布漂移——模型版本、任务难度、工具环境变化会让树模型失效，必须像 Tarot 一样在线重拟合并保留阴影模式监控误杀率；(2) 选择偏差——最快完成的路径偏向简单解，用它们判断困难任务可能系统性低估；(3) 训推目标不同——RL 训练只需「组内方差非零」，测试时却要「至少有一条正确」，有用带应改成不同判据，且误杀的代价从「少一次梯度」变成「这道用户题直接失败」，必须更保守。可以结合本站 <a href="daily-2026-11-27-frontline-splice-options.html">SPLICE</a> 在全失败组插短选项的做法，把「过滤」与「救援」组合起来。</p>
+    </details>
+
+    <h2>参考链接</h2>
+    <ul>
+      <li><a href="https://arxiv.org/abs/2612.41639" target="_blank" rel="noopener">arXiv:2612.41639 · Tarot: Optimizing RL Post-Training with Predictive Filter and Group-Utility-Aware Scheduler（Lim, Durg, Godfrey, Rossbach, Shah, Dathathri；UIUC / UT Austin / Microsoft / Microsoft Research）</a> · 实现框架：<a href="https://github.com/THUDM/slime" target="_blank" rel="noopener">THUDM/slime</a></li>
+      <li>相关：<a href="https://arxiv.org/abs/2402.03300" target="_blank" rel="noopener">GRPO / DeepSeekMath (2402.03300)</a> · <a href="https://arxiv.org/abs/2503.14476" target="_blank" rel="noopener">DAPO (2503.14476)</a> · <a href="https://arxiv.org/abs/2509.21009" target="_blank" rel="noopener">RollPacker (2509.21009)</a> · <a href="https://arxiv.org/abs/2510.01135" target="_blank" rel="noopener">PCL / Prompt Curriculum Learning (2510.01135)</a> · MAI-Thinking-1（Microsoft AI 技术报告，2026，无 arXiv 编号）</li>
+      <li>站内：
+        <a href="daily-2026-11-25-frontline-arc-rollout-control.html">ARC 组粒度闭环控制</a> ·
+        <a href="daily-2026-11-27-frontline-splice-options.html">SPLICE 全失败组插短选项</a> ·
+        <a href="daily-2026-12-25-frontline-async-rl-node-balance.html">Async RL Done Right</a> ·
+        <a href="daily-2026-12-28-frontline-crema.html">今日上一篇一线：CREMA</a> ·
+        <a href="daily-2026-12-07-frontline-grpo-critical-batch-size.html">GRPO 临界批大小</a> ·
+        <a href="daily-2026-12-21-frontline-perry-kv-restoration.html">Perry KV 恢复停顿</a> ·
+        <a href="daily-2026-09-16-algo-grpo.html">GRPO 算法笔记</a> ·
+        <a href="daily-2026-12-29-harness-engram-shared-memory.html">今日 Harness：Engram</a> ·
+        <a href="daily-2026-12-29-algo-sourcekv.html">今日算法：SourceKV</a></li>
+    </ul>
+  </article>
+
+  <footer>
+    <p>© 2026 Xuanbo Guo · Built with ♥ and hosted on GitHub Pages</p>
+  </footer>
+
+  <script src="../assets/main.js"></script>
+  <script src="../assets/glossary.js"></script>
+</body>
+</html>

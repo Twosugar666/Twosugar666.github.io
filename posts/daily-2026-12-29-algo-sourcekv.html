@@ -1,0 +1,203 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>学习笔记｜SourceKV：沿「头维度」共享 top-b 索引做 KV 检索——离线分段 DP 标定源头，128K 解码延迟比 FreeKV 低 17.7%、等价显存吞吐 1.90× · Xuanbo Guo</title>
+  <link rel="stylesheet" href="../assets/style.css" />
+</head>
+<body>
+  <nav class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="../index.html">Xuanbo&nbsp;Guo</a>
+      <div class="nav-links">
+        <a href="../index.html#blog">Blog</a>
+        <button id="theme-toggle" aria-label="切换主题">◐</button>
+      </div>
+    </div>
+  </nav>
+
+  <article class="post-body">
+    <a class="back-link" href="../index.html#blog">← 返回博客列表</a>
+    <h1>学习笔记｜SourceKV：沿「头维度」共享 top-b 索引做 KV 检索——离线分段 DP 标定源头，128K 解码延迟比 FreeKV 低 17.7%、等价显存吞吐 1.90×</h1>
+    <p class="post-meta">2026-12-29 · 收藏夹：算法 / Infra · 学习笔记<br />
+      来源：Chengwu Long、Weizhong Huang、Yue Zhang（厦门大学）、Zhipiao Liu、Xutao Weng、Yiwu Yao（华为技术有限公司）、Zhixiang Ren（灵琼 AI Lab / 上海智能逻辑科技，通讯）、Yan Zhang（厦门大学，通讯）· <em>SourceKV: Efficient KV Retrieval for Long-Context LLM Inference via Head-Level Index Sharing</em>（<a href="https://arxiv.org/abs/2612.41824" target="_blank" rel="noopener">arXiv:2612.41824</a>，cs.LG，v1 2026-12-25，AAAI 2027 录用）。
+      全部数字为论文自报（单卡 A800 80GB + Xeon Platinum 8358 / PCIe 4.0，FlashInfer + 自研 C++/CUDA kernel）；「box 小验证」为本文纯 Python 复算表格算术与玩具 NMSE 对比，非论文实测。
+      交叉：
+      <a href="daily-2026-09-01-kv-cache.html">KV Cache 基础</a>、
+      <a href="daily-2026-12-17-algo-spillkv.html">SpillKV 四层记忆</a>、
+      <a href="daily-2026-12-22-algo-embedkv.html">EmbedKV 变换编码</a>、
+      <a href="daily-2026-12-25-algo-linear-indexer.html">Linear Indexer 折叠检索</a>、
+      <a href="daily-2026-12-15-algo-treecode-attention.html">Treecode Attention</a>、
+      <a href="daily-2026-12-21-frontline-perry-kv-restoration.html">Perry KV 恢复停顿</a>、
+      <a href="daily-2026-12-29-frontline-tarot.html">今日一线：Tarot</a>、
+      <a href="daily-2026-12-29-harness-engram-shared-memory.html">今日 Harness：Engram</a>。</p>
+
+    <h2>背景与动机</h2>
+    <p>
+      <a href="https://arxiv.org/abs/1706.03762" target="_blank" rel="noopener">自回归解码</a>中 KV cache 随上下文线性增长，而解码受显存带宽约束。两类应对思路各有代价：<strong>KV eviction</strong>（<a href="https://arxiv.org/abs/2309.17453" target="_blank" rel="noopener">StreamingLLM</a>、<a href="https://arxiv.org/abs/2404.14469" target="_blank" rel="noopener">SnapKV</a>、<a href="daily-2026-12-22-algo-embedkv.html">EmbedKV</a> 等）永久丢弃 token，但被丢的 token 后续可能重新变重要；<strong>KV retrieval</strong>（<a href="https://arxiv.org/abs/2406.10774" target="_blank" rel="noopener">Quest</a>、ArkVale、FreeKV、<a href="daily-2026-12-17-algo-spillkv.html">SpillKV</a> 等）保留完整历史 cache，每步动态挑子集，避免永久信息损失。
+    </p>
+    <p>
+      KV retrieval 的理想做法是每个 KV 头都对全部历史位置打分、取自己的 token 级 top-<code>b</code> 索引，但打分成本 ∝ <code>上下文长度 × KV 头数</code>。现有方法几乎都沿<strong>token 维度</strong>降本：按页/块聚合再给页排序（Quest、ArkVale、ShadowKV），或用压缩表示与推测检索（InfiniGen、FreeKV）。问题是关键 token 往往稀疏且非连续，粗粒度代理会夹带无关 token 或漏掉关键 token，偏离每个头自己的 top-<code>b</code>。
+    </p>
+    <p>
+      SourceKV 开辟正交的一维：<strong>沿头维度降低全历史打分成本</strong>。作者发现多个 KV 头可以复用少数「源头」选出的 token 级索引，输出仍贴近各头用自己的 top-<code>b</code> 索引算出的稀疏注意力结果；<strong>索引共享，但 K/V 仍取目标头自己的</strong>。这和 <a href="daily-2026-12-25-algo-linear-indexer.html">Linear Indexer</a> 的代数折叠、<a href="daily-2026-12-15-algo-treecode-attention.html">Treecode Attention</a> 的树码近似是三条不同的稀疏/近似路线。
+    </p>
+
+    <h2>机制拆解</h2>
+    <h3>① 两个经验观察：可迁移，但必须逐头标定</h3>
+    <p>
+      定义目标头 <code>t</code> 用源头 <code>s</code> 的索引 <code>I_s</code> 与自己索引 <code>I_t</code> 算出的稀疏输出之间的归一化误差：
+    </p>
+    <pre><code>NMSE = || O_t(I_s) - O_t(I_t) ||_F^2 / || O_t(I_t) ||_F^2
+O_t(I) = softmax( Q_t K_{t,I}^T / sqrt(d_h) ) V_{t,I}
+I_s = TopB(a_s, b) ,  I_t = TopB(a_t, b)      # a_t 为 GQA 组内查询头注意力概率的均值</code></pre>
+    <p>
+      在 Llama-3.1-8B-Instruct + RULER <code>niah_single_1</code>、2048-token 预算下（只统计因果合法对 <code>ℓ_s ≤ ℓ_t, s ≠ t</code>）：<strong>每个目标层都至少有一个源层的层均 NMSE &lt; 1%</strong>；源层与目标层相隔 1–4 层时平均 NMSE <strong>1.03%</strong>，相隔超过 8 层升到 <strong>4.67%</strong>；逐头选最佳源头时平均 <strong>0.39%</strong>、最大 8.79%。
+    </p>
+    <p>
+      但「同 ID 路由」（只许用更早层同 KV-head ID 的源头）不成立：Table 1 中最大 NMSE 在 Llama-3.1-8B-Instruct 上高达 <strong>65.25%</strong>、Qwen3-8B 上 <strong>57.59%</strong>；逐头独立选源则降到 <strong>6.32%</strong> / <strong>11.82%</strong>。所以不能靠结构启发式，必须对每个目标头做输出级标定。
+    </p>
+
+    <h3>② 离线标定：min-max MSE 的分层分段动态规划</h3>
+    <p>
+      不用简单的「注意力质量缺口」<code>Δ_mass(t,s) = Σ_{j∈I_t} a_t[j] − Σ_{j∈I_s} a_t[j]</code>（忽略了 V 向量与选中集内的 softmax 重归一化），而是直接在校准集 <code>D_cal</code> 上量输出误差：
+    </p>
+    <pre><code>Delta(t, s) = E_{i ~ D_cal} MSE( O_t^{(i)}(I_s^{(i)}), O_t^{(i)}(I_t^{(i)}) )
+
+目标：min_{S, r}  max_t Delta(t, r(t))
+  s.t. |S| = K ; r(t) 只能指向层号 <= layer(t) 的源头
+      每层源头数 <= U ; 段 [l, e) 内源头集合 A 的段代价
+      Phi(l, e, A) = max_{t: l <= layer(t) < e} min_{h in A} Delta(t, (l, h))
+DP：D[e, k+|A|] = min( D[e, k+|A|], max{ D[l, k], Phi(l, e, A) } )</code></pre>
+    <p>
+      由于总体目标是各段代价的<strong>最大值</strong>，分段 DP 可以给出结构化配置下的最优 <code>Π</code>。校准只需一次：100 条由 RULER <code>niah_multikey_3</code> 模板生成、与所有评测数据不相交的 32K 样本，观测窗 <code>W = 32</code>、每层上限 <code>U = 2</code>、源头数 <code>K = L·H/16</code>（Llama-3.1-8B-Instruct 为 <code>32×8/16 = 16</code>）；学到的源头集和路由图在该预算下跨基准、跨请求复用不改。复杂度上 <code>C_enum = Σ_{ν=1..U} C(H,ν)</code>（L=32, H=8, U=2 时 36），预计算 <code>O(L² C_enum H²)</code>、DP <code>O(K L² C_enum)</code>，约 <strong>5.9×10⁵</strong> 次转移。
+    </p>
+
+    <h3>③ 解码时检索：源头打分，目标头复用索引并各自回取 KV</h3>
+    <ul>
+      <li>只有 <code>K</code> 个源头保留 GPU 常驻全量 keys，对全部历史位置打分并对组内查询头概率取均值，得 <code>I_{s,d} = TopB(a_{s,d}, b)</code>。</li>
+      <li>路由到该源头的每个目标头 <code>t</code> 直接复用 <code>I_{s,d}</code> 作为地址：<strong>保留</strong>已在 compact cache 中且属于 <code>I_{s,d} ∩ I_{s,d−1}</code> 的自身 KV，从 CPU cache <strong>回取</strong> <code>I_{s,d} \ I_{s,d−1}</code> 的新增自身 KV，然后跑注意力。</li>
+      <li>完整历史 KV 留在 CPU 侧，所以不像 eviction 那样永久丢失；目标头取的是<strong>自己的</strong> K/V，共享的只是「哪几个位置」。</li>
+    </ul>
+
+    <h2>实验与数字</h2>
+    <p>六个开源模型（Llama-3.1-8B-Instruct、Qwen3-8B、Qwen3.5-9B、Qwen3-30B-A3B、Phi-4-mini-instruct、Llama-3-8B-262K），覆盖 dense / MoE / 混合注意力；四个长上下文基准：<a href="https://arxiv.org/abs/2404.06654" target="_blank" rel="noopener">RULER</a>（32K）、LongBench-v2、Loong（Qwen3-32B 裁判）、<a href="https://arxiv.org/abs/2501.05414" target="_blank" rel="noopener">LongProc</a>（2K 输出子集）。两种协议：<strong>fixed-cache</strong>（compact cache 共 <code>b</code> 个 KV 位置，对比 Quest / FreeKV / ArkVale）与 <strong>prefill-only</strong>（prompt 平均 <code>b</code> 位置、生成 KV 全追加，对比 SnapKV / PyramidKV / AdaKV / ShadowKV / OmniKV）。</p>
+    <h3>主表：fixed-cache，预算 2048 token</h3>
+    <table>
+      <thead><tr><th>模型 · 基准</th><th>FullKV</th><th>Quest</th><th>FreeKV</th><th>ArkVale</th><th>SourceKV</th></tr></thead>
+      <tbody>
+        <tr><td>Llama-3.1-8B · RULER</td><td>85.75</td><td>78.66</td><td>75.86</td><td>81.58</td><td><strong>87.70</strong></td></tr>
+        <tr><td>Llama-3.1-8B · LongBench-v2</td><td>29.03</td><td>29.22</td><td>29.22</td><td>29.03</td><td><strong>29.82</strong></td></tr>
+        <tr><td>Llama-3.1-8B · Loong</td><td>31.34</td><td>26.26</td><td>26.99</td><td>29.09</td><td>30.50</td></tr>
+        <tr><td>Llama-3.1-8B · LongProc</td><td>19.64</td><td>12.49</td><td>14.28</td><td>17.96</td><td>18.11</td></tr>
+        <tr><td>Qwen3-8B · RULER</td><td>89.59</td><td>83.82</td><td>75.48</td><td>85.16</td><td>88.74</td></tr>
+        <tr><td>Qwen3-8B · LongBench-v2</td><td>33.60</td><td>31.81</td><td>31.81</td><td>32.80</td><td>32.80</td></tr>
+        <tr><td>Qwen3-8B · Loong</td><td>27.25</td><td>22.72</td><td>21.48</td><td>25.54</td><td>26.80</td></tr>
+        <tr><td>Qwen3-8B · LongProc</td><td>42.54</td><td>35.68</td><td>31.42</td><td>38.45</td><td><strong>40.24</strong></td></tr>
+      </tbody>
+    </table>
+    <p>
+      泛化到 Qwen3.5-9B / Qwen3-30B-A3B / Phi-4-mini-instruct 时（对最强基线 ArkVale）六组全不劣：RULER 93.40 vs 93.37、88.16 vs 84.13、80.24 vs 77.76；LongBench-v2 35.19 vs 34.59、32.80 vs 32.80、30.22 vs 29.82。更紧的 512 / 1024 预算下 Llama-3.1-8B 的 RULER 达 <strong>86.28 / 87.83</strong>（ArkVale 72.39 / 77.47，FullKV 85.75）。prefill-only 协议 2048 预算的 RULER：Llama-3.1-8B <strong>87.62</strong>、Qwen3-8B <strong>88.81</strong>（SnapKV 78.96 / 73.03，PyramidKV 74.20 / 62.62，AdaKV 79.78 / 73.43，ShadowKV 84.97 / 85.25）；对 OmniKV 也比赢（Llama-3-8B-262K RULER 82.79 vs 81.04、LongBench-v2 30.82 vs 22.07；Llama-3.1-8B 87.62 vs 82.58、30.02 vs 24.25）。
+    </p>
+    <h3>效率：延迟拆解与等价显存吞吐</h3>
+    <table>
+      <thead><tr><th>方法（128K 输入 + 512 输出）</th><th>Selection</th><th>KV recall</th><th>Other</th><th>Total（ms/token）</th></tr></thead>
+      <tbody>
+        <tr><td>ArkVale</td><td>14.87</td><td>274.89</td><td>18.32</td><td>308.08</td></tr>
+        <tr><td>FreeKV</td><td>9.12</td><td>11.55</td><td>24.59</td><td>45.26</td></tr>
+        <tr><td><strong>SourceKV</strong></td><td>9.24</td><td><strong>8.73</strong></td><td><strong>19.29</strong></td><td><strong>37.26（−17.7% vs FreeKV）</strong></td></tr>
+      </tbody>
+    </table>
+    <ul>
+      <li>ArkVale 的瓶颈是碎片化 CPU→GPU 回取（274.89 ms）；FreeKV 用混合内存布局 + 推测检索把回取压到 11.55 ms，但推测引入 GPU 资源竞争，抬高 Other 到 24.59 ms。SourceKV 把全历史打分集中在少数层的源头，<strong>不靠推测</strong>就达到与 FreeKV 相当的 selection（9.24 vs 9.12），并把选中 KV 直接 scatter 进 compact cache、省掉中间 staging buffer，回取再降到 8.73 ms。</li>
+      <li>端到端：32K 输入/512 输出与 600 输入/16K 输出两种长上下文下，相对 FreeKV 最高 <strong>1.11× / 1.13×</strong>，相对 ArkVale 发布实现 <strong>9.61× / 17.12×</strong>。</li>
+      <li>等价显存吞吐（以 FullKV batch=1 的 KV GPU 状态为上限）：32K/64K/128K 分别支持 batch <strong>10 / 16 / 21</strong>，聚合吞吐 <strong>1.78× / 1.88× / 1.90×</strong>（58.93→104.64、52.61→98.87、41.92→79.59 tokens/s）。</li>
+    </ul>
+    <h3>消融：为什么每一步都不可省</h3>
+    <table>
+      <thead><tr><th>消融变体（Llama-3.1-8B，RULER，b=2048）</th><th>RULER</th><th>相对默认 87.70</th></tr></thead>
+      <tbody>
+        <tr><td>Random Source（随机抽 K 个源头，3 seed 均值）</td><td>59.45</td><td><strong>−28.25</strong></td></tr>
+        <tr><td>Layer-Level Search（按整层选源，K/H = L/16 层）</td><td>77.46</td><td><strong>−10.24</strong></td></tr>
+        <tr><td>Unconstrained Greedy（无分段/层约束的贪心加头）</td><td>87.04</td><td>−0.66</td></tr>
+        <tr><td>Attention-Mass Gap（用式 4 代替输出 MSE 标定）</td><td>86.34</td><td>−1.36</td></tr>
+      </tbody>
+    </table>
+    <p>
+      最值得注意的是「随机选源掉 28.25 分」与「退到层级粒度掉 10.24 分」：<strong>index sharing 本身不是免费午餐，源头的标定质量与头级粒度才是核心</strong>；而分段 DP 比更自由的贪心还高 0.66 分，输出级 MSE 比注意力质量缺口高 1.36 分，说明结构化约束和输出级目标都在实打实起作用。源头数量消融显示 RULER <code>niah_multikey_3</code> 在 <code>K=4</code> 时就接近 FullKV，而 LongBench-v2 全程稳定，故论文统一取 <code>K=L·H/16</code> 以与 Quest / ArkVale / FreeKV 的默认 32-token page 检索状态显存对齐。
+    </p>
+
+    <h2>box 小验证（纯 Python 复算标定规模、延迟与玩具 NMSE）</h2>
+    <pre><code>C_enum(L=32,H=8,U=2) = C(8,1)+C(8,2) = 8+28 = 36  (paper 36)
+K = L*H/16 = 32*8/16 = 16  (paper 16)
+FreeKV sum: 9.12 + 11.55 + 24.59 = 45.26 ; SourceKV sum: 9.24 + 8.73 + 19.29 = 37.26
+decode latency reduction: 17.68% (paper 17.7%)
+  component deltas vs FreeKV: selection +0.12, recall -2.82, other -5.30 ms/token
+  32K: 104.64/58.93 = 1.776x (1.78x) ; 64K: 98.87/52.61 = 1.879x (1.88x)
+  128K: 79.59/41.92 = 1.899x (1.90x)
+ablation drops from 87.70: Random 28.25, Layer-Level 10.24,
+                           Unconstrained Greedy 0.66, Attention-Mass Gap 1.36
+toy (N=64, b=8, page=16, d=4, source/target keys corr 0.95):
+  top-b overlap with target's own top-b: shared source 7/8 vs page proxy 2/8
+  NMSE: page-level proxy 2.7347 vs head-level shared source 1.0629</code></pre>
+    <p>
+      读法：(1) 延迟拆解三列逐项求和与降幅（17.68% ≈ 17.7%）完全对上论文 Table；收益主要来自 KV recall −2.82 与 Other −5.30，而非选择阶段（+0.12），印证「不靠推测检索、靠直接 scatter」的工程价值。(2) 等价显存吞吐三档比值逐位吻合。(3) 玩具NMSE 仅用于直观展示机制：构造源头与目标头高相关 key、共享查询向量时，源头选出的 8 个位置与目标头自身 top-8 重合 7 个，而页级代理只重合 2 个，输出 NMSE 也显著更低；参数与数值均为本文合成，<strong>不可与论文表 1 / 图 3 的真实 NMSE 直接比较</strong>。
+    </p>
+
+    <h2>实践建议</h2>
+    <ul>
+      <li><strong>先算清楚瓶颈在 token 还是 head</strong>：当每头各自扫描全历史的 selection/recall 成本占主导时，头级索引共享是和页级/分块/推测检索正交的一刀；若瓶颈纯粹是 CPU→GPU 带宽，SourceKV 的「直接 scatter 进 compact cache」与 <a href="daily-2026-12-21-frontline-perry-kv-restoration.html">Perry</a> 的 DMA-bypass / stage-then-scatter 可以组合。</li>
+      <li><strong>校准必须离线做一次、且输出级度量</strong>：100 条与评测不相交的 32K 样本即可标定出跨基准复用的源头集和路由图；别用注意力质量缺口近似输出误差（消融 −1.36），更别随机指定源头（−28.25）或退化成层级选择（−10.24）。</li>
+      <li><strong>保留完整 CPU 侧历史 cache</strong>：这是 retrieval 区别于 eviction 的根本，避免关键 token 永久丢失，也是 SourceKV 在 512/1024 紧预算下仍接近甚至略超 FullKV 的原因。</li>
+      <li><strong>与本站其他 KV 工作对照</strong>：<a href="daily-2026-12-17-algo-spillkv.html">SpillKV</a> 做四层记忆与非连续 RoPE 重索引，<a href="daily-2026-12-22-algo-embedkv.html">EmbedKV</a> 做跨层 KLT + DCT 变换编码，<a href="daily-2026-12-25-algo-linear-indexer.html">Linear Indexer</a> 做 64 头精确折叠，SourceKV 则是<strong>decode-time 头级索引路由</strong>，四者优化的是同一条 KV 带宽链路上的不同环节。</li>
+      <li><strong>读数注意</strong>：单卡 A800 上的结果；校准预算与评测预算绑定（换预算需重新标定）；源头需 GPU 常驻全量 keys，属于用少量常驻显存换全历史扫描次数；吞吐倍数是在「与 FullKV batch=1 等 KV 显存」口径下的聚合吞吐，不是单请求延迟加速。</li>
+    </ul>
+
+    <h2>思考题</h2>
+    <details>
+      <summary>1. SourceKV 与 Quest / ArkVale 这类页级检索的本质差别是什么？为什么页级代理在长上下文里会偏离目标头的 top-b？</summary>
+      <p>Quest / ArkVale 沿<strong>token 维度</strong>降本：把连续 token 打成页/块，用页摘要一次给整页排序，从而把每头每步的打分从 O(N) 降到 O(N/page)。但关键 token 在长上下文里常常稀疏且不连续，页摘要会把无关 token 一起带进候选集，或因为页内其他 token 分数低而漏掉关键位置，结果偏离每个头自己的 token 级 top-b 索引。SourceKV 沿<strong>头维度</strong>降本：索引仍是 token 级 top-b，只是由少数离线标定的源头代算，目标头复用「位置集合」但用自己的 Q/K/V 做注意力。本文玩具实验中源头索引与自身 top-8 重合 7/8、页代理仅 2/8，展示的就是这个粒度差；论文真实数据上，头级共享的最大输出近似误差也全程低于页/块级代理。</p>
+    </details>
+    <details>
+      <summary>2. 为什么「同 KV-head ID 路由」的最大 NMSE 高达 65.25%，而逐头标定的路由只有 6.32%？</summary>
+      <p>GQA 下同一 head ID 在不同层并不保证承担相同的检索功能：不同层、不同头关注的位置分布与 V 投影差异很大，层数越远差异越大（1–4 层平均 NMSE 1.03%，超过 8 层升到 4.67%）。同 ID 路由把候选硬限制在早期层同号头，一旦该头与目标头关注点错开，选中集几乎不重合，输出误差就会爆掉；而且它只能逐 step 挑最低 MSE，没有源头集合的全局优化。逐头标定则允许任意因果合法的源头（含跨层、跨 ID），用校准集上的输出级 MSE 矩阵 + 分段 DP 在「K 个源头、最大误差最小」的目标下统一选源与分配路由，因此最坏头误差从 65.25% 压到 6.32%。</p>
+    </details>
+    <details>
+      <summary>3. 消融里「随机源头」掉 28.25 分、「层级搜索」掉 10.24 分，但「无约束贪心」仅差 0.66 分。如何解释这三个量级？</summary>
+      <p>随机源头说明共享索引的前提是<strong>源头与目标头高度相关</strong>，随机挑源等于把位置集合交给无关头决定，top-b 重合度崩塌，是最致命的失败模式；层级搜索虽然用整层所有 H 个头覆盖了更多候选，但强制「一层全选或全不选」，浪费了 K 个源头预算在不必要的头上，损失了头级精细路由的能力（10.24 分）；无约束贪心与分段 DP 的搜索空间更大却只差 0.66 分，说明在「最小化最大 MSE」目标下，按层分段的结构化约束几乎没有额外牺牲，反而带来可优化的 DP 与更可控的源头显存分布。三者共同表明：粒度与源头质量，比搜索空间的自由度更重要。</p>
+    </details>
+    <details>
+      <summary>4. 为什么 SourceKV 的 selection 延迟几乎与 FreeKV 持平（9.24 vs 9.12 ms），却总延迟低 17.7%？</summary>
+      <p>延迟表拆解得很清楚：SourceKV 的收益不在打分（selection +0.12 ms），而在 KV recall（11.55→8.73，−2.82 ms）和 Other（24.59→19.29，−5.30 ms）。FreeKV 靠推测检索把 selection 和 recall 与上一阶段计算重叠，但推测会占用 GPU 资源、引起流水线竞争，Other 阶段被抬高；SourceKV 把全历史打分集中到少数层源头、减少 kernel-launch 开销，无需推测就能匹配 selection 延迟，并且把选中的 KV 直接 scatter 进 compact GPU cache、省去中间 staging buffer，同时降低 recall 与流水线干扰。换句话说，这是「少启动 kernel + 少一次内存搬运」的系统收益，而不是「打分算得更快」。</p>
+    </details>
+    <details>
+      <summary>5. （开放题）如果把 SourceKV 的「头级索引共享」迁移到 prefill 阶段的稀疏注意力（如 NSA / DSA 的 indexer），会遇到什么新问题？</summary>
+      <p>prefill 的查询维度是整段 prompt 而不是单个 decode query，源头的 top-b 索引随 query 位置剧烈变化，无法像 decode 那样「一个位置集合管所有目标头」；而且 causal mask 使得每个 query 只看前缀，校准时的观测窗设计（论文式 9 对历史位置按可 attend 的 observation queries 取平均）要改成二维 (query, key) 索引矩阵，MSE 矩阵与 DP 段代价的规模都会膨胀。另一个差异是 prefill 通常是计算密集而非带宽密集，省 head 维度打分未必是主瓶颈，反而可能引入跨层索引对齐与 RoPE/位置编码一致性问题；可借鉴的只有「按输出级误差标定共享代理、而不是按注意力质量缺口拍脑袋」这条方法论，可与本站 <a href="daily-2026-12-02-algo-nsa.html">NSA</a> / <a href="daily-2026-12-25-algo-linear-indexer.html">Linear Indexer</a> 的精确折叠思想结合。</p>
+    </details>
+
+    <h2>参考链接</h2>
+    <ul>
+      <li><a href="https://arxiv.org/abs/2612.41824" target="_blank" rel="noopener">arXiv:2612.41824 · SourceKV: Efficient KV Retrieval for Long-Context LLM Inference via Head-Level Index Sharing（Long, Huang, Zhang, Liu, Weng, Yao, Ren, Zhang；厦门大学 / 华为 / 灵琼 AI Lab；AAAI 2027）</a></li>
+      <li>相关：<a href="https://arxiv.org/abs/1706.03762" target="_blank" rel="noopener">Attention Is All You Need (1706.03762)</a> · <a href="https://arxiv.org/abs/2305.13245" target="_blank" rel="noopener">GQA (2305.13245)</a> · <a href="https://arxiv.org/abs/2309.17453" target="_blank" rel="noopener">StreamingLLM (2309.17453)</a> · <a href="https://arxiv.org/abs/2404.14469" target="_blank" rel="noopener">SnapKV (2404.14469)</a> · <a href="https://arxiv.org/abs/2406.10774" target="_blank" rel="noopener">Quest (2406.10774)</a> · <a href="https://arxiv.org/abs/2406.02069" target="_blank" rel="noopener">PyramidKV (2406.02069)</a> · <a href="https://arxiv.org/abs/2404.06654" target="_blank" rel="noopener">RULER (2404.06654)</a> · <a href="https://arxiv.org/abs/2501.05414" target="_blank" rel="noopener">LongProc (2501.05414)</a> · <a href="https://arxiv.org/abs/2603.12201" target="_blank" rel="noopener">IndexCache (2603.12201)</a> · <a href="https://arxiv.org/abs/2505.09388" target="_blank" rel="noopener">Qwen3 (2505.09388)</a> · <a href="https://arxiv.org/abs/2407.21783" target="_blank" rel="noopener">Llama 3 Herd (2407.21783)</a> · ArkVale / FreeKV / AdaKV / ShadowKV / OmniKV（见论文参考文献，正文未给统一 arXiv 编号故不挂链）</li>
+      <li>站内：
+        <a href="daily-2026-09-01-kv-cache.html">KV Cache 基础</a> ·
+        <a href="daily-2026-12-17-algo-spillkv.html">SpillKV</a> ·
+        <a href="daily-2026-12-22-algo-embedkv.html">EmbedKV</a> ·
+        <a href="daily-2026-12-25-algo-linear-indexer.html">Linear Indexer</a> ·
+        <a href="daily-2026-12-02-algo-nsa.html">NSA</a> ·
+        <a href="daily-2026-12-15-algo-treecode-attention.html">Treecode Attention</a> ·
+        <a href="daily-2026-12-21-frontline-perry-kv-restoration.html">Perry KV 恢复停顿</a> ·
+        <a href="daily-2026-12-29-frontline-tarot.html">今日一线：Tarot</a> ·
+        <a href="daily-2026-12-29-harness-engram-shared-memory.html">今日 Harness：Engram</a></li>
+    </ul>
+  </article>
+
+  <footer>
+    <p>© 2026 Xuanbo Guo · Built with ♥ and hosted on GitHub Pages</p>
+  </footer>
+
+  <script src="../assets/main.js"></script>
+  <script src="../assets/glossary.js"></script>
+</body>
+</html>
