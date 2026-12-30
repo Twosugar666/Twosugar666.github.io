@@ -1,0 +1,191 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>一线追踪｜Deleted Rare Successes：稳定性裁剪删掉的正是「稀有成功」——Agentic RL 不开裁剪已丢 2.3 分长尾知识，再丢 2.0 分；Tail-Aware Masking 保住稀有成功，把损失砍掉 68% 且任务分不降 · Xuanbo Guo</title>
+  <link rel="stylesheet" href="../assets/style.css" />
+</head>
+<body>
+  <nav class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="../index.html">Xuanbo&nbsp;Guo</a>
+      <div class="nav-links">
+        <a href="../index.html#blog">Blog</a>
+        <button id="theme-toggle" aria-label="切换主题">◐</button>
+      </div>
+    </div>
+  </nav>
+
+  <article class="post-body">
+    <a class="back-link" href="../index.html#blog">← 返回博客列表</a>
+    <h1>一线追踪｜Deleted Rare Successes：稳定性裁剪删掉的正是「稀有成功」——Agentic RL 不开裁剪已丢 2.3 分长尾知识，再丢 2.0 分；Tail-Aware Masking 保住稀有成功，把损失砍掉 68% 且任务分不降</h1>
+    <p class="post-meta">2026-12-30 · 收藏夹：RL / Agent · 一线追踪<br />
+      一手来源：Chuanqi Gao、Liang Li、Yelei Xiao、Sijun Liu、Can Guo（通讯作者）（中南大学 Central South University）· <em>Deleted Rare Successes: Importance-Ratio Masking and Knowledge Collapse in Agentic RL</em>（<a href="https://arxiv.org/abs/2612.45716" target="_blank" rel="noopener">arXiv:2612.45716</a>，v1 2026-12-29，cs.CL）。
+      论文数字按原文；「box 小实验」一节为本文在 box 上写的公式/表格复算，非论文新增实验。
+      交叉：
+      <a href="daily-2026-09-16-algo-grpo.html">GRPO</a>、
+      <a href="daily-2026-08-28-algo-ppo.html">PPO</a>、
+      <a href="daily-2026-12-28-frontline-crema.html">CREMA</a>、
+      <a href="daily-2026-12-29-frontline-tarot.html">Tarot</a>、
+      <a href="daily-2026-10-12-harness-agent-forgetting.html">Agent 遗忘</a>。</p>
+
+    <h2>背景与动机</h2>
+    <p>
+      Agentic RL 在真实环境里训练：模型调用搜索、跑代码、看工具返回，最后按答案拿奖励。因为训练接触的是真实数据而非自产文本，常见直觉是它不会像纯自举训练那样发生模型塌缩（model collapse）。这篇 12-29 的新稿直接反驳了这个直觉：<strong>真实环境只「打分」，从不「示范」</strong>——工具输出在损失里被 mask 掉，被强化的只有模型自己写出的答案。于是模型原本低置信度的长尾事实，只能靠「组内 8 条里碰巧对的那 1 条」得到正向推力，作者称之为<strong>稀有成功（rare success）</strong>。
+    </p>
+    <p>
+      更糟的是工程稳定性惯例。推理引擎与训练器概率不一致、异步 rollout 陈旧、每批做多次更新（<code>U&gt;1</code>），都会让重要性比 ρ 偏离 1；主流框架（作者 2026-12-08~17 查了 8 个开源框架）默认开启或一键开启<strong>重要性比裁剪 / 掩码</strong>：越窗 token 直接把梯度置零（PPO clipping、IcePop 等）。但这 122 篇 agentic RL 论文里只有 6 篇报告了 mismatch 修正，而所有稳定性规则此前只按「稳不稳、任务分高不高」评估，没人做过<strong>闭卷审计</strong>：训练后，模型对「本来就知道、训练里从没出现过」的事实还记得多少？
+    </p>
+
+    <h2>机制拆解</h2>
+    <h3>① 闭卷审计与锐化指数 β</h3>
+    <p>
+      做法很干净：先用基座模型对 PopQA、EntityQuestions 的每题无工具采样 64 次，只保留显著高于随机猜对、且训练数据里没有的事实，得到 <code>K₀</code>（每个模型 3,193–4,637 条），按维基百科月浏览量分 5 档，最冷的一档是 tail bin。训练前后各用新种子采样 64 次，比较 tail bin 的 <code>pass@16</code>。再用一个标量刻画答案分布向众数收缩的程度：
+    </p>
+    <pre><code>L(x) = log π(c | x) − log π(c′ | x)       c: 正确答案，c′: 基座最常答错的答案
+若 π ∝ π₀^β，则 L_RL = β · L₀ + b
+β = 1 表示偏好等比例放大；β &gt; 1 表示「本就领先的答案被进一步拉大、其余被压低」
+同时统计 Wrong-Answer Concentration：错答中 Top-10 实体占比（%）</code></pre>
+    <p>
+      关键对照：训练中检索到的 518 条 <code>K₀</code> 事实，与等热度、等先验准确率的未检索事实相比，<code>Δ log p</code> 只差 0.005（p=0.21）——环境把答案「读」出来了，但模型并没有「学」进去。
+    </p>
+
+    <h3>② 命题 1：裁剪天然只落在低概率 token 上</h3>
+    <p>
+      设重要性比 ρ = p / q，p、q 分别为分子/分母概率且都 ≤ 1，越出窗口 <code>[a, b]</code> 就删梯度：
+    </p>
+    <pre><code>ρ &gt; b  ⟹  q = p/ρ &lt; p/b ≤ 1/b
+ρ &lt; a  ⟹  p = ρq &lt; aq ≤ a
+PPO ε=0.2（b=1.2）⟹ 只能删 q &lt; 0.833 的 token
+IcePop（b=5）      ⟹ 只能删 q &lt; 0.2 的 token
+Lemma A.1：同样 logit 扰动下 |log ρ_z| ≤ 2 ε̄ (1−π_z)，低概率 token 更容易越窗</code></pre>
+    <p>
+      这个界不依赖 ρ 为何偏离，因此无论 mismatch、陈旧还是多次更新，<strong>上界裁剪总有概率天花板</strong>；难题上低概率答案的正确 token 恰好更容易被判定为「越窗」而丢掉。
+    </p>
+
+    <h3>③ 命题 2：删「稀有成功」锐化分布，删「高置信成功」反而扁平化</h3>
+    <p>
+      令 <code>vⱼ = log πⱼ + H</code>（H 为当前位置熵），<code>vⱼ &lt; 0</code> 即比平均更「出乎意料」。按一阶熵动力学，删掉 token j 对熵变化 ΔH 的影响是：
+    </p>
+    <pre><code>δⱼ = η πⱼ Aⱼ [ πⱼ vⱼ − Cov_π(π, log π) ]
+其中 Cov_π(π, log π) = Σₖ πₖ² vₖ ≥ 0
+稀有成功：Aⱼ &gt; 0, vⱼ &lt; 0 ⟹ 括号内 &lt; 0 ⟹ δⱼ &lt; 0 ⟹ 删掉它使熵掉得更快（锐化）
+高置信成功：vⱼ ≥ 0 ⟹ 删掉它通常使分布扁平化
+低概率失败（A&lt;0, v&lt;0）方向相反：删掉它反而是「保留负梯度」才压向众数</code></pre>
+    <p>
+      除了方向，权重差距也很悬殊。单 token 答案上一次成功对自己的推力是 <code>A(1−π)</code>；按 <code>σ(p)=√(p(1−p))</code>，组内 1/8 正确时单个成功贡献相对 7/8 正确时大 <strong>49 倍</strong>（<code>g(1/8)/g(7/8) = (7/8)²/(1/8)² = 49</code>）。难题上冷门正确答案的唯一 upward push 就来自这条稀有成功。
+    </p>
+
+    <h3>④ 命题 3：共享参数把伤害扩散到「没训过」的相似问题</h3>
+    <pre><code>Δz(x) = η Σₜ cₜ Θ(x, xₜ) fₜ,   Θ(x,x′) = ∇θz(x) ∇θz(x′)ᵀ,   fₜ = Aₜ(eₜ − πₜ)
+cₜ ∈ {0（删）, min(ρₜ, w_max)（封顶）}，不参与求导</code></pre>
+    <p>
+      问题 x 不需要出现在训练集里，只要与训练问题梯度重叠 <code>Θ &gt; 0</code>，就会跟着同一股总推力漂移。删掉一条稀有成功，等于从总推力里撤掉 <code>cⱼ Aⱼ (1−πⱼ(yⱼ) + πⱼ(y)) &gt; 0</code> 那一份「抬冷门答案」的力；而高概率答案的推力没被上界裁掉（命题 1），于是相似、未见过的冷门事实也一起向热门答案靠拢。作者的真实训练日志佐证：Qwen3-4B 在 4,944 条 PopQA 上闭卷 GRPO，前 80 步「Robert Zemeckis」几乎只在导演题上被奖赏，81–100 步新抽的制作人 / 编剧题里它已分别成为 52% / 31% 的多数答案，而在作者、作曲、父母关系题上始终为 0；977 条未见 known facts 的准确率变化与该关系训练推力（正确答案减去竞争答案）的 Spearman 相关为 0.34（95% CI [0.28, 0.40]），其他关系只有 −0.03。
+    </p>
+
+    <h2>实验与数字</h2>
+    <p>
+      主实验：Qwen2.5-3B-Instruct，GRPO（G=8，200 步），搜索 agent 在 NQ + HotpotQA 上检索 2018 Wikipedia，代码 agent 在 MATH 3–5 级上配多轮 Python 沙箱，<code>U=2, s=0</code>，越窗 token 封顶 <code>w_max=2</code>。R 是不裁剪、<code>U=1</code> 的参考；S 是标准「全删」；C 是「全封顶不删」；M 系列只保成功；TAM 是本文方法。
+    </p>
+    <table>
+      <thead><tr><th>规则</th><th>越窗保留策略</th><th>搜索 EM ↑</th><th>β−1 ↓</th><th>tail Δp@16 ↑</th><th>错答 Top-10 集中度 ↓</th><th>代码 Acc ↑</th><th>代码 tail Δp@16 ↑</th></tr></thead>
+      <tbody>
+        <tr><td>R（参考，U=1）</td><td>不删</td><td>41.4</td><td>0.061</td><td>−2.3</td><td>35.5</td><td>59.0</td><td>−2.2</td></tr>
+        <tr><td>S（全删）</td><td>无</td><td>43.7</td><td>0.177</td><td>−5.7</td><td>40.6</td><td>60.6</td><td>−4.5</td></tr>
+        <tr><td>DAPO</td><td>上界 1.28（删得更少）</td><td>44.3</td><td>0.149</td><td>−4.7</td><td>39.2</td><td>–</td><td>–</td></tr>
+        <tr><td>KL-Cov</td><td>裁剪点全删 + 惩罚</td><td>43.3</td><td>0.141</td><td>−5.0</td><td>38.4</td><td>–</td><td>–</td></tr>
+        <tr><td>STEER</td><td>不删 + 熵加权</td><td>43.3</td><td>0.126</td><td>−4.4</td><td>38.1</td><td>–</td><td>–</td></tr>
+        <tr><td>OPSM</td><td>成功序列、mismatch mask</td><td>42.5</td><td>0.118</td><td>−4.6</td><td>37.8</td><td>–</td><td>–</td></tr>
+        <tr><td>DPPO</td><td>裁剪点且两概率 &lt; 0.2 才删</td><td>43.2</td><td>0.094</td><td>−3.3</td><td>37.1</td><td>–</td><td>–</td></tr>
+        <tr><td>M-confident</td><td>只保高置信成功</td><td>43.4</td><td>0.163</td><td>−5.2</td><td>40.4</td><td>–</td><td>–</td></tr>
+        <tr><td>M-rare</td><td>只保稀有成功</td><td>43.6</td><td>0.072</td><td>−2.4</td><td>36.1</td><td>–</td><td>–</td></tr>
+        <tr><td>M</td><td>保全部成功</td><td>43.3</td><td>0.058</td><td>−1.9</td><td>35.8</td><td>60.1</td><td>−1.3</td></tr>
+        <tr><td><strong>TAM</strong></td><td>稀有成功 + 高概率失败</td><td><strong>43.7</strong></td><td><strong>0.045</strong></td><td><strong>−1.8</strong></td><td><strong>34.5</strong></td><td>59.6</td><td>−1.6</td></tr>
+        <tr><td>C（全封顶）</td><td>全保留并封顶</td><td>43.2</td><td>0.095</td><td>−3.6</td><td>37.0</td><td>60.0</td><td>−2.5</td></tr>
+      </tbody>
+    </table>
+    <p>
+      （按论文 Table 1；搜索 agent 3 seeds，DPPO / KL-Cov / STEER 2 seeds，代码 agent 2 seeds。EM：带搜索任务分；Acc：MATH-500。β−1 越小、tail Δp@16 越接近 0、集中度越低越好。）
+    </p>
+    <ul>
+      <li><strong>不带裁剪也会丢</strong>：R 的 β=1.061（95% CI [1.051, 1.070]），tail bin 掉 2.3 分；代码 agent 对应 −2.2 分。在 S 中，本就众数正确的答案有 85% 上升，其余只有 26%，最热门档只掉 0.8 分——是向众数收缩，而不是均匀遗忘。</li>
+      <li><strong>裁剪再补一刀</strong>：S 相对 C（同 <code>U=2</code>）多掉 2.0 分、<code>Δβ=0.082</code>；删除率每高 1 个百分点，S 与 C 的差距扩大 1.5 分（R²=0.76）。任务分完全看不出来：S 的搜索 EM 比 C 还高 0.5，却把错答 Top-10 实体占比从 32.5% 推到 40.6%。</li>
+      <li><strong>删的是哪些 token</strong>：S 删掉的 token 中 57.1% 来自成功轨迹；难题（8 条里 ≤3 条对）升至 66.8%，简单题只有 31.9%。旧概率 ≥0.1 的 token 只占删除的 27%，而概率 &lt;0.01 的成功 token 有 30.5% 被删；实体与数字占被删 token 的 41.5%，却只占全部 token 的 9.8%。</li>
+      <li><strong>因果拆分</strong>：等删除数的符号检验里，只删失败（T−）相对 C 仅 −0.4 分（95% CI 含 0），只删成功（T+）为 −4.8 分，两者都删（S）为 −2.0；tail 损失与「删掉的成功数」相关 r=0.93，与总删除数 r=−0.06。把 M 拆成 M-rare / M-confident：β−1 从 S 的 0.177 分别降到 0.072 / 0.163，tail 损失 −2.4 / −5.2，接近 M 的 0.058 / −1.9 与 S 的 0.177 / −5.7——<strong>稀有成功贡献了 M 全部收益的 88%（tail 口径 87%）</strong>，单 token 效率约为高置信成功的 3 倍（等 token 数小模型对照为 6.3 倍，95% CI [5.1, 8.6]）。</li>
+      <li><strong>TAM 规则</strong>：若 <code>Aₜ · (log π_old + H_old) &lt; 0</code>（稀有成功、高概率失败），出窗时只封顶权重 <code>min(ρ, w_max)</code> 保梯度；否则沿用原栈裁剪。不需要新超参（框架本就算熵），四种设置下比全删少丢 50%–68% 的 tail 知识，任务分与 S 相差 ≤1.0；对照 DPPO 42%、OPSM 19%、KL-Cov 11%、STEER 23%、C 36%。等 KL 距离（相对基座）时，搜索 agent 的 tail bin 在 S / C 都掉 3.0 分，M / M-rare / TAM 只掉 1.3 / 1.6 / 1.2，说明不只是「离基座更近」的功劳。</li>
+    </ul>
+
+    <h3>box 小实验：阈值律、符号判据与 Table 1 算术复算</h3>
+    <pre><code># 纯 Python，无 numpy；脚本 /tmp/box_20261230.py
+Prop.1 threshold: PPO eps=0.2 -&gt; b=1.2, q&lt;1/b = 0.8333
+Prop.1 threshold: IcePop mu&lt;0.2 -&gt; b=5, q&lt;1/b = 0.2
+40 答案 Zipf(pi ~ k^-1.25) 下 Prop.2 的括号 pi_k*v_k - Cov_pi(pi,log pi):
+  k= 1 pi=0.33228 v=+1.5445 bracket=+0.336776
+  k= 4 pi=0.05874 v=-0.1884 bracket=-0.187481
+  k=10 pi=0.01869 v=-1.3338 bracket=-0.201336
+  k=20 pi=0.00786 v=-2.2002 bracket=-0.193700
+  k=40 pi=0.00330 v=-3.0666 bracket=-0.186544
+g(1/8)= 2.315  g(7/8)= 0.0472  ratio= 49.0
+Table 1 tail-bin 相对 S(-5.7) 的损失削减:
+  DAPO 17.5% | KL-Cov 12.3% | STEER 22.8% | OPSM 19.3% | DPPO 42.1%
+  M-confident 8.8% | M-rare 57.9% | M 66.7% | TAM 68.4% | C 36.8%
+M-rare 占 M 收益: beta-1 口径 88.2%，tail 口径 86.8%</code></pre>
+    <p>
+      读法：(1) Zipf 分布里只有最头部 token 的括号为正，其余 39 个全为负，所以「稀有成功 A&gt;0」几乎一律落在「删掉会锐化」的区域；(2) <code>g(1/8)/g(7/8)=49.0</code> 与论文 Appendix A.3 精确吻合，解释了为什么难题的长尾知识系于一条稀有成功；(3) Table 1 各规则削减比例与正文所述 68% / 66% / 58% / 42% / 36% / 23% / 19% 逐项对齐，KL-Cov 本文按 −5.0 算出 12.3%，与正文 11% 的微小差来自正文所用的多行/多种子汇总口径，此处按 Table 1 单列数字如实报出。以上均为本文复算，非论文新增实验。
+    </p>
+
+    <h2>实践建议</h2>
+    <ul>
+      <li><strong>把「删了什么」变成一等监控指标</strong>：除删除率外，报告被删 token 中成功轨迹占比、按旧概率分桶的删除分布，以及闭卷审计（按热度分箱的 <code>pass@k</code> 与 β）。任务分涨 10.3 点完全可能掩盖 tail bin 再掉 2.0 点，见本站 <a href="daily-2026-12-28-frontline-crema.html">CREMA</a> 同样强调「稳态 ≠ 没损伤」。</li>
+      <li><strong>稳定性规则不要只按方差选</strong>：与 <a href="daily-2026-12-29-frontline-tarot.html">Tarot</a> 的「有用组预测过滤」相比，这里讨论的是 token 级梯度去留；两者一个省算力、一个保知识，可以叠加，但都要求在线监控误伤率。</li>
+      <li><strong>优先试 TAM，至少试 M</strong>：TAM 只需 <code>π_old</code> 与 <code>H_old</code>，标准 GRPO 栈本来就算；不再追求「越窗即清零」，而是对稀有成功与高概率失败封顶。注意作者也说明 TAM 与更简单的 M（只看 A 的符号）在四设置下无显著差异，小模型上 M 还略好，不必迷信判据复杂度。</li>
+      <li><strong>读数边界</strong>：闭卷审计只覆盖事实性知识，β 只比较正确与基座最常错的那一对答案；模型规模 3B–7B，多数附加实验 2 seeds；拆分成功与等 token 数对照只在 Qwen2.5-3B 搜索 agent / 小模型上做。等 KL 距离时两个 3B 搜索模型的 S 与 C 损失相当，因此「裁剪的额外伤害」有多少来自离基座更远仍未完全分离。</li>
+    </ul>
+
+    <h2>思考题</h2>
+    <details>
+      <summary>1. 为什么「真实环境里有真实数据」不足以阻止知识塌缩？闭卷审计如何把「环境打分」和「环境示范」区分开？</summary>
+      <p>自举式模型塌缩的防护来自「世界写下的文本成为训练目标」，分布尾部因此有外部活水。Agentic RL 中工具输出被损失 mask，训练目标只有模型自己生成的答案，环境只提供一个标量分数。作者用两个证据切开两者：(a) 训练中检索到答案的 518 条 <code>K₀</code> 事实，与等热度、等先验准确率但未检索的事实相比 <code>Δ log p</code> 仅差 0.005（p=0.21），说明「读到」不等于「学到」；(b) 闭卷审计在训练前后都无工具地问 64 次，因此分数变化只能来自参数被梯度整体改动，不能来自某条检索结果被直接记住。</p>
+    </details>
+    <details>
+      <summary>2. 命题 1 的阈值律为什么对「任何原因导致的 ρ 偏离」都成立？它如何解释低概率 token 更容易被误删？</summary>
+      <p>证明只用 p≤1、q≤1：上界 ρ&gt;b 时 q=p/ρ&lt;p/b≤1/b，下界 ρ&lt;a 时 p=ρq&lt;aq≤a，与 mismatch、staleness、U 次更新无关。PPO ε=0.2 的 b=1.2 意味着上界只可能删 q&lt;0.833 的 token，IcePop 的 b=5 只可能删 q&lt;0.2 的 token。再由 Lemma A.1，同样大小的 logit 扰动下 <code>|log ρ_z| ≤ 2ε̄(1−π_z)</code>，π_z 越小越容易越窗。两者叠加，使难题上冷门正确答案的稀有成功成为裁剪的主要靶子。</p>
+    </details>
+    <details>
+      <summary>3. 同样是把越窗 token 留下，为什么「M 保全部成功」和「C 全部封顶」效果差这么多？</summary>
+      <p>按命题 2，删除低概率失败（A&lt;0, v&lt;0）与删除稀有成功（A&gt;0, v&lt;0）对熵的影响方向相反；反过来，保留低概率失败的负梯度会把概率继续往众数挤压。M 只保成功、仍删低概率失败，因此 β−1=0.058、tail −1.9；C 谁也不删，把低概率失败的负梯度也留下来，β−1=0.095、tail −3.6，只比全删 S（0.177、−5.7）好 36.8%。TAM 用 <code>A·(log π+H)&lt;0</code> 精确挑出「删了会锐化」的两类——稀有成功与高概率失败——于是既不需要全删也不需要全留，达到 β−1=0.045、tail −1.8。</p>
+    </details>
+    <details>
+      <summary>4. 为什么在任务分几乎相同的情况下，作者仍认为闭卷知识损伤是必须解决的工程问题？</summary>
+      <p>一方面，任务分只能反映当前评测分布：S 的搜索 EM 43.7 与 TAM 43.7 相同，但 tail bin 一个掉 5.7 分、一个只掉 1.8 分，错答 Top-10 实体占比 40.6% vs 34.5%。知识收窄会直接损伤长尾用户查询、降低回答多样性，并把「冷门主体」系统性偏向热门实体（论文伦理部分：全删下 tail 事实中北美/欧洲主体掉 3.9 分，亚洲 9.4 分，非洲/南美/大洋洲 10.5 分）。另一方面，这种退化不会被 reward 发现，因此不会在训练过程中自纠，只能靠单独的审计指标暴露。它与本站 <a href="daily-2026-10-12-harness-agent-forgetting.html">Agent 遗忘</a>、<a href="daily-2026-12-29-harness-engram-shared-memory.html">Engram 记忆净成本</a> 属于同一类「只看主指标会漏掉的隐性退化」。</p>
+    </details>
+    <details>
+      <summary>5. （开放题）如果把这套「闭卷审计 + 稀有成功保护」迁移到代码 agent 或工具调用 agent，哪些地方需要重新定义？</summary>
+      <p>首先是「闭卷事实集」的构造：代码 agent 没有 PopQA 式的静态知识题库，可换成「未见 API / 未见算法题」的独立测试集，并同样按使用频率或难度分箱；工具调用 agent 可审计「未出现在训练轨迹里的参数组合、错误码含义」。其次是 token 级 <code>v=log π+H</code> 的语义：长工具输出被 mask 后，真正参与 Advantage 的只是模型动作与答案，稀有成功可能是一段长推理链里唯一起作用的低概率工具名或参数，需要按序列而非单 token 归因。最后，命题 3 的 <code>Θ(x,x′)</code> 在代码场景可能由模板/库调用高度共享，泛化伤害未必随语义相似度单调变化——作者也承认代码 agent 的损伤「超过内容相似度能解释的范围」。 稳妥做法是同时报告任务分、删除账本和独立闭卷/未见任务审计，再决定是否上线 TAM。</p>
+    </details>
+
+    <h2>参考链接</h2>
+    <ul>
+      <li><a href="https://arxiv.org/abs/2612.45716" target="_blank" rel="noopener">arXiv:2612.45716 · Deleted Rare Successes: Importance-Ratio Masking and Knowledge Collapse in Agentic RL（Chuanqi Gao, Liang Li, Yelei Xiao, Sijun Liu, Can Guo；Central South University）</a></li>
+      <li>论文涉及的相关方法与基准：<a href="https://arxiv.org/abs/2402.03300" target="_blank" rel="noopener">GRPO / DeepSeekMath (2402.03300)</a> · <a href="https://arxiv.org/abs/1707.06347" target="_blank" rel="noopener">PPO (1707.06347)</a> · <a href="https://arxiv.org/abs/2503.14476" target="_blank" rel="noopener">DAPO (2503.14476)</a> · <a href="https://arxiv.org/abs/2503.09516" target="_blank" rel="noopener">Search-R1 (2503.09516)</a> · <a href="https://arxiv.org/abs/2103.03874" target="_blank" rel="noopener">MATH (2103.03874)</a>（PopQA / EntityQuestions 见原文参考文献，此处不挂未核实编号）</li>
+      <li>站内：
+        <a href="daily-2026-09-16-algo-grpo.html">GRPO 算法笔记</a> ·
+        <a href="daily-2026-08-28-algo-ppo.html">PPO</a> ·
+        <a href="daily-2026-12-22-frontline-ccd.html">CCD 信用扩散</a> ·
+        <a href="daily-2026-12-28-frontline-crema.html">CREMA 异步 RL 稳定性</a> ·
+        <a href="daily-2026-12-29-frontline-tarot.html">今日上一篇一线：Tarot</a> ·
+        <a href="daily-2026-10-12-harness-agent-forgetting.html">Agent 遗忘</a> ·
+        <a href="daily-2026-12-29-harness-engram-shared-memory.html">Engram 共享记忆</a> ·
+        <a href="daily-2026-12-30-harness-harees.html">今日 Harness：HAREES</a> ·
+        <a href="daily-2026-12-30-algo-x0r.html">今日算法：X0R</a></li>
+    </ul>
+  </article>
+
+  <footer>
+    <p>© 2026 Xuanbo Guo · Built with ♥ and hosted on GitHub Pages</p>
+  </footer>
+
+  <script src="../assets/main.js"></script>
+</body>
+</html>

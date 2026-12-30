@@ -1,0 +1,174 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>学习笔记｜X0R：不改残差流，只把归一化 token embedding 按流范数读回每个 block——最优学习率抬高 1.7–4×、梯度尖峰 10/33→2/38，窄深模型 loss 再降 0.29 nats · Xuanbo Guo</title>
+  <link rel="stylesheet" href="../assets/style.css" />
+</head>
+<body>
+  <nav class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="../index.html">Xuanbo&nbsp;Guo</a>
+      <div class="nav-links">
+        <a href="../index.html#blog">Blog</a>
+        <button id="theme-toggle" aria-label="切换主题">◐</button>
+      </div>
+    </div>
+  </nav>
+
+  <article class="post-body">
+    <a class="back-link" href="../index.html#blog">← 返回博客列表</a>
+    <h1>学习笔记｜X0R：不改残差流，只把归一化 token embedding 按流范数读回每个 block——最优学习率抬高 1.7–4×、梯度尖峰 10/33→2/38，窄深模型 loss 再降 0.29 nats</h1>
+    <p class="post-meta">2026-12-30 · 收藏夹：算法 · 学习笔记<br />
+      一手来源：Guilherme Dallmann Lima、Ulisses Brisolara Corrêa、Larissa Astrogildo de Freitas、Marilia Rosa Silveira（Federal University of Pelotas，巴西）· <em>Re-injecting the Normalized Token Embedding Stabilizes Transformer Training at High Learning Rates</em>（<a href="https://arxiv.org/abs/2612.45945" target="_blank" rel="noopener">arXiv:2612.45945</a>，v1 2026-12-29，cs.CL，6 页 4 表）。
+      论文数字按原文；「box 小实验」一节为本文在 box 上写的范数不变性与表格算术复算，非论文新增实验。
+      交叉：
+      <a href="daily-2026-10-22-algo-mixed-precision.html">混合精度训练</a>、
+      <a href="daily-2026-10-27-algo-activation-checkpointing.html">激活重计算</a>、
+      <a href="daily-2026-12-09-algo-random-reshuffling.html">随机重排 SGD</a>、
+      <a href="daily-2026-12-24-algo-threshold-kernels-ste.html">STE 阈值核</a>、
+      <a href="daily-2026-12-28-algo-macrofit-mxfp4.html">MacroFit 量化</a>。</p>
+
+    <h2>背景与动机</h2>
+    <p>
+      学习率是训练成本里最敏感的旋钮：调高每一步进步更快、最终 loss 更低，但高到某个阈值就会突然出现 loss spike 与梯度范数尖峰，甚至发散；而且模型越大，发散阈值越低（<a href="https://arxiv.org/abs/2309.14322" target="_blank" rel="noopener">Wortsman et al., 2024</a>）。围绕这个老问题，过去几年出现了很多「控制残差流尺度」的办法：PaLM 的 z-loss 约束输出 logits、<a href="https://arxiv.org/abs/2303.06296" target="_blank" rel="noopener">QK-norm / 防注意力熵塌缩</a>、<a href="https://arxiv.org/abs/2003.04887" target="_blank" rel="noopener">ReZero</a> 把残差支路门控初始化为 0、<a href="https://arxiv.org/abs/2203.00555" target="_blank" rel="noopener">DeepNet</a> 放大 shortcut 并压小子层初始化。另一条线则让高层直接看到早期表示：<a href="https://arxiv.org/abs/2402.02622" target="_blank" rel="noopener">DenseFormer</a> 的加权平均、<a href="https://arxiv.org/abs/2409.19606" target="_blank" rel="noopener">Hyper-Connections</a> 的多流、ResFormer 的 value residual，以及 modded-nanogpt / nanochat 里的 <code>x0 lambdas</code>。
+    </p>
+    <p>
+      这篇 12-29 的短文提出 <strong>X0R（x0 re-injection）</strong>，位置很微妙：它<strong>不改残差流</strong>，只改变「每个 block 读到的输入」。动机来自一个很朴素的观察——当残差流 <code>x_l</code> 随深度涨到远大于 token embedding <code>x_0</code> 时，当前 token 的信息在 block 读数里变成极小的一部分，block 只能放大自己的输出来继续推进，于是中段层范数失控、梯度尖峰出现。X0R 给每个 block 一个「按当前流范数缩放过的、只读的 x₀ 锚点」。
+    </p>
+
+    <h2>机制拆解</h2>
+    <h3>① 一行公式：只读、等范数、可学习门控</h3>
+    <p>
+      Pre-LN decoder-only Transformer，<code>x₀</code> = token embedding + position embedding，<code>x_l</code> = 进入第 l 个 block 的残差流。X0R 只作用于 <code>l ≥ 1</code>：
+    </p>
+    <pre><code>x̂₀ = sg(‖x_l‖) / ‖x₀‖ · x₀        # sg: stop-gradient，范数不参与求导
+m_l = x_l + β_l · x̂₀                # 于是 ‖x̂₀‖ = ‖x_l‖，β_l 初值 0.1，每层一个标量
+a_l = Attn(LN(m_l))                  # 注意力值仍带 ResFormer 的 v_l + λ_l v₁（λ_l 初值 0.5）
+h_l = MLP(LN(m_l + a_l))
+x_{l+1} = x_l + a_l + h_l            # 残差流不累加 x̂₀，与 x0 lambdas 的本质区别</code></pre>
+    <p>
+      三个设计选择缺一不可：<strong>(a) 只读</strong>——流不累加 <code>x̂₀</code>，所以 x₀ 对每层输入恰好贡献 <code>β_l x̂₀</code>，不会被后续层级联放大；<strong>(b) 按当前流范数缩放</strong>——无论流长到 40 还是 5,000，x₀ 在 block 输入里的相对权重恒为 <code>β_l</code>，而 <code>sg(·)</code> 避免对范数本身造出梯度；<strong>(c) 小初值</strong>——β_l=0.1 让起点贴近基线，由模型自己学每层需要多少锚点。代价只有每层一个标量、每 token 一次范数计算与向量加法，实测吞吐损失 <strong>1–5%</strong>。
+    </p>
+    <p>
+      对照 <code>x0 lambdas</code> 的 <code>x ← λ_r x + λ₀ x₀</code>：后者把 x₀ 混进<strong>流本身</strong>（会被后续层继续变换和放大），且原实现里的 x₀ 是 RMS 归一化后的嵌入；X0R 则把「缩放」和「只读」拆开，与 value residual 作用在注意力值上互补。
+    </p>
+
+    <h3>② 实验协议：先注册假设，再做学习率网格扫描</h3>
+    <p>
+      模型沿 nanoGPT / GPT-2（Pre-LN、GELU、 learned position、绑定输入输出嵌入、1024 上下文），在 FineWeb-Edu 上训练，9,000 条留出序列报 loss；AdamW <code>(β₁,β₂)=(0.9,0.95)</code>、weight decay 0.1、262,144 token/batch、2% linear warmup + cosine 到峰值 10%、bf16 + torch.compile；标量参数 <code>β_l, λ_l</code> 用 50× 学习率且无 weight decay。基线是 ResFormer（同设定下 3.67 nats，已强于普通 Pre-LN 的 3.87 nats），实验组是 ResFormer + X0R。作者预注册了 8 条假设与判据并记录后续偏离，梯度范数每 25 步记一次，前 100 步之后超过 1.5 算一次 spike（无 spike 的运行都 &lt;1.3）。
+    </p>
+    <table>
+      <thead><tr><th>配置</th><th>L</th><th>d / 头数</th><th>参数</th><th>训练 token</th><th>扫描峰值学习率（seed 数）</th></tr></thead>
+      <tbody>
+        <tr><td>24L-512</td><td>24</td><td>512 / 8</td><td>102M</td><td>0.5B</td><td>5e-4 ~ 4e-3 (2)；1e-3 (5)</td></tr>
+        <tr><td>48L-512</td><td>48</td><td>512 / 8</td><td>177M</td><td>0.5B</td><td>5e-4, 1e-3, 2e-3 (1–3)</td></tr>
+        <tr><td>24L-1024</td><td>24</td><td>1024 / 16</td><td>355M</td><td>2B</td><td>6e-4 ~ 2e-3 (1–2)</td></tr>
+        <tr><td>48L-1024</td><td>48</td><td>1024 / 16</td><td>657M</td><td>2B</td><td>6e-4, 1.5e-3 (1)</td></tr>
+        <tr><td>24L-768 / 24L-1536</td><td>24</td><td>768 / 1536</td><td>209M / 758M</td><td>1.05B / 3.8B</td><td>7.5e-4 / 4.5e-4 (2)</td></tr>
+      </tbody>
+    </table>
+
+    <h2>实验与数字</h2>
+    <h3>① 稳定学习率区间整体右移 1.7–4×</h3>
+    <p>
+      四种配置的最优学习率全部抬高：24L-512 <code>3e-3 vs 1e-3</code>（3×）、48L-512 <code>≥2e-3 vs 5e-4</code>（≥4×）、24L-1024 <code>1.5e-3 vs 9e-4</code>（1.67×）、48L-1024 <code>1.5e-3 vs 6e-4</code>（2.5×）。用 Wortsman 的「学习率敏感度」（网格上各学习率最终 loss 与该项目最优 loss 的平均差）度量：24L-512 从 <strong>0.251 → 0.089 nats</strong>（−64.5%），24L-1024 从 <strong>0.023 → 0.009 nats</strong>（−60.9%）。
+    </p>
+    <p>
+      梯度尖峰几乎消失：全部运行中基线 <strong>10/33</strong> 次出现尖峰（其中 7 次 &gt;5），X0R 只有 <strong>2/38</strong>（一次是 24L-512 网格最高点 4e-3 的 4.9，一次是 48L-1024 在 1.5e-3 的孤立 7.4，同一运行基线达到 73）。758M 预注册默认学习率下，基线两 seed 都出尖峰（1.6 与 12.9），X0R 全 &lt;1.3。
+    </p>
+
+    <h3>② 残差流中段爆炸被按住</h3>
+    <p>
+      测训练结束后验证序列上「进入每层的中位 <code>‖x_l‖</code>」：在 <code>lr=1e-3</code> 时两者都从 1 平滑涨到 40–50；在 <code>lr=3e-3</code> 时基线在中段飙到 <strong>5,059</strong>（第 16 层），是同层 X0R 的 30×，X0R 全程平滑只到 230。整个 24L-512 扫描里，基线 5 次有尖峰的运行最大流范数 1,602–6,892，而唯一一次 <code>lr≥2e-3</code> 无尖峰的运行是 111；X0R 除 4e-3 那次（949）外全在 133–359。作者的解释是：流远大于 embedding 后，当前 token 所占比例被稀释，block 不得不放大输出才能继续推进；X0R 用固定相对权重 <code>β_l</code> 把输入 token 信息持续锚住。注意作者也说明这是训练结束时的相关性观察，不是受控因果验证。
+    </p>
+
+    <h3>③ 稳定性何时变成更低的 loss：窄深模型收益最大，宽模型基本打平</h3>
+    <table>
+      <thead><tr><th>配置</th><th>ResFormer 最优 loss (lr)</th><th>X0R 最优 loss (lr)</th><th>Δ = X0R − ResFormer</th><th>seeds</th></tr></thead>
+      <tbody>
+        <tr><td>24L-512</td><td>3.673 (1e-3)</td><td>3.516 (3e-3)</td><td>−0.157 (−0.186, −0.128)</td><td>2</td></tr>
+        <tr><td>48L-512</td><td>3.745 (5e-4)</td><td>3.456 (2e-3)</td><td><strong>−0.290</strong> (−0.280, −0.307, −0.282)</td><td>3</td></tr>
+        <tr><td>24L-1024</td><td>3.041 (9e-4)</td><td>3.039 (1.5e-3)</td><td>−0.002 (−0.001, −0.003)</td><td>2</td></tr>
+        <tr><td>48L-1024</td><td>2.995 (6e-4)</td><td>2.987 (1.5e-3)</td><td>−0.008</td><td>1</td></tr>
+      </tbody>
+    </table>
+    <p>
+      （论文 Table II；Δ 负为 X0R 更优。48L-512 表中两列相减为 −0.289，论文 −0.290 来自三个未取整 seed 均值 −0.2897，属于舍入差。）
+    </p>
+    <ul>
+      <li><strong>深度曲线</strong>：固定 d=512、lr=1e-3，Δ 从 12 层的 −0.009 扩到 24 层 −0.075、48 层 −0.219；基线从 24→48 层反而变差（3.673→3.766），X0R 继续变好（3.598→3.547）。有意思的是这组 48 层基线<strong>没有梯度尖峰</strong>（最大 0.83）、流范数也温和（≤56），说明窄深模型的困难未必以 spike 显形，而是「吃不下更深、吃不下更高 lr」。</li>
+      <li><strong>预注册固定 lr 对照（Table III）</strong>：102M @1e-3，X0R 5/5 seed 胜、Δ −0.070，seed 标准差 0.027→0.006，且只用 69–84% 训练 token 就达到基线最终 loss；758M @4.5e-4 两 seed 均胜（−0.021），HellaSwag +0.91 / +0.81 pp（p=0.002 / 0.004）；209M 几乎打平（−0.004）、355M 略负（+0.008，未达成功判据）。</li>
+      <li><strong>组件消融（Table IV，102M @1e-3）</strong>：普通 Pre-LN 3.875±0.095；Pre-LN + X0R 3.698；ResFormer 3.672±0.027；ResFormer + x0 lambdas 3.636±0.010；ResFormer + X0R（注入<em>另一条序列</em>的 embedding）3.667±0.013；仅最后 3 层用 X0R 3.615±0.009；完整 X0R <strong>3.602±0.006</strong>（5/5 seed 胜）。换序列对照证明收益来自「当前 token 的身份」而非仅仅补一个合适范数的向量；只加最后 3 层已拿到大部分收益（−0.057）。</li>
+      <li><strong>用在哪几层</strong>：训练后把某三层的 <code>β_l</code> 置零，前 1/3 层 loss 暴涨 2.3–3.8 nats，最后 1/3 涨 0.13–0.38，中间 1/3 只涨 0.015–0.13；学到的 <code>β_l</code> 在首尾层更大、中段接近初值。线性探针显示各层都能 ≥87% 解码出当前 token——X0R 更像是在表示变化最剧烈的首尾段给了一个输入锚点，而不是改变了预测形成的时机。</li>
+    </ul>
+
+    <h3>box 小实验：范数不变性、尖峰率与表格算术</h3>
+    <pre><code># 纯 Python，无 numpy；种子 20261230；脚本 /tmp/box_20261230.py 的 Box C
+随机 8 维向量模拟 xl（σ=1000）与 x0（σ=1），β=0.1：
+  ||xl||=2371.187  ||x0||=4.395  ||xhat0||=2371.187  ||m||=2285.368  rel.add=0.1
+  # xhat0 与 xl 等范数；m 的范数随 β 与两向量夹角变化，但 x0 的相对权重恒为 β
+Table II 最优 lr 倍数: 3.00x, 4.00x, 1.67x, 2.50x  -&gt; 1.7–4x
+梯度尖峰率: 基线 10/33 = 30.3%，X0R 2/38 = 5.3%
+中段流范数比 5059/230 = 22.0x（下界；论文称同层 30x，230 为全层最大）
+学习率敏感度下降: 24L-512 64.5%，24L-1024 60.9%
+Table II Δ 逐行: -0.157 / -0.289 / -0.002 / -0.008 nats
+48L-512 per-seed 均值 = (-0.280-0.307-0.282)/3 = -0.2897 ≈ 论文 -0.290</code></pre>
+    <p>
+      读法：(1) 范数匹配是 X0R 的核心：<code>‖x̂₀‖=‖x_l‖</code> 让「相对权重 β」与深度、与流的绝对尺度解耦，若直接加未缩放的 <code>x₀</code>，流涨到几千时注入量就淹没在噪声里；(2) 1.7–4× 的 lr 右移、30.3%→5.3% 的尖峰率与 −64.5% 的敏感度下降共同说明它主要是一个<strong>优化稳定器</strong>；(3) 48L-512 的 −0.289 与 −0.290 属表内舍入差，按三 seed 均值复算即可对齐，正文已写明。以上均为本文复算，非论文新增实验。
+    </p>
+
+    <h2>实践建议</h2>
+    <ul>
+      <li><strong>先诊断再动手</strong>：高学习率下记录梯度范数分位数与逐层 <code>‖x_l‖</code> 剖面，区分「中段流爆炸」与「普通 loss 抖动」。若基线在调好的学习率上已经平滑，别指望 X0R 降最终 loss（宽模型 Table II 只差 0.002–0.008 nats），它这时给的是「更宽的 lr 安全边际」。</li>
+      <li><strong>实现成本几乎为零</strong>：每层一个可学习标量 <code>β_l</code>（初值 0.1，50× lr、无 weight decay），前向加一次 <code>sg(‖x_l‖)/‖x₀‖·x₀</code>；不改残差流，也不影响 KV cache 或推理结构，吞吐 1–5%。和 <a href="daily-2026-10-22-algo-mixed-precision.html">混合精度训练</a> 不同，它不碰数值格式，而是改 block 的输入读数，可与 z-loss、QK-norm 等稳定器正交组合（作者把「与其它稳定器组合」列为最重要的开放问题）。</li>
+      <li><strong>窄而深的架构最值得试</strong>：48L-512 这类「depth ≫ width」配置，基线既吃不下高 lr 也吃不下深度，X0R 拿到 −0.290 nats；若要省实现，只给最后 3 层加也能拿到 −0.057。它与 <a href="daily-2026-10-27-algo-activation-checkpointing.html">激活重计算</a>、<a href="daily-2026-12-28-algo-macrofit-mxfp4.html">MacroFit</a>  解决的是不同层面的问题：前者换显存、后者换量化精度，X0R 换的是优化稳定性。</li>
+      <li><strong>读数边界</strong>：论文规模上限 760M / 3.8B token，>102M 的配置多数每学习率只有 1–2 seed；基线是 GPT-2 风格（LayerNorm、GELU、学习位置编码）而非现代 RoPE + RMSNorm 配方；窄/宽配置还同时改变了训练 token 数，宽度效应与预算效应无法完全分离；与 QK-norm、z-loss 未做对比。作者也如实报告预注册假设里「更大尺度仍增益」与「48 层宽模型不随深度改善」两条未成立。</li>
+    </ul>
+
+    <h2>思考题</h2>
+    <details>
+      <summary>1. X0R 与 x0 lambdas 都在用 x₀，为什么前者「只读」且按流范数缩放是关键？</summary>
+      <p>x0 lambdas 写成 <code>x ← λ_r x + λ₀ x₀</code>，把 x₀ 混进残差流本身；后续每个 block 都会继续变换这份注入，且当流范数随深度增长时，固定尺度或未归一化的 x₀ 在读数中的相对份额会变化。X0R 改为 <code>m_l = x_l + β_l · sg(‖x_l‖)/‖x₀‖ · x₀</code>：流 <code>x_{l+1}=x_l+a_l+h_l</code> 不累加 x̂₀，因而注入不会被逐层放大；<code>‖x̂₀‖=‖x_l‖</code> 保证相对权重恒为 <code>β_l</code>；<code>sg</code> 隔断对范数求导的额外路径。Table IV 中完整 X0R 3.602 优于 x0 lambdas 变体 3.636（5/5 seed），且换另一条序列 embedding 的对照退化到 3.667，说明起作用的是「当前 token 的等范数只读锚点」。</p>
+    </details>
+    <details>
+      <summary>2. 为什么高学习率下残差流会在「中间层」爆炸，而不是单调逐层增长？X0R 为什么能压住它？</summary>
+      <p>论文的观测是：lr=3e-3 时基线中位 <code>‖x_l‖</code> 在第 16 层达到 5,059，最后几层又回落。作者解释为流远大于 token embedding 后，当前 token 信息在 block 输入里占比过小，block 只能放大输出以继续降低 loss，形成正反馈；这种放大在中段累积最明显。X0R 在每层输入处把 x₀ 按当前流范数重新注入，保证不管流已涨多大，block 始终能看到一个占 <code>β_l</code> 比例的当前 token 锚点，从而不需要靠放大输出来「找回输入」。作者明确指出这只是训练结束时的相关性解释，未做受控因果检验。</p>
+    </details>
+    <details>
+      <summary>3. 为什么 48L-512 基线在 lr=1e-3 时没有梯度尖峰，却仍比 X0R 差 0.219 nats？这说明 spike 是不是训练不稳定的唯一信号？</summary>
+      <p>不是。48L-512 基线在 lr=1e-3 的最大梯度范数仅 0.83、流范数 ≤56，完全不触发 spike 判据，但 loss 3.766 反而不如 24 层的 3.673，而 X0R 从 3.598 继续降到 3.547。也就是说，深窄模型的瓶颈可以表现为「无法从更深的网络和更高的学习率获益」，而不是剧烈发散。这解释了为什么只看 loss spike 或挨个固定 lr 的单点对比会漏掉问题：作者因此采用学习率网格扫描与敏感度（各 lr 最终 loss 相对最优的平均差）作为稳定性度量，这也呼应了 <a href="https://arxiv.org/abs/2309.14322" target="_blank" rel="noopener">Wortsman et al. 2024</a> 用小模型代理不稳定性的做法。</p>
+    </details>
+    <details>
+      <summary>4. 为什么 x̂₀ 的缩放系数要 stop-gradient？如果不 detach ‖x_l‖ 会有什么副作用？</summary>
+      <p><code>x̂₀ = sg(‖x_l‖)/‖x₀‖ · x₀</code> 的目的是让 x̂₀ 只作为「固定相对权重的输入锚点」参与前向读数，而不是让梯度穿过「流的范数」这条路径。若不 detach，<code>∂‖x_l‖/∂x_l = x_l/‖x_l‖</code> 会给 x_l 加一条沿自身方向的额外梯度，既改变残差流原本的恒等映射梯度流，又可能在高范数时与幅度控制形成额外的正反馈环；同时 <code>‖x₀‖</code> 也是由可训练 embedding 决定的，不 detach 会让缩放因子对 embedding 范数求导。作者把「归一化是否是稳定性的关键成因」列为未来工作，故先用 sg 把这条路径隔离，保持对照干净。</p>
+    </details>
+    <details>
+      <summary>5. （开放题）X0R 现代配方（RMSNorm + RoPE + SwiGLU + 更大模型）里还管用吗？该怎么设计验证？</summary>
+      <p>作者的局限声明里已点出：基线是 GPT-2 风格，且没和 QK-norm、z-loss 对比，所以不能直接外推到当代大模型配方。验证建议按三层做：(1) 先在小规模复现「高 lr 网格扫描 + 逐层 ‖x_l‖ 剖面 + 梯度范数尖峰率」，确认现代 RMSNorm 下是否仍存在中段流相对 embedding 比例失衡（RMSNorm 每层都会重归一化，可能已经部分缓解该问题）；(2) 与 QK-norm、z-loss、logit softcap 做等吞吐对照及组合消融，看是否叠加；(3) 扩到 ≥1B、≥10B token 时重点看学习率敏感度而非单点 loss，并按 <a href="daily-2026-12-09-algo-random-reshuffling.html">随机重排</a> 与 <a href="daily-2026-12-24-algo-threshold-kernels-ste.html">STE 阈值核</a> 的做法预注册判据与 seed 数，避免 1–2 seed 的结论漂移。若收益只在初始化/小尺度成立，也应如实记录负面结果。</p>
+    </details>
+
+    <h2>参考链接</h2>
+    <ul>
+      <li><a href="https://arxiv.org/abs/2612.45945" target="_blank" rel="noopener">arXiv:2612.45945 · Re-injecting the Normalized Token Embedding Stabilizes Transformer Training at High Learning Rates（Guilherme Dallmann Lima, Ulisses Brisolara Corrêa, Larissa Astrogildo de Freitas, Marilia Rosa Silveira；Federal University of Pelotas）</a></li>
+      <li>论文引用的相关工作：<a href="https://arxiv.org/abs/2309.14322" target="_blank" rel="noopener">Small-scale proxies for large-scale Transformer training instabilities (2309.14322)</a> · <a href="https://arxiv.org/abs/2204.02311" target="_blank" rel="noopener">PaLM / z-loss (2204.02311)</a> · <a href="https://arxiv.org/abs/2303.06296" target="_blank" rel="noopener">Preventing Attention Entropy Collapse (2303.06296)</a> · <a href="https://arxiv.org/abs/2302.05442" target="_blank" rel="noopener">ViT-22B (2302.05442)</a> · <a href="https://arxiv.org/abs/2003.04887" target="_blank" rel="noopener">ReZero (2003.04887)</a> · <a href="https://arxiv.org/abs/2203.00555" target="_blank" rel="noopener">DeepNet (2203.00555)</a> · <a href="https://arxiv.org/abs/2402.02622" target="_blank" rel="noopener">DenseFormer (2402.02622)</a> · <a href="https://arxiv.org/abs/2409.19606" target="_blank" rel="noopener">Hyper-Connections (2409.19606)</a> · <a href="https://arxiv.org/abs/2406.17557" target="_blank" rel="noopener">FineWeb (2406.17557)</a>（ResFormer / modded-nanogpt / nanochat 见原文参考文献，此处不挂未核实编号）</li>
+      <li>站内：
+        <a href="daily-2026-10-22-algo-mixed-precision.html">混合精度训练</a> ·
+        <a href="daily-2026-10-27-algo-activation-checkpointing.html">激活重计算</a> ·
+        <a href="daily-2026-12-09-algo-random-reshuffling.html">随机重排 SGD</a> ·
+        <a href="daily-2026-12-24-algo-threshold-kernels-ste.html">STE 阈值核</a> ·
+        <a href="daily-2026-12-28-algo-macrofit-mxfp4.html">MacroFit MXFP4</a> ·
+        <a href="daily-2026-12-29-algo-sourcekv.html">SourceKV</a> ·
+        <a href="daily-2026-12-30-frontline-deleted-rare-successes.html">今日一线：Deleted Rare Successes</a> ·
+        <a href="daily-2026-12-30-harness-harees.html">今日 Harness：HAREES</a></li>
+    </ul>
+  </article>
+
+  <footer>
+    <p>© 2026 Xuanbo Guo · Built with ♥ and hosted on GitHub Pages</p>
+  </footer>
+
+  <script src="../assets/main.js"></script>
+</body>
+</html>

@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>学习笔记｜HAREES：把「思考与否 / 何时停 / 返回哪个中间答案」放进同一个延迟预算——隐藏态探针联合优化，2.8× 追平全长思考，同延迟比基线高 6–8 分 · Xuanbo Guo</title>
+  <link rel="stylesheet" href="../assets/style.css" />
+</head>
+<body>
+  <nav class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="../index.html">Xuanbo&nbsp;Guo</a>
+      <div class="nav-links">
+        <a href="../index.html#blog">Blog</a>
+        <button id="theme-toggle" aria-label="切换主题">◐</button>
+      </div>
+    </div>
+  </nav>
+
+  <article class="post-body">
+    <a class="back-link" href="../index.html#blog">← 返回博客列表</a>
+    <h1>学习笔记｜HAREES：把「思考与否 / 何时停 / 返回哪个中间答案」放进同一个延迟预算——隐藏态探针联合优化，2.8× 追平全长思考，同延迟比基线高 6–8 分</h1>
+    <p class="post-meta">2026-12-30 · 收藏夹：Harness / Agent · 学习笔记<br />
+      一手来源：Kenan Alkiek、Moontae Lee、David Jurgens、V. G. Vinod Vydiswaran（University of Michigan, School of Information；SNU-LG AI Research Center）· <em>HAREES: Harness Optimization for On-Device Reasoning Models</em>（<a href="https://arxiv.org/abs/2612.45020" target="_blank" rel="noopener">arXiv:2612.45020</a>，v1 2026-12-28，cs.AI）。
+      论文数字按原文；「box 小实验」一节为本文在 box 上写的表 1 几何平均与预算算术复算，非论文新增实验。
+      交叉：
+      <a href="daily-2026-12-02-harness-model-or-scaffold.html">Model or Scaffold</a>、
+      <a href="daily-2026-12-07-harness-sensitivity-audit.html">Harness Sensitivity Audit</a>、
+      <a href="daily-2026-12-08-harness-underpar.html">UnderPar</a>、
+      <a href="daily-2026-12-18-harness-frames-prompt-cache.html">Frames</a>、
+      <a href="daily-2026-12-24-harness-glass-box-compaction.html">Glass-Box Compaction</a>。</p>
+
+    <h2>背景与动机</h2>
+    <p>
+      本地跑小开源推理模型有两大好处：token 零边际费用（云端前沿模型可达 $40 / 百万输出 token）、数据不出设备。但要触发「先思考」换来准确率，代价是分钟级延迟：作者在单卡上用 Qwen 3.5 9B 测 MedQA，关思考 <strong>0.2 s</strong>、开全长思考 <strong>128 s</strong>（平均生成 4,654 个 thinking token）。于是本地部署的实际取舍变成「几乎立刻答但经常错」与「等两分钟」二选一。
+    </p>
+    <p>
+      这篇 12-28 的论文把问题重新定义成<strong>延迟预算分配</strong>：在冻结模型权重的前提下，只在「思考确实能改对答案」的题上花延迟，且每题只花到刚好改对为止。它面向的正是 harness 层的核心工作——模型不动，用探针、阈值、退出条件与答案选择规则把同一份能力变成不同的准确率/成本曲线；和本站此前读过的 <a href="daily-2026-12-02-harness-model-or-scaffold.html">脚手架与模型能力分解</a>、<a href="daily-2026-12-08-harness-underpar.html">UnderPar 的预算账本</a> 是一脉相承的思路。
+    </p>
+
+    <h2>机制拆解</h2>
+    <h3>① 四条经验事实撑起设计</h3>
+    <p>
+      实验用 Qwen 3.5 9B 与 Gemma 4 12B，覆盖 MedQA（美国医学执照题）、MedCalc-Bench v1.2（临床计算）与 MMLU-Pro 的 14 个学科；MedQA / MMLU-Pro 去掉选项改为开放问答，用 Qwen 3.8 27B 评判，最大 32,768 thinking token。每 64 个 thinking token 要一次「中间答案」（若此刻结束思考会给出的答案）。四条前置测量：
+    </p>
+    <ul>
+      <li><strong>只有 33% 的题需要思考</strong>：思考平均提分 29.4 点（各模型×数据集 21–58%），收益几乎全部来自那 33%「关思考错、全长思考对」的题；其余题结果不变（多数仍然错）。若事后知道这 33%，平均延迟可从 <strong>174 s 降到 56 s</strong> 且不损准确率。</li>
+      <li><strong>关思考答完后的隐藏态能预知「要不要想」</strong>：logistic regression 探针 AUROC 0.70–0.82；而关思考答案平均只要 0.32 s，几乎不增加延迟。只看 prefill 后的隐藏态在 MedQA 上掉到 0.61（都是临床 vignette，题目本身难判断），但加上关思考答案后升到 0.72。MMLU-Pro 上物理题 50% 需要思考、法律题只有 9%。</li>
+      <li><strong>所需思考量差两个数量级</strong>：需要思考的题里，19% 在 256 token 起中间答案就持续正确，18% 到 2,048 token 仍不稳定。事后最优早停可省 70% thinking token；单一固定预算必然「短的浪费、长的截断」。</li>
+      <li><strong>思考会把对的改错，且「答后隐藏态」比「答前」更好判</strong>：9.4% 的题出现连续两次中间答案正确、最终答案却错；若能在思考中认出正确中间答案，准确率最多再涨 9.4 点。判「某个中间答案是否正确」的探针，读答案<em>之后</em>的隐藏态 AUROC <strong>0.85</strong>，读答案之前只有 <strong>0.76</strong>；差距在思考早期最大（64 token 时 0.18 vs 0.08），恰是最该早停的位置。</li>
+    </ul>
+
+    <h3>② HAREES 的三层决策与联合优化</h3>
+    <p>
+      HAREES = <em>Harness for Adaptive Reasoning with Early Exit from States</em>。所有决策只读冻结模型的隐藏态 + 逻辑回归探针，权重完全不动：
+    </p>
+    <pre><code>1) y0 = 关思考快速作答 (≈0.32 s)
+   if p_think(hidden after y0) ≤ τ_think: return y0        # 不思考
+2) 进入 thinking，每隔 s 个 token 要一次中间答案 ŷ_k       # 与 thinking 并行生成，几乎不增秒数
+   if p_right(hidden after ŷ_k) ≥ τ_right or 思考结束: break
+3) 记最新答案 ŷ_k；若存在更早的最高分答案 ŷ* 且 r(ŷ*) &gt; r(ŷ_k) + δ，返回 ŷ*
+   否则返回 ŷ_k                                          # 防止「想太久把对的改错」</code></pre>
+    <p>
+      关键不在任一单个规则，而在<strong>共享同一个目标延迟 T、联合搜索全部超参</strong>：<code>τ_think, τ_right, s, K, r(·), δ</code> 一起在验证集上网格搜索，对每个目标 T 选「验证集平均延迟 ≤ T 且验证准确率最高」的配置，再在测试集上报告。耦合关系是：把每题的停止阈值调早，就腾出预算让更多题进入思考；而更多题进入思考又反过来改变最优停止点。分开调参（例如「全题都思考」时调停止阈值、「思考到尾」时调进入阈值）会系统性次优。
+    </p>
+    <p>
+      延迟口径也值得学：每个中间答案虽然多生成 token，但与 thinking 并行、共享同一轮权重读取，在 llama.cpp + 单张 RTX A6000 上「几乎不增加秒数」；作者用实测 per-token 时间推算总延迟，在 100 道 MedQA 上端到端误差 ≤0.1 s（对应 Qwen ≈140 s、Gemma ≈160 s 的运行）。这提醒我们：在端侧自回归场景，<strong>token 数 ≠ 延迟</strong>，harness 优化的目标函数必须对准真实墙钟时间。
+    </p>
+
+    <h2>实验与数字</h2>
+    <p>
+      比较协议：每种方法扫超参画出「平均延迟 → 准确率」曲线，报两个量——(a) 达到全长思考准确率时的加速比（6 个模型×数据集的几何平均）；(b) 在关思考与全长思考之间的同一平均延迟下，相对其它方法的准确率优势（按延迟对数尺度平均）。基线共享 HAREES 同样的探针与中间答案，保证比较公平。
+    </p>
+    <table>
+      <thead><tr><th>方法</th><th>MedQA·Qwen</th><th>MedQA·Gemma</th><th>MMLU-Pro·Qwen</th><th>MMLU-Pro·Gemma</th><th>MedCalc·Qwen</th><th>MedCalc·Gemma</th><th>平均加速（几何均值）</th></tr></thead>
+      <tbody>
+        <tr><td>thinking budget（s1 式）</td><td>1.1</td><td>1.0</td><td>1.0</td><td>1.7</td><td>1.2</td><td>3.9</td><td>1.4×</td></tr>
+        <tr><td>DEER（置信早停）</td><td>1.2</td><td>1.0</td><td>2.2</td><td>1.0</td><td>1.0</td><td>1.0</td><td>1.2×</td></tr>
+        <tr><td>thinking-off probe</td><td>1.0</td><td>1.2</td><td>1.2</td><td>1.1</td><td>1.0</td><td>1.1</td><td>1.1×</td></tr>
+        <tr><td>question probe</td><td>1.0</td><td>1.0</td><td>1.1</td><td>1.1</td><td>1.0</td><td>1.1</td><td>1.1×</td></tr>
+        <tr><td><strong>HAREES</strong></td><td><strong>4.6</strong></td><td><strong>4.5</strong></td><td>1.7</td><td>2.2</td><td>1.1</td><td><strong>5.4</strong></td><td><strong>2.8×</strong></td></tr>
+      </tbody>
+    </table>
+    <p>（论文 Table 1，单位：相对全长思考的加速倍数。论文报告 HAREES 是最快基线 thinking budget 的 1.63×，95% bootstrap CI [1.60, 1.66]。）</p>
+    <ul>
+      <li><strong>同延迟更准</strong>：在关思考与全长思考之间平均，HAREES 比 thinking budget 高 <strong>6 点</strong>，比 DEER / question probe / thinking-off probe 高 <strong>7–8 点</strong>；领先在「每题几秒」的短延迟段最大。例如 MMLU-Pro + Gemma，HAREES 10 s/题达到 43%，DEER 需要 34 s/题。允许比全长思考低 1 点时，HAREES 4.0× 对 thinking budget 2.4×。</li>
+      <li><strong>为什么单靠一个决策不够</strong>：只做「跳过」的两个 probe 基线为了追平全长思考准确率，只能把大多数题送去完整思考；只做「早停」的 DEER 与 thinking budget 则每题都思考。DEER 的置信度判「中间答案正确」AUROC 只有 <strong>0.62</strong>，低于 HAREES 探针的 <strong>0.86</strong>，因此很少敢早停。</li>
+      <li><strong>消融（Table 2）</strong>：联合优化 vs 分开优化，同延迟准确率 <strong>−2.0 点</strong>，且分开优化在 6 个模型×数据集里只有 3 个能达到全长思考准确率；强制每题都思考 <strong>−3.3 点</strong>、加速从 2.8× 降到 2.4×；只返回最新中间答案 <strong>−0.2 点</strong>、2.6×（回看更早答案复用探针预测，零延迟成本）。</li>
+      <li><strong>省时来自哪里</strong>：5 s/题时 80% 的题直接关思考；在追平全长思考准确率的运行点上，HAREES 让 <strong>86% 的题进入思考</strong>，但每题 thinking token 不到全长的一半，最终只花全长思考 <strong>36% 的延迟</strong>。</li>
+    </ul>
+
+    <h3>box 小实验：表 1 几何平均与预算算术</h3>
+    <pre><code># 纯 Python，无 numpy；脚本 /tmp/box_20261230.py 的 Box B
+表 1 六列几何平均（追平全长思考准确率的加速比）:
+  HAREES              [4.6,4.5,1.7,2.2,1.1,5.4] -&gt; 2.778x  (论文 2.8x)
+  thinking budget     [1.1,1.0,1.0,1.7,1.2,3.9] -&gt; 1.436x  (论文 1.4x)
+  DEER                [1.2,1.0,2.2,1.0,1.0,1.0] -&gt; 1.176x  (论文 1.2x)
+  thinking-off probe  [1.0,1.2,1.2,1.1,1.0,1.1] -&gt; 1.097x  (论文 1.1x)
+  question probe      [1.0,1.0,1.1,1.1,1.0,1.1] -&gt; 1.049x  (论文 1.1x)
+全长思考 174s / 2.8 = 62.14s = 35.7%（论文 36% 延迟）
+事后 oracle（33% 题思考）: 0.33*174 + 0.67*0.32 = 57.63s（论文 56s）
+中间答案正确性探针: 答后 0.85 − 答前 0.76 = +0.09 AUROC；64 token 处 0.18 − 0.08 = +0.10</code></pre>
+    <p>
+      读法：(1) Table 1 五行的几何平均逐行复现论文的四舍五入值，HAREES 2.78× 对最佳基线 1.44×；注意论文正文的「1.63×（CI 1.60–1.66）」是基于未取整数据的 bootstrap 估计，不能由表 1 的取整均值直接相除（2.78/1.44≈1.93）复现，本文按原文引用而不强行对齐；(2) 174/2.8=35.7% 与论文结论「36% 延迟」吻合，而 oracle 上界 57.6 s ≈ 56 s，说明 HAREES 的 62 s 已经很接近「事后知道哪 33% 需要思考」的理想线；(3) 答后探针在早期多出的 0.10 AUROC 正是早停能成立的信息基础。以上均为本文复算，非论文新增实验。
+    </p>
+
+    <h2>实践建议</h2>
+    <ul>
+      <li><strong>把「效率决策」当成一个共享预算的组合优化问题</strong>：跳不跳、停不停、返回哪一个答案之间存在耦合，逐项独立调阈值会丢 2.0 点。这与 <a href="daily-2026-12-07-harness-sensitivity-audit.html">HSA</a> 揭示的「harness 单变量改动高度敏感」互为镜像：不仅敏感，而且不独立。</li>
+      <li><strong>优先读「答案之后」的隐藏态</strong>：无论判「要不要思考」还是判「中间答案对不对」，把探针放在模型刚写出答案之后都明显更强（0.85 vs 0.76），且几乎不增加延迟；这比在 prefill 后猜题型更可靠，尤其是同质化输入（如 MedQA 全是临床 vignette）时。</li>
+      <li><strong>中间答案要与思考并行生成</strong>：若实现成「暂停 thinking → 生成答案 → 恢复 thinking」，每 64 token 一次的串行开销会吃掉大部分收益；端侧要按真实墙钟延迟（而非 token 数）做 profiling。</li>
+      <li><strong>边界条件</strong>：作者明确限定「单模型、单题串行、本地设备」。服务端 batching 会改变每题思考的边际成本；长输出任务（代码、作文）无法用「短答案正确性探针」判断何时停。另外 HAREES 依赖英文短答案评测，迁移到中文或长回答需要重新标定探针与评判器。它与 <a href="daily-2026-12-18-harness-frames-prompt-cache.html">Frames</a> 的 prompt cache 预算、<a href="daily-2026-12-24-harness-glass-box-compaction.html">Glass-Box</a> 的上下文压缩属于同一类「harness 级资源账本」的不同维度。</li>
+    </ul>
+
+    <h2>思考题</h2>
+    <details>
+      <summary>1. 为什么「只跳过思考」和「只提前停止」两类基线在追平全长思考准确率时都省不了多少时间？</summary>
+      <p>两类决策解决的是不同的浪费，但单独一类无法同时消除两种浪费。只跳过思考的 probe 基线，一旦决定思考就让模型跑到尾，而需要思考的题里 18% 到 2,048 token 仍不稳定、19% 在 256 token 后就够了，因此长尾思考时间照付；为了补回被跳过的题损失的准确率，它只能把更多题送进全长思考。只早停的 DEER / thinking budget 则每题都付一次关思考快答之外的思考启动成本，且 DEER 的置信判对 AUROC 仅 0.62，不敢足够早停。HAREES 同时省「不该想的题」和「想太久的 token」，并用共享延迟预算让两者互相腾挪。</p>
+    </details>
+    <details>
+      <summary>2. 为什么探针必须读「中间答案生成之后」的隐藏态，而不是生成之前？这个差距在思考早期更大说明什么？</summary>
+      <p>答案之前的隐藏态只编码「模型倾向于输出什么」，还没承诺具体 token；答案之后的隐藏态已经包含了实际写出的内容与其内部一致性信号，因此更能判断这道题此刻答得对不对（0.85 vs 0.76 AUROC）。早期差距更大（64 token 时 +0.10，1,024 token 时 +0.08）是因为此时模型尚未定型，预答案状态几乎看不出最终会选哪个选项；而早期恰是早停收益最大的位置，所以「答后探针」直接决定了早停的可行性，也额外带来「回看更早正确答案」的能力。</p>
+    </details>
+    <details>
+      <summary>3. 为什么把各项超参分开优化会比联合优化低 2.0 点？举出一个具体的耦合链。</summary>
+      <p>所有决策共享一个平均延迟上限 T。若独立优化停止阈值，实验设计是「每题都思考」，此时为了不误伤难题，停止阈值会偏保守；再独立优化「是否进入思考」的阈值时，思考部分已经很慢，只能少送题进思考。反过来，如果一起调，可以把停止阈值调得更激进（每题单耗下降），于是把省下的预算用来送更多题进思考，整体准确率更高。论文 Table 2 的「分开优化」在 6 个模型×数据集里只有 3 个能达到全长思考准确率，说明这不是噪声而是结构性次优。</p>
+    </details>
+    <details>
+      <summary>4. 为什么「返回更早的中间答案」能在零延迟成本下再加 0.2 点？δ（margin）起什么作用？</summary>
+      <p>探针在每个中间答案后已经算出「该答案正确概率」或 pairwise 分数，回看历史答案只是复用已有预测，不额外跑模型。9.4% 的题会出现连续两次中间答案正确而最终答案被想错，因此若某个更早答案分数显著高于最新答案，就该退回它。margin δ 防止在分数接近时因探针噪声来回切换：只有 <code>r(ŷ*) &gt; r(ŷ_k) + δ</code> 才回退，把「回退」限制在证据足够强的情形。</p>
+    </details>
+    <details>
+      <summary>5. （开放题）把 HAREES 从「端侧单机单题」搬到「服务端高并发推理」，哪些假设会失效？该怎么改预算？</summary>
+      <p>至少三条假设会变：(1) 延迟定义——端侧是单题墙钟秒数，服务端要同时看单请求 P99 与系统吞吐，batching 下每多一个 thinking token 的边际延迟并非常数，且中间答案与 thinking 并行的收益取决于KV cache 与调度；(2) 成本结构——服务端多出的 token 直接对应 GPU 占用与费用，本地「零 token 成本」不再成立，预算应改成「准确率约束下的 token / GPU-秒」多目标；(3) 评判器——长输出（代码、报告）没有稳定的短答案正确性探针，需要单测通过、结构化校验或过程奖励来替代。改造方向是把共享预算从单一平均延迟推广为「按请求 SLA 分层 + 实时负载自适应」的阈值表，并像 <a href="daily-2026-12-29-frontline-tarot.html">Tarot</a> 一样在线监控早停误判率。</p>
+    </details>
+
+    <h2>参考链接</h2>
+    <ul>
+      <li><a href="https://arxiv.org/abs/2612.45020" target="_blank" rel="noopener">arXiv:2612.45020 · HAREES: Harness Optimization for On-Device Reasoning Models（Kenan Alkiek, Moontae Lee, David Jurgens, V. G. Vinod Vydiswaran；University of Michigan / SNU-LG AI Research Center）</a></li>
+      <li>论文涉及的相关工作与基准：<a href="https://arxiv.org/abs/2501.19393" target="_blank" rel="noopener">s1: Simple test-time scaling (2501.19393)</a> · <a href="https://arxiv.org/abs/2201.11903" target="_blank" rel="noopener">Chain-of-Thought (2201.11903)</a> · <a href="https://arxiv.org/abs/2501.12948" target="_blank" rel="noopener">DeepSeek-R1 (2501.12948)</a> · <a href="https://arxiv.org/abs/2009.13081" target="_blank" rel="noopener">MedQA / What Disease does this Patient Have (2009.13081)</a> · <a href="https://arxiv.org/abs/2406.12036" target="_blank" rel="noopener">MedCalc-Bench (2406.12036)</a> · <a href="https://arxiv.org/abs/2406.01574" target="_blank" rel="noopener">MMLU-Pro (2406.01574)</a>（DEER / ThinkSwitcher / DiffAdapt 等见原文参考文献，此处不挂未核实编号）</li>
+      <li>站内：
+        <a href="daily-2026-12-02-harness-model-or-scaffold.html">Model or Scaffold</a> ·
+        <a href="daily-2026-12-07-harness-sensitivity-audit.html">Harness Sensitivity Audit</a> ·
+        <a href="daily-2026-12-08-harness-underpar.html">UnderPar 预算账本</a> ·
+        <a href="daily-2026-12-18-harness-frames-prompt-cache.html">Frames Prompt Cache</a> ·
+        <a href="daily-2026-12-24-harness-glass-box-compaction.html">Glass-Box Compaction</a> ·
+        <a href="daily-2026-12-29-frontline-tarot.html">Tarot 在线过滤与调度</a> ·
+        <a href="daily-2026-12-30-frontline-deleted-rare-successes.html">今日一线：Deleted Rare Successes</a> ·
+        <a href="daily-2026-12-30-algo-x0r.html">今日算法：X0R</a></li>
+    </ul>
+  </article>
+
+  <footer>
+    <p>© 2026 Xuanbo Guo · Built with ♥ and hosted on GitHub Pages</p>
+  </footer>
+
+  <script src="../assets/main.js"></script>
+</body>
+</html>
