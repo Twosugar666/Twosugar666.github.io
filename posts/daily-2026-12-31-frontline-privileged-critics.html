@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>一线追踪｜Privileged PPO：把评分细则、测试补丁、验证脚本只喂给 critic——五个基准涨 0.76–3.37 分、rollout 少 10.4%–18.7%，零分轨迹的梯度投影份额升到 83.5%–95.9% · Xuanbo Guo</title>
+  <link rel="stylesheet" href="../assets/style.css" />
+</head>
+<body>
+  <nav class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="../index.html">Xuanbo&nbsp;Guo</a>
+      <div class="nav-links">
+        <a href="../index.html#blog">Blog</a>
+        <button id="theme-toggle" aria-label="切换主题">◐</button>
+      </div>
+    </div>
+  </nav>
+
+  <article class="post-body">
+    <a class="back-link" href="../index.html#blog">← 返回博客列表</a>
+    <h1>一线追踪｜Privileged PPO：把评分细则、测试补丁、验证脚本只喂给 critic——五个基准涨 0.76–3.37 分、rollout 少 10.4%–18.7%，零分轨迹的梯度投影份额升到 83.5%–95.9%</h1>
+    <p class="post-meta">2026-12-31 · 收藏夹：RL / Agent · 一线追踪<br />
+      来源：Xintong Zhang（Accio Team, Alibaba Group；北京理工大学计算机学院智能信息技术北京市重点实验室，实习期间完成）、Yingqi Peng、Zicheng Liu、Wenhui Chen、Shuyi Ouyang、Zijian Zou、Guannan Zhang、Hongwei Xue（Accio Team, Alibaba Group）、Yuwei Wu、Zhi Gao（北京理工大学）· <em>A Deep Dive into Privileged Critics for Agentic RL</em>（<a href="https://arxiv.org/abs/2612.46772" target="_blank" rel="noopener">arXiv:2612.46772</a> v1，2026-12-29，cs.AI；论文给出 <a href="https://Accio-Lab.github.io/PrivilegedPPO" target="_blank" rel="noopener">项目页</a> 与 <a href="https://github.com/Accio-Lab/PrivilegedPPO" target="_blank" rel="noopener">代码仓库</a>）。
+      论文数字均按原文表格/正文；「box 小实验」一节为本文在 box 上写的纯 Python 数值复算。
+      交叉：
+      <a href="daily-2026-09-16-algo-grpo.html">GRPO</a>、
+      <a href="daily-2026-09-24-algo-rloo.html">RLOO</a>、
+      <a href="daily-2026-10-28-focus-active-critic.html">active critic</a>、
+      <a href="daily-2026-12-04-frontline-tmin-reward-hacking.html">reward hacking</a>、
+      <a href="daily-2026-12-07-frontline-grpo-critical-batch-size.html">关键 batch size</a>、
+      <a href="daily-2026-12-30-frontline-deleted-rare-successes.html">稀有成功裁剪</a>。</p>
+
+    <h2>背景与动机</h2>
+    <p>
+      长程 agent 的 RL 有一个很别扭的处境：一条轨迹可能跨几十轮工具调用，却只有最后一个 terminal reward。用 <a href="daily-2026-09-16-algo-grpo.html">GRPO</a> 就要在同一任务上采多条轨迹做组内比较，每条都可能带昂贵工具调用；用 <a href="https://arxiv.org/abs/1707.06347" target="_blank" rel="noopener">PPO</a>（<a href="https://arxiv.org/abs/1506.02438" target="_blank" rel="noopener">GAE</a>）虽然每条 prompt 只需一条 rollout，却把全部压力压到 critic 身上：它必须从交互历史里猜「这一步到底离满分还有多远」。
+    </p>
+    <p>
+      论文抓住了一个几乎免费的信息源：<strong>用来算 terminal reward 的评分依据本身</strong>。Work General 的 grading rubric、Code 的 test command + test patch、Terminal 的 test command + verification script，本来就在环境里；actor 在训练和部署时只看交互历史，而 <em>Privileged PPO</em> 只把这份 <code>z</code> 额外拼给 critic，不改 reward、不加 rollout、不改 actor 推理流程。这是经典不对称 actor–critic（asymmetric actor–critic）在长程 agent 上的一次系统验证。
+    </p>
+    <ul>
+      <li>为什么历史不够？评分权重可能隐含在 prompt 里（用户只说「写市场趋势报告」，评分却查数字准确性、来源可信度、证据是否支撑结论）；局部工具成功未必累加成最终得分；后续工具输出还可能放大或及时纠错早期错误。</li>
+      <li>与此前的 privileged critic 工作不同：BPCO 在单轮数学上发现「参考答案」提 EV 和 AIME，但 rubric 只提 EV 不提 reward；Le Critique 讨论过 verifier rubric 却只测了参考答案和已解数独盘面；本文在三个长程 agent 域直接隔离「评分依据」的贡献。</li>
+      <li>与 <a href="daily-2026-12-30-frontline-deleted-rare-successes.html">稀有成功裁剪</a> 对照：那篇研究「裁剪怎样改变梯度」，这篇研究「critic 的输入怎样改变梯度」，两者都指向同一个结论——agentic RL 里，收益往往来自 advantage 的重新分配，而不只是 reward 定义。</li>
+    </ul>
+
+    <h2>机制拆解</h2>
+    <h3>① 三域的评分依据与 advantage 恒等式</h3>
+    <p>设任务评分依据为 <code>z</code>，terminal reward <code>R = ℛ(τ, z)</code>；标准 critic 估计 <code>V^π(h_t) = E_π[R | h_t]</code>，特权 critic 估计 <code>V^π(h_t, z) = E_π[R | h_t, Z=z]</code>。两者都取 <code>γ = λ_GAE = λ_target = 1</code>，并沿用 BPCO 的有界 critic 把输出约束在 <code>(0,1)</code>。</p>
+    <table>
+      <thead><tr><th>域</th><th>终端评分方式</th><th>只给 critic 的特权输入 z</th><th>评测基准</th></tr></thead>
+      <tbody>
+        <tr><td>Work General</td><td>rubric 打分</td><td>grading rubric（列出得分主张/交付物）</td><td>JobBench、OfficeQA Pro v1</td></tr>
+        <tr><td>Code</td><td>功能测试</td><td>test command + test patch（含 issue 未写的边界用例）</td><td>SWE-bench Verified、SWE-bench Pro</td></tr>
+        <tr><td>Terminal</td><td>环境验证</td><td>test command + verification script（查最终环境属性）</td><td>Terminal-Bench 2.1</td></tr>
+      </tbody>
+    </table>
+    <p>在完整回合、<code>γ=1</code> 时 GAE 望远镜求和给出 <code>Â_t = G_t − v_t = R − v_t</code>，于是 <code>z</code> 虽然不进 actor、不改 <code>R</code>，却通过 <code>v_t</code> 改变整条轨迹每个 token 的 advantage：</p>
+    <pre><code>Â_t^std = R − v_t^std,     Â_t^priv = R − v_t^priv
+d_it = Â_it^priv − Â_it^std = v_it^std − v_it^priv        (Eq.8)
+g_i^priv − g_i^std = (1/T_i) Σ_t d_it · s_it,  s_it = ∇θ log πθ(a_it|h_it)   (Eq.10)
+d_it = d̄_i + (d_it − d̄_i)  ⟹  d̄_i · s̄_i 是「整条轨迹整体抬升/压低」项   (Eq.11)</code></pre>
+    <p>特权 <code>z</code> 是<span>任务定义中固定的评分规范</span>，不含对本次 rollout 的判定；agent 跑测试得到的输出只作为后续历史里的工具结果进入，不构成「偷看答案」。</p>
+
+    <h3>② 为什么评分依据能补上历史表示的缺口（Eq.9）</h3>
+    <p>把 critic 对历史的有限提取能力写成固定表示 <code>U_t = ψ(h_t)</code>，定义理想值 <code>V_t = E[R | U_t]</code>、<code>V_t^Z = E[R | U_t, Z]</code>、修正量 <code>Δ_t = V_t^Z − V_t</code>。由 <code>Δ_t = E[R − V_t | U_t, Z]</code>，对 <code>(U_t, Z)</code> 取条件期望即得：</p>
+    <pre><code>E[(R − V_t) · Δ_t] = E[Δ_t²] ≥ 0     (Eq.9)
+E[Δ_t²] = Cov(E[R|𝒯], E[Δ_t|𝒯])  +  E[Cov(R, Δ_t | 𝒯)]
+          └──── between tasks ────┘     └──── within tasks ────┘</code></pre>
+    <p>只要 <code>Pr(V_t^Z ≠ V_t) &gt; 0</code>，评分依据就解释了历史表示没解释掉的期望回报。按任务身份 <code>𝒯</code> 分解协方差后，两项各自都可能为负、和一定非负——这也预告了后文「EV 增益与任务分增益不单调对应」的现象。</p>
+
+    <h3>③ 实验配置：单模型、单 rollout、统一超参</h3>
+    <p>用 Dressage 做多轮 rollout 与 PPO 训练，起始模型均为 <code>MiMo-V2.6-Distill-Qwen-9B</code>；Work General 用 MiMo-V2.6-RL-oss 的 General 子集，Code 用其 Code 子集，Terminal 用 TMax（<a href="https://arxiv.org/abs/2606.23321" target="_blank" rel="noopener">arXiv:2606.23321</a>）。两个 PPO 变体共享下表超参，唯一变量是 critic 是否拼入 <code>z</code>。</p>
+    <table>
+      <thead><tr><th>超参</th><th>值</th><th>超参</th><th>值</th></tr></thead>
+      <tbody>
+        <tr><td>rollout batch size</td><td>128</td><td>每 prompt rollout 数</td><td>1</td></tr>
+        <tr><td>actor / critic lr</td><td>1e-6 / 1e-5</td><td>γ、λ_GAE、λ_target</td><td>1 / 1 / 1</td></tr>
+        <tr><td>critic 输出范围</td><td>(0, 1)</td><td>critic warm-up</td><td>10 步</td></tr>
+      </tbody>
+    </table>
+
+    <h2>实验与数字</h2>
+    <h3>① 五个留-out 基准全线正增益</h3>
+    <p>评测 checkpoint：Work General 取 step 160，Code 与 Terminal 取 step 150；Base 为 MiMo-V2.6-Distill-Qwen-9B。表 3 中 <code>Gain</code> 是未舍入差，故 OfficeQA Pro v1 的 25.6→26.3 对应原文 +0.76（显示为 +0.8），JobBench 19.2→22.2 对应 +3.02，Terminal-Bench 2.1 49.4→52.8 对应 +3.37。</p>
+    <table>
+      <thead><tr><th>基准</th><th>Base</th><th>Standard PPO</th><th>Privileged PPO</th><th>原文 Gain</th></tr></thead>
+      <tbody>
+        <tr><td>JobBench</td><td>17.1</td><td>19.2</td><td>22.2</td><td>+3.0（+3.02）</td></tr>
+        <tr><td>OfficeQA Pro v1</td><td>21.1</td><td>25.6</td><td>26.3</td><td>+0.8（+0.76）</td></tr>
+        <tr><td>SWE-bench Verified</td><td>64.2</td><td>65.6</td><td>66.6</td><td>+1.0</td></tr>
+        <tr><td>SWE-bench Pro</td><td>45.0</td><td>46.2</td><td>47.6</td><td>+1.4</td></tr>
+        <tr><td>Terminal-Bench 2.1</td><td>36.0</td><td>49.4</td><td>52.8</td><td>+3.4（+3.37）</td></tr>
+      </tbody>
+    </table>
+    <p>训练区间均值（表 4，Gain 按未舍入值计算）：Work General 的 reward 0.7206→0.7400（+0.0195）、EV 0.2568→0.2916（+0.0348）；Code 的 reward 0.3643→0.3908（+0.0264）、EV 0.1782→0.1912（+0.0129）；Terminal 的 reward 0.3937→0.4506（+0.0569）、EV 0.1668→0.2145（+0.0477）。</p>
+
+    <h3>② EV 增益最大的域，任务分增益反而小</h3>
+    <p>Work General 的 EV 增益（+0.0348）几乎是 Code（+0.0129）的三倍，但训练 reward 增益（+0.0195）小于 Code（+0.0264），基准增益也只在 JobBench / OfficeQA 上 +3.02 / +0.76。相反 Code 的 EV 涨幅最小，同任务轨迹排序却提升最多（下文 +21.9 pp）。作者据此强调：EV 与同任务排序准确率是互补的 critic 质量指标，不能只看 EV 决定要不要上特权输入。</p>
+
+    <h3>③ 样本效率：达到同一训练奖励目标少 10.4%–18.7% rollout</h3>
+    <p>目标定义为 Standard PPO 在 step 160（Work General）或 step 150（Code/Terminal）的 trailing 20-step 均值；记录连续 5 步首次达到该未舍入目标的步数，并计入 critic warm-up 前的所有 rollout。节省比例：Work General 13.25%、Code 18.71%、Terminal 10.37%。Code 域最大：Privileged 用 16,128 条 vs Standard 19,840 条，即 <code>1 − 16128/19840 = 18.7097%</code>。</p>
+
+    <h3>④ 同任务内排序：384 对轨迹从 63.5% 提到 78.4%</h3>
+    <p>在 step 150 对三域各 128 对同任务轨迹（共 384 对）用固定 actor 采样，三个读值策略：<code>Final</code>（最终轮首个 token 前的 critic 值）、<code>Matched</code>（两轨迹第 <code>min(N₁,N₂)</code> 轮的值）、<code>Mean</code>（全部 actor token 的均值）。判对条件是高 terminal reward 的轨迹拿到更高 critic 值。</p>
+    <table>
+      <thead><tr><th>域</th><th>Final Std / Priv</th><th>Mean Std / Priv</th><th>Final 增益</th><th>Matched 增益</th><th>Mean 增益</th></tr></thead>
+      <tbody>
+        <tr><td>Work General</td><td>69.9 / 76.6</td><td>68.8 / 80.5</td><td>+6.6 pp</td><td>+5.5 pp</td><td>+11.7 pp</td></tr>
+        <tr><td>Code</td><td>60.5 / 78.1</td><td>55.5 / 77.3</td><td>+17.6 pp</td><td>+16.0 pp</td><td>+21.9 pp</td></tr>
+        <tr><td>Terminal</td><td>65.2 / 82.0</td><td>66.4 / 77.3</td><td>+16.8 pp</td><td>+3.9 pp</td><td>+10.9 pp</td></tr>
+      </tbody>
+    </table>
+    <p>按 128/128/128 加权，<code>Mean</code> 策略三域合计 63.57%→78.37%，对应原文 63.5%→78.4%（舍入差 0.07 pp，因各域增益按未舍入值算）。</p>
+
+    <h3>⑤ 机制归因：轨迹均值偏移解释 76.2%–83.5% 的 advantage 变化</h3>
+    <p>在 step 150 用标准 actor 的同一批轨迹分别跑两个 critic（不按 reward 过滤、每条轨迹等权）：<code>d̄_i</code> 的均值偏移解释了 raw advantage 均方变化的 76.2%（Work General）、83.5%（Code）、76.5%（Terminal）。在梯度回放实验中，<em>零分轨迹</em>占 batch 梯度投影的份额在三个域全线上移：Work General 61.51%→83.54%（+22.03 pp）、Code 58.44%→85.27%（+26.83 pp）、Terminal 72.73%→95.93%（+23.20 pp）。在 Code 与 Terminal，每个回放 batch 都上升；step 150 切 critic 后失败尝试的平均梯度范数分别 +28.5% 与 +35.1%，而成功尝试的梯度减弱。</p>
+    <p>直观解释：对 <code>R=0</code> 的失败轨迹，<code>v_t</code> 估得越高，<code>Â_t = −v_t</code> 越负，actor 受到的负反馈越强，从而少重复无效策略、把概率质量让给其他解法。这与 <a href="daily-2026-12-04-frontline-tmin-reward-hacking.html">reward hacking</a> 和 <a href="daily-2026-12-07-frontline-grpo-critical-batch-size.html">关键 batch size</a> 共同构成「同一 rollout 预算下，估计器质量决定有效样本量」的图谱。</p>
+
+    <h2>box 小实验（纯 Python 复算，非论文实测）</h2>
+    <p>为核对式 (9)、式 (10–11) 与表 3/4/5/8 的算术，在 box 上写了 <code>/tmp/box_20261231.py</code>（seed 20261231，无 numpy 依赖）实跑，结果如下，仅用于验证公式与表格自洽，<strong>不是论文实验的复现</strong>。</p>
+    <pre><code>Eq.9 check: E[(R-V)Delta]=0.0021701389, E[Delta^2]=0.0021701389, diff=4.34e-19
+Eq.10-11: grad change=0.023750 = mean-shift -0.001687 + residual 0.025438, err=3.47e-18
+Table3 gains: JobBench +3.00, OfficeQA Pro v1 +0.70, SWE-bench Verified +1.00,
+              SWE-bench Pro +1.40, Terminal-Bench 2.1 +3.40
+Rollout saving Code: 1 - 16128/19840 = 18.7097%
+Table5 Mean weighted over 384 pairs: std=63.57%, priv=78.37% (paper 63.5/78.4)
+Zero-reward grad share delta (pp): +22.03, +26.83, +23.20</code></pre>
+    <p>其中 OfficeQA Pro v1 的 25.6→26.3 按表内舍入值相减是 +0.70，而论文表 3 的 Gain +0.8 来自未舍入差 +0.76；JobBench 与 Terminal-Bench 2.1 同理存在 ±0.02–0.04 的舍入差，文中已逐处按原文 Gain 标注。</p>
+
+    <h2>几个值得追问的问题</h2>
+    <details>
+      <summary>1. 把 rubric / 测试补丁喂给 critic，算不算「作弊」或泄露测试集？</summary>
+      <p>作者的设计严格限定在训练环境里：这些评分依据本来就是环境用来计算 terminal reward 的 <code>z</code>，在训练时可得；actor 既看不到 <code>z</code>，部署时也不依赖它，因此推理侧零改动。真正需要警惕的是泛化边界——如果线上任务的评分标准并不像训练 rubric 那样显式，特权 critic 带来的 advantage 塑形是否还能迁移，论文没有测试。此外，<code>z</code> 若包含测试补丁，本质上是把「隐藏测试」暴露给了 critic 而非 actor，这要求训练与评测的测试集完全隔离；从数据流看它更接近 <a href="daily-2026-11-26-frontline-rlvb-posterior-reward.html">模拟器精确奖励</a> 一类特权信息，而不是给 actor 开卷。</p>
+    </details>
+    <details>
+      <summary>2. 为什么 Code 的 EV 只涨 0.0129，却在同任务排序上暴涨 21.9 pp？</summary>
+      <p>EV 是全局方差解释率 <code>1 − Var(R−v_t)/Var(R)</code>，受跨任务难度差异主导；而 <code>test patch</code> 给出的边界用例恰恰帮助 critic 区分「同一个 issue 上哪个补丁能过」这类同任务细粒度差异。式 (9) 的 between/within 分解正好允许两分量不同向：同一份 <code>z</code> 可以主要提升 within-task 协方差，而对总体 EV 贡献有限。这也解释了为什么作者建议同时报告 EV 与同任务排序准确率，而不是只看 EV 决定 critic 架构。</p>
+    </details>
+    <details>
+      <summary>3. 为什么轨迹均值偏移 d̄_i 能解释 76%–84% 的 advantage 变化，而不是逐 token 重排？</summary>
+      <p>在本设定 <code>γ=λ=1</code> 下 <code>Â_t = R − v_t</code>；特权输入的引入主要改变 critic 对「这条轨迹整体能不能成」的判断，因此 <code>v_it^std − v_it^priv</code> 在一条轨迹内高度相关，均值 <code>d̄_i</code> 占大部分能量。式 (11) 表明 <code>d̄_i·s̄_i</code> 等价于对整条轨迹的平均 log-prob 加权——也就是逐条轨迹调整「推还是拉」的力度，而非分配哪几个 token 更该学。这与 <a href="daily-2026-12-30-frontline-deleted-rare-successes.html">TAM 保护稀有成功</a> 的结论互补：两者都是通过轨迹级 advantage  uplift 改变负样本权重。</p>
+    </details>
+    <details>
+      <summary>4. 作者自己列出的局限有哪些？下一步该怎么验证？</summary>
+      <p>原文明确写了三条：只覆盖三个 agent 域、单一模型尺寸（9B）与单一 PPO 配置、每方法每域仅一次训练运行。因此 0.76–3.37 分的增益不能当统计显著的普适结论；尤其 Code / Terminal 的绝对分差只有 1–3 分，单次 run 的方差可能不小。后续验证建议：多 seed 配对重复并报告置信区间；把 <code>z</code> 的三种形式（rubric / 测试命令 / 补丁或验证脚本）拆开做因子消融；在 <a href="daily-2026-12-25-frontline-async-rl-node-balance.html">异步 RL</a> 与 <a href="daily-2026-12-07-frontline-grpo-critical-batch-size.html">更大 rollout batch</a> 下测「critic 额外计算 vs 省下的 rollout」的净墙钟收益；以及测试特权 critic 是否会把失败模式从「漏检」推向「过度惩罚」。</p>
+    </details>
+
+    <h2>参考链接</h2>
+    <ul>
+      <li><a href="https://arxiv.org/abs/2612.46772" target="_blank" rel="noopener">arXiv:2612.46772 · A Deep Dive into Privileged Critics for Agentic RL（Xintong Zhang、Yingqi Peng、Zicheng Liu、Wenhui Chen、Shuyi Ouyang、Zijian Zou、Guannan Zhang、Yuwei Wu、Zhi Gao、Hongwei Xue；Accio Team, Alibaba Group / Beijing Institute of Technology）</a>；论文提供的 <a href="https://Accio-Lab.github.io/PrivilegedPPO" target="_blank" rel="noopener">项目页</a> 与 <a href="https://github.com/Accio-Lab/PrivilegedPPO" target="_blank" rel="noopener">GitHub</a>。</li>
+      <li>方法相关的经典与原文引用：<a href="https://arxiv.org/abs/1707.06347" target="_blank" rel="noopener">PPO (1707.06347)</a> · <a href="https://arxiv.org/abs/1506.02438" target="_blank" rel="noopener">GAE (1506.02438)</a> · <a href="https://arxiv.org/abs/2402.03300" target="_blank" rel="noopener">GRPO / DeepSeekMath (2402.03300)</a> · <a href="https://arxiv.org/abs/2607.07508" target="_blank" rel="noopener">SAO (2607.07508)</a> · <a href="https://arxiv.org/abs/2310.06770" target="_blank" rel="noopener">SWE-bench (2310.06770)</a> · <a href="https://arxiv.org/abs/2606.23321" target="_blank" rel="noopener">TMax (2606.23321)</a> · <a href="https://arxiv.org/abs/2412.21139" target="_blank" rel="noopener">SWE-Gym (2412.21139)</a>（Dressage、MiMo-V2.6、JobBench、OfficeQA Pro v1、SWE-bench Pro、Terminal-Bench 2.1 按原文引用，未核实编号不挂链）。</li>
+      <li>站内：
+        <a href="daily-2026-09-16-algo-grpo.html">GRPO</a> ·
+        <a href="daily-2026-09-24-algo-rloo.html">RLOO</a> ·
+        <a href="daily-2026-10-28-focus-active-critic.html">active critic</a> ·
+        <a href="daily-2026-11-26-frontline-rlvb-posterior-reward.html">RLVB 精确后验奖励</a> ·
+        <a href="daily-2026-12-04-frontline-tmin-reward-hacking.html">TMin reward hacking</a> ·
+        <a href="daily-2026-12-07-frontline-grpo-critical-batch-size.html">关键 batch size</a> ·
+        <a href="daily-2026-12-25-frontline-async-rl-node-balance.html">异步 RL 节点比</a> ·
+        <a href="daily-2026-12-30-frontline-deleted-rare-successes.html">今日前一日：稀有成功裁剪</a> ·
+        <a href="daily-2026-12-31-harness-interrupted-tool-calls.html">今日 Harness：中断工具调用</a> ·
+        <a href="daily-2026-12-31-algo-bfps-context-parallel.html">今日算法：BFPS</a>。</li>
+    </ul>
+  </article>
+
+  <footer>
+    <p>© 2026 Xuanbo Guo · Built with ♥ and hosted on GitHub Pages</p>
+  </footer>
+
+  <script src="../assets/main.js"></script>
+</body>
+</html>

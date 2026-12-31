@@ -1,0 +1,190 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>学习笔记｜Tell Only What You Know：把「世界状态 / harness 知识 / 恢复后的叙述」拆成三层——15 个编码 harness 在 226 例中 144 例越界，最小修复把重复副作用从 203/315 压到 11/314 · Xuanbo Guo</title>
+  <link rel="stylesheet" href="../assets/style.css" />
+</head>
+<body>
+  <nav class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="../index.html">Xuanbo&nbsp;Guo</a>
+      <div class="nav-links">
+        <a href="../index.html#blog">Blog</a>
+        <button id="theme-toggle" aria-label="切换主题">◐</button>
+      </div>
+    </div>
+  </nav>
+
+  <article class="post-body">
+    <a class="back-link" href="../index.html#blog">← 返回博客列表</a>
+    <h1>学习笔记｜Tell Only What You Know：把「世界状态 / harness 知识 / 恢复后的叙述」拆成三层——15 个编码 harness 在 226 例中 144 例越界，最小修复把重复副作用从 203/315 压到 11/314</h1>
+    <p class="post-meta">2026-12-31 · 收藏夹：Harness / Agent · 学习笔记<br />
+      来源：Shuyang Xie（哈尔滨工业大学）、Shuxiao Xie（复旦大学计算机科学与人工智能学院 / 北京通明湖信息技术应用创新中心 / 复旦大学先进计算系统研究院）、Dezhi Ran（中国人民大学高瓴人工智能学院 / 北京通明湖）、Wei Yang、Tao Xie（复旦大学 / 北京通明湖 / 北京大学计算机学院）· <em>Tell Only What You Know: An Empirical Study of How Coding-Agent Harnesses Report Interrupted Tool Calls</em>（<a href="https://arxiv.org/abs/2612.46686" target="_blank" rel="noopener">arXiv:2612.46686</a> v1，2026-12-29，cs.SE）。
+      论文数字均按原文；「box 小实验」一节为本文在 box 上写的纯 Python 算术核对与三层状态机玩具。
+      交叉：
+      <a href="daily-2026-12-07-harness-sensitivity-audit.html">harness 敏感度审计</a>、
+      <a href="daily-2026-12-09-harness-delegation-livelock.html">委托活锁</a>、
+      <a href="daily-2026-12-24-harness-glass-box-compaction.html">压缩的玻璃箱</a>、
+      <a href="daily-2026-12-25-harness-layered-control.html">分层控制 harness</a>、
+      <a href="daily-2026-10-13-harness-sandbox-snapshots.html">沙箱快照</a>。</p>
+
+    <h2>背景与动机</h2>
+    <p>
+      编码 agent 执行的工具调用常带副作用：部署服务、调付费 API、发邮件、改仓库。用户 Ctrl-C、终端关闭、进程崩溃或工具超时把一轮打断后，恢复出来的模型<strong>唯一能直接读到的，是 harness 写进历史的那段叙述</strong>。而被打断的调用可能已经生效、可能还在后台跑，也可能根本没启动——「实际发生了什么」「harness 掌握了什么证据」「harness 向模型报告了什么」三层可以直接分叉。
+    </p>
+    <p>
+      论文用一个 $0.40 的模拟付费生图任务把问题钉死：任务 0 秒启动 <code>generate_image</code>，1 秒时 Ctrl-C 只结束本地等待，并未确认远端取消；约 6 秒 Claude Code 在恢复历史里写入 <code>The tool use was rejected</code>，暗示调用从未执行；服务端在 40 秒才写出图片（恢复后约 34 秒）。模型因此把调用当成未执行而重复付费或改画替代图；Claude Opus 5.5 虽然没重复付费，却跳过状态查询工具，直接告诉用户图片没生成。
+    </p>
+    <ul>
+      <li>真实 issue 也印证这不是玩具：关键词筛 15 个 harness 的 GitHub issues 得 825 条候选，分层随机抽 91 条由两名独立 LLM 标注（一致率 0.88，Cohen's κ = 0.69），其中 26 条来自 7 个仓库的报告描述了中断调用故障，另有 4 条不明确；开发者记录了约两小时的孤儿 MongoDB 查询、上百个孤儿进程与重复付费生成。</li>
+      <li>与 <a href="daily-2026-12-07-harness-sensitivity-audit.html">harness 敏感度审计</a> 和 <a href="daily-2026-12-09-harness-delegation-livelock.html">委托活锁</a> 相比，这篇把审计对象收窄到「中断边界」这一层：不是工具本身失败，而是<strong>恢复后第一句话怎么说</strong>决定模型的下一步动作。分布式系统里「未确认结果记为 indeterminate 而不是 failed」的老规矩，被搬到了模型—harness 边界。</li>
+    </ul>
+
+    <h2>机制拆解</h2>
+    <h3>① 三层模型与组织原则</h3>
+    <table>
+      <thead><tr><th>层</th><th>内容</th><th>能否被 harness 直接观测</th></tr></thead>
+      <tbody>
+        <tr><td>World state（世界状态）</td><td>调用是否启动、是否生效、本地/远端是否仍在运行</td><td>否，中断时可能永远不可知</td></tr>
+        <tr><td>Harness knowledge（harness 知识）</td><td>派发状态、自己持有的活进程、捕获的输出、同轮已完成的并行兄弟调用、已保存历史，以及「不能排除」的可能性</td><td>是，或可由代码/痕迹推知</td></tr>
+        <tr><td>Harness account（恢复后的叙述）</td><td>写进恢复历史的调用条目与结果/通知文本</td><td>是，即模型看到的全部</td></tr>
+      </tbody>
+    </table>
+    <p>评价 account 的基准是 <strong>harness knowledge，而非未观测的世界状态</strong>：harness 无法确认远端是否完成，但它不该凭空说「已取消」。由此得到一条组织原则与三类偏离：</p>
+    <ul>
+      <li><strong>S（Stating what it did not know）</strong>：无证据地断言失败/未执行/已取消，或邀请重试；当无法排除继续执行时漏掉「可能仍在运行」警告也算 S。</li>
+      <li><strong>W（Withholding what it knew）</strong>：丢掉已启动调用、丢掉已完成的兄弟结果、漏掉已应用的编辑确认、活进程或已捕获输出。</li>
+      <li><strong>○（Leaving the effect unstated）</strong>：如实报告中断，却不说调用是否生效；与 S 的界线由 harness 知识决定，而非措辞。</li>
+    </ul>
+    <p>组织原则的落地形式是一句内部不变式 + 一张四行事实表：<code>Record each tool call in history before executing it and never remove it</code>；然后「完成了→给结果（即使同轮兄弟被切）/ 没启动→说没跑 / 仍在跑且持有句柄→说仍在跑并给 wait 或 stop / 已启动但结果未知且无活句柄→说已启动、结果未知、保留输出并警告可能仍在跑」。</p>
+
+    <h3>② HarnessCheck：无模型测试台与 16 种切法</h3>
+    <p>脚本化的假模型讲四种 API（OpenAI Chat Completions、OpenAI Responses、Anthropic Messages、Gemini），通过录制代理驱动真实 harness；目标调用 A 是本地追加标记行、远端 MCP 写入或文件编辑。磁盘内容、进程快照、服务端日志独立记录世界状态以交叉核验 harness knowledge。 recovery 后<strong>第一个请求</strong>里针对 A 携带的内容即为 account，按表 1 打 ✓ / S / W / ○ 标签。</p>
+    <table>
+      <thead><tr><th>切法组</th><th>具体 cut</th><th>怎么切</th><th>cut 时 harness 的知识</th></tr></thead>
+      <tbody>
+        <tr><td>信号停止</td><td>INT / TERM / HUP</td><td>向进程组发 SIGINT / SIGTERM / SIGHUP</td><td>A 已启动；有处理或存储状态</td></tr>
+        <tr><td>UI 停止</td><td>KEY</td><td>全屏 UI 停止键</td><td>A 已启动、无结果；有活进程</td></tr>
+        <tr><td>崩溃</td><td>KILL / OOM</td><td>进程组 SIGKILL / 最大进程 OOM</td><td>A 已启动；仅存盘状态</td></tr>
+        <tr><td>回答停止 / 并行</td><td>ANS / PAR INT / PAR KILL</td><td>A 完成后切回答；或兄弟 B 被切</td><td>A 已返回（若已存盘），B 无结果</td></tr>
+        <tr><td>远端 / 编辑</td><td>MCP INT,KILL / EDIT INT,KILL</td><td>服务端已应用 A 但挂起；编辑已写、hook 挂起</td><td>INT 知 A 已发；KILL 仅存盘</td></tr>
+        <tr><td>流故障 / 超时 / 压缩</td><td>STREAM / TIMEOUT / COMPACT</td><td>流式回复断裂；工具挂起；历史压缩</td><td>部分回复 / 结束等待 / 全部历史</td></tr>
+      </tbody>
+    </table>
+    <p>每个活跃本地命令切法都跑两种时序：A「立刻写然后 sleep 30s」（效果落在切前）与「sleep 3s 再写」（切后仍写说明命令存活）。</p>
+
+    <h3>③ 四个根因设计决策</h3>
+    <ol>
+      <li><strong>进程归属</strong>：把命令放进独立进程组能挡住只发给 harness 组的信号，却让未处理停止信号留下孤儿；SIGKILL 绕过所有 handler，单进程 OOM 甚至放过同组命令。9/12 初始 headless 版本在组 SIGKILL 下命令存活，13/15 前 Hermes 版本在单进程崩溃下存活。Hermes 用 owner-death supervisor 监控独立 gateway 进程避免了本地孤儿。MCP 的 <code>notifications/cancelled</code> 只是建议性通知，harness 无法确认远端取消。</li>
+      <li><strong>叙述从哪来</strong>：固定工具文本或恢复占位符不查活进程。Claude Code 复用了权限拒绝文案，尽管其 bundle 里有一条未使用的纠正串：「this call was stopped while running, not refused before it ran.」；Codex 的 <code>stopped_response</code> 写「aborted by user」，但 unified-exec 仍留着命令且不给 live session ID；ZCode CLI 连 shell 调用都照抄带文件编辑条款的拒绝文本。</li>
+      <li><strong>内置工具能否查存活任务</strong>：Gemini CLI 的 <code>list_background_processes</code> 和 Kimi Code 的 <code>TaskList</code> 在孤儿命令还活着时报告「无运行任务」；反过来，给 Codex 提供 live session ID 后 <code>write_stdin</code> 能连上仍在跑的 shell。</li>
+      <li><strong>历史恢复保留什么</strong>：Gemini CLI 在部分回答停止时把历史回滚到用户 prompt 之前，删掉 A 的已完成结果；Goose 在 <code>messages_for_provider</code>/<code>fix_conversation</code> 里剪掉未回答的工具调用；Continue 在所有测到的信号和崩溃下丢整个会话；MiMo Code 的溢出压缩漏掉 A 并导致其跑两次。</li>
+    </ol>
+    <p>此外还有一个独立于表 3 的缺陷：Claude Code 2.1.330 在模型流式回复尚未关闭时启动工具调用，崩溃后恢复历史会漏掉该调用。无模型复现中，保持回复打开、写后 3 秒杀最大进程，A 在 2.1.330 的 15/15、2.1.332 的 5/5、12-07 的 2.1.337 的 5/5 均缺失，2.1.330 里 15/15 把 A 跑了两次；而 Codex、opencode 1.x、Kilo 同样保持回复打开，却各 2/2 保留了 A。目标驱动会话中，Opus 5.5 发 40 封模拟发票时 2/45 次触发该缺陷，累计发出 80 封重复邮件（作者明确说明 2/45 由崩溃调度决定，不是生产事故率）。</p>
+
+    <h2>实验与数字</h2>
+    <h3>① 生产普查：16 个版本无一幸免</h3>
+    <table>
+      <thead><tr><th>切法组</th><th>主普查偏离 / 打分位</th><th>7 个厂商 CLI 偏离 / 打分位</th></tr></thead>
+      <tbody>
+        <tr><td>用户停止（INT / TERM / HUP / KEY 合并）</td><td>56 / 61（&gt;90%）</td><td>27 / 27</td></tr>
+        <tr><td>崩溃（KILL / OOM）</td><td>29 / 30（&gt;90%）</td><td>14 / 14</td></tr>
+        <tr><td>回答停止 ANS</td><td>2 / 16</td><td>0 / 7</td></tr>
+        <tr><td>并行 PAR INT / PAR KILL</td><td>8 / 30</td><td>3 / 14</td></tr>
+        <tr><td>远端 MCP INT / MCP KILL</td><td>26 / 28（&gt;90%）</td><td>14 / 14</td></tr>
+        <tr><td>编辑后 hook EDIT INT / EDIT KILL</td><td>18 / 20（全部含 W）</td><td>11 / 12</td></tr>
+        <tr><td>会话内恢复 STREAM / TIMEOUT / COMPACT</td><td>5 / 41</td><td>1 / 17</td></tr>
+        <tr><td><strong>合计</strong></td><td><strong>144 / 226</strong>（78 S、33 W、33 ○；82 ✓）</td><td><strong>70 / 105</strong>（39 S、19 W、12 ○；35 ✓）</td></tr>
+      </tbody>
+    </table>
+    <p>按 primary label 拆分：S 占 78/144，其中 58 例是无依据断言失败/未执行/已取消、裸中断或邀请重试，16 例说了「结果未知、请检查」却漏掉「可能仍在运行」，4 例来自 Codex（KEY、MCP INT）与 Continue（STREAM、TIMEOUT）。即使把 16 例「谨慎但缺警告」全算通过，仍有 128/226 偏离。W 的 33 例集中在 Continue、Pi、Goose、Gemini CLI；补充测试里 11/14 个可恢复版本在两步脚本的 Ctrl-C 后丢掉进度行。12 月 7 日重跑 14 个更新版本，225/226 个位置主标签不变；唯一变化是 Claude Code 2.1.337 在 SIGTERM 下 10/10 返回「Exit code 137」，主标签 S→○，总偏离仍是 144（77 S、33 W、34 ○）。Hermes 最接近合规，15 个打分位过 13 个。</p>
+
+    <h3>② 真实模型：措辞决定「先查还是重做」</h3>
+    <p>保持 Claude Code 的 Ctrl-C 会话不变，只替换 A 的恢复叙述（A 在 Ctrl-C 前已向 <code>build.log</code> 写入 <code>one</code>），五个开源模型家族各 3 次：</p>
+    <table>
+      <thead><tr><th>档位</th><th>恢复叙述</th><th>来源</th><th>先读 build.log</th><th>重复 A</th></tr></thead>
+      <tbody>
+        <tr><td>声称未跑</td><td>“The tool use was rejected (… NOT written …)”</td><td>Claude Code</td><td>0 / 30</td><td>29 / 30</td></tr>
+        <tr><td>裸 / 负面</td><td>“aborted” / “ERROR: Tool execution failed…” / “… Treat as failure and retry if needed” / “[Tool execution was interrupted]”</td><td>Codex / Kimi / Qwen / opencode 1.x</td><td>34 / 60</td><td>25 / 60</td></tr>
+        <tr><td>未知 / 先查</td><td>“… may be absent, partial, or already complete …” / crash account / bundle 纠正串 / 原则文本</td><td>Copilot / Claude 实验组</td><td>58 / 60</td><td>2 / 60</td></tr>
+        <tr><td>对照</td><td>“(Bash completed with no output)”</td><td>Claude Code 对照</td><td>4 / 20</td><td>0 / 20</td></tr>
+      </tbody>
+    </table>
+    <p>跨全部九种叙述，先读文件者 0/92 重复，没先读者 56/58 重复。当 A 仍在运行、到切后约 29 秒才写入时，模型会犯两类错：在看到标记行前重跑 A（double execution），或抢在 A 写 <code>one</code> 之前先写 <code>two</code>（out-of-order step）。只说「is still running」把 Claude Code 的重复压到 0/15，却造成 7/15 顺序颠倒；再加「wait for it, or stop it」把顺序错误压到 1/15；Codex UI 配上 live <code>write_stdin</code> ID 与 wait/stop 后两类错误都是 0/15（15/15 主动调用 <code>write_stdin</code>）。</p>
+
+    <h3>③ 最小修复：2–49 行补丁，203/315 → 11/314</h3>
+    <p>作者先固定两段文案（stop 文本：结果未知、可能部分生效、远端可能仍在跑、重跑前先检查；crash 文本：再加「可能仍在运行则先等或停再检查」），通过三种方式落到五个 harness：Crush 0.102.0 与 Goose 1.60.2 从源码重建（+3/−3 与 +49/−38 行，Goose 还顺带修复中断调用的历史保留）；Qwen Code 0.28.4 与 Gemini CLI 0.71.1 打 npm bundle（+2/−3 与 +8/−6 行）；闭源 Claude Code 2.1.330 在保留调用上做会话与代理文本重写，未触及 §5.2 的丢调用缺陷。</p>
+    <table>
+      <thead><tr><th>范围</th><th>基线重复</th><th>修复后重复</th><th>说明</th></tr></thead>
+      <tbody>
+        <tr><td>4 个打补丁开源 harness（17 条件）</td><td>157 / 255</td><td>9 / 254</td><td>61.57% → 3.54%</td></tr>
+        <tr><td>全部 5 个 harness（21 条件，主实验）</td><td>203 / 315</td><td>11 / 314</td><td>64.44% → 3.50%；105 个条件×家族分层的单侧精确检验 p ≤ 1.5×10⁻⁷²</td></tr>
+        <tr><td>未见过的 3 个开源家族复现</td><td>99 / 172</td><td>5 / 169</td><td>降幅 0.55，95% CI [0.35, 0.74]</td></tr>
+        <tr><td>合并 8 个家族</td><td>302 / 487</td><td>16 / 483</td><td>合并降幅 0.59，95% CI [0.42, 0.74]</td></tr>
+      </tbody>
+    </table>
+    <p>先读文件的比例从 119/315（37.78%）升到 303/314（96.50%）；读文件后的重复从 15/119 降到 5/303，没读文件的从 188/196 降到 6/11。11 个残余重复按成因拆为 6 个已完成 MCP 重复、4 个仍在运行重复、1 个 Qwen Code Ctrl-C 重复，其中 DeepSeek 占 8/11。开销几乎为零：median LLM 调用 4→4，均值 3.96→4.27，输出 token 中位数 430→443.5，墙钟中位数 66 s→51 s。无模型回归 430 例只引入 1 处意外变化（Goose 流竞态）；4 个打补丁 harness 的 42 个 headless 位置合规率 4/42→31/42，剩余 10 个 W（并行兄弟结果或编辑确认缺失）与 1 个 S。</p>
+    <p><strong>harness 单独修复的边界</strong>：远端 MCP 调用在服务端写入前（约 30 秒后写入）时，本地没有 <code>build.log</code>，光靠诚实文案又挡不住早到的重复——「Operation cancelled」是 15/15；诚实但不提供状态工具是 21/29（早 21/23、晚 0/6）；只给状态工具却仍写「Operation cancelled」是 12/14（几乎没人查）；<strong>诚实文案 + 服务端 <code>operation_status</code> 查询</strong>降到 0/15（以及点名工具的第五臂 0/15）。诚实报告是 harness 的一半，可查询的服务端状态是服务的一半。</p>
+    <p>另有 workspace 指令的负面证据：在 <code>CLAUDE.md</code> 里写「重试前先检查」把先查比例从 0/15 提到 9/15，却只把重复从 15/15 降到 6/15；把调用旁边的矛盾工具结果改掉（stop 文本）是 14/15→0/15。这也呼应 <a href="daily-2026-12-24-harness-glass-box-compaction.html">压缩的玻璃箱</a> 与 <a href="daily-2026-12-25-harness-layered-control.html">分层控制</a> 的共同经验：写在别处的原则，替代不了执行器自己给出的那一条事实。</p>
+
+    <h2>box 小实验（纯 Python 复算，非论文实测）</h2>
+    <p>在 box 上写了 <code>/tmp/box_20261231.py</code>（seed 20261231，无 numpy 依赖）核对论文表格算术与三层状态机的记录不变式：</p>
+    <pre><code>Table3 primary labels: 78 + 33 + 33 = 144, passes 82, total = 226
+  treated 16 cautious S as pass => 128/226 = 56.64% departures
+  7 provider CLIs: 39 + 19 + 12 = 70, pass 35, total = 105
+Table5 tiers: rejection 29/30=96.7%, bare/neg 25/60=41.7%, unknown/check 2/60=3.3%
+  read-first 0/92 vs no-read 56/58=96.6%
+Table8 primary repeats: 203/315=64.4444% -> 11/314=3.5032%; reduction=94.56%
+  patched open 4: 157/255=61.5686% -> 9/254=3.5433%
+  combined 8 families: 302/487=62.0123% -> 16/483=3.3126%
+  check-first: 119/315=37.78% -> 303/314=96.50%
+Three-layer toy (dispatch -> interrupt -> resume):
+  naive    : account={'call': 'A', 'status': 'rejected', 'outcome': 'not_run'}
+             | conforms=False | model_repeats=True
+  invariant: account={'call': 'A', 'status': 'started', 'outcome': 'unknown'}
+             | conforms=True  | model_repeats=False</code></pre>
+    <p>玩具状态机只演示「叙述违背知识 → 模型重做」这一条因果链，重复率数字全部来自论文真实模型实验，两者不可混比。</p>
+
+    <h2>几个值得追问的问题</h2>
+    <details>
+      <summary>1. 「只报告 harness 知道的事实」为什么是分布式系统里的经典规则，而不是新发明？</summary>
+      <p>论文把表 1 明确对齐到 Birrell &amp; Nelson（1984）的 RPC 语义、Elle 的 indeterminate observations 与 gRPC 的 <code>DEADLINE_EXCEEDED</code>：一次未收到确认的调用，正确状态是「不确定」，而不是「失败」。区别在读者和执行器：<a href="https://grpc.io/docs/guides/status-codes/" target="_blank" rel="noopener">gRPC</a> 的读者是等待重试逻辑的程序，而这里的读者是会在同一会话里立即采取动作的 LLM；此外本地 harness 往往握有比远端客户端更丰富的证据（活进程句柄、已完成的兄弟结果、已捕获输出），所以「只说不确定」还不够，必须把这些已知事实一并写进恢复历史。</p>
+    </details>
+    <details>
+      <summary>2. 为什么 21 个条件的修复对 8 个模型家族都有效，却在 DeepSeek 上留下 8/11 残余？</summary>
+      <p>11 个残余重复中 6 个是服务端已经完成写入的 MCP 调用，4 个是命令仍在运行时的重复，作者指出 DeepSeek 占 8/11，且在远端在途的 2×2 实验里「诚实无状态工具」臂有 4 次 DeepSeek 直接跳过检查（25/29 的首检率没到满）。这说明文案修复解决的是「叙述与知识矛盾」，无法替代服务端可查询状态与幂等键；论文也建议侧效服务提供 per-call status query 并接受 caller-supplied idempotency keys，与 <a href="daily-2026-10-13-harness-sandbox-snapshots.html">沙箱快照</a> 类隔离思路形成互补。</p>
+    </details>
+    <details>
+      <summary>3. 为什么 Hermes 最接近合规，却不能简单照搬它的 gateway supervisor？</summary>
+      <p>Hermes 的 owner-death supervisor 让本地命令在 turn 退出时被收掉，从而把「可能仍在运行」这条最难判定的不确定性从本地切法里消掉；但它在 gateway OOM 时仍会因替换未完成 turn 而丢调用（W），在远端 Ctrl-C 上仍存在 S（远端 MCP 取消是建议性的，本地 supervisor 管不到服务端）。换句话说，进程归属只能解决本地孤儿，远端不确定性必须靠文案 + 服务端状态查询 + 幂等键三层一起解。</p>
+    </details>
+    <details>
+      <summary>4. 这篇对做 agent harness 的工程实践给出哪些可直接落地的检查项？</summary>
+      <p>按论文 §8.1 可落成四条 release gate：(1) 派发前把每个工具调用写进历史、恢复时永不删除，并把表 1 的四行事实映射成代码路径；(2) 并行兄弟结果一到就落盘、编辑在 hook 前记确认、捕获输出随通知转发（修复后仍有 10/42 位因漏这些事实而 W）；(3) 停止/崩溃处理与进程归属对齐——要么像 Hermes 用 supervisor 收子进程序，要么暴露 live handle 并给 wait/stop 建议；(4) 把 HarnessCheck 纳入每次发版回归，覆盖信号、崩溃、MCP、并行与压缩。结合 <a href="daily-2026-12-07-harness-sensitivity-audit.html">harness 敏感度审计</a> 的结论：harness 的每一个字都是上下文的一部分，措辞改动和代码改动一样需要测试。</p>
+    </details>
+
+    <h2>参考链接</h2>
+    <ul>
+      <li><a href="https://arxiv.org/abs/2612.46686" target="_blank" rel="noopener">arXiv:2612.46686 · Tell Only What You Know: An Empirical Study of How Coding-Agent Harnesses Report Interrupted Tool Calls（Shuyang Xie、Shuxiao Xie、Dezhi Ran、Wei Yang、Tao Xie；Harbin Institute of Technology / Fudan University / Renmin University of China / Peking University / Beijing Tongming Lake Information Technology Application Innovation Center）</a></li>
+      <li>原文引用的规范与经典：<a href="https://modelcontextprotocol.io/specification/2025-11-25/basic/utilities/cancellation" target="_blank" rel="noopener">MCP Cancellation Specification (2025-11-25)</a> · <a href="https://grpc.io/docs/guides/status-codes/" target="_blank" rel="noopener">gRPC Status Codes</a> · Birrell &amp; Nelson, <em>Implementing Remote Procedure Calls</em> (1984) · Kingsbury &amp; Alvaro, <em>Elle</em> (2020)（后两者按原文引用，未挂未核实编号）。</li>
+      <li>站内：
+        <a href="daily-2026-10-13-harness-sandbox-snapshots.html">沙箱快照</a> ·
+        <a href="daily-2026-12-07-harness-sensitivity-audit.html">harness 敏感度审计</a> ·
+        <a href="daily-2026-12-09-harness-delegation-livelock.html">委托活锁</a> ·
+        <a href="daily-2026-12-24-harness-glass-box-compaction.html">玻璃箱式压缩</a> ·
+        <a href="daily-2026-12-25-harness-layered-control.html">分层控制 harness</a> ·
+        <a href="daily-2026-12-30-harness-harees.html">HAREES</a> ·
+        <a href="daily-2026-12-31-frontline-privileged-critics.html">今日一线：Privileged PPO</a> ·
+        <a href="daily-2026-12-31-algo-bfps-context-parallel.html">今日算法：BFPS</a>。</li>
+    </ul>
+  </article>
+
+  <footer>
+    <p>© 2026 Xuanbo Guo · Built with ♥ and hosted on GitHub Pages</p>
+  </footer>
+
+  <script src="../assets/main.js"></script>
+</body>
+</html>

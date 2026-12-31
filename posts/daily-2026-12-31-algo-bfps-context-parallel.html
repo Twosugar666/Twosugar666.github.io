@@ -1,0 +1,171 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>学习笔记｜BFPS：把 zigzag 的非连续块先「折叠」成连续两 chunk 区间，再双向并行前缀扫描——线性注意力 CP 用 O(log P) 轮与 O(D) 临时显存，256 卡 KDA 快过 KCP 2.36× · Xuanbo Guo</title>
+  <link rel="stylesheet" href="../assets/style.css" />
+</head>
+<body>
+  <nav class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="../index.html">Xuanbo&nbsp;Guo</a>
+      <div class="nav-links">
+        <a href="../index.html#blog">Blog</a>
+        <button id="theme-toggle" aria-label="切换主题">◐</button>
+      </div>
+    </div>
+  </nav>
+
+  <article class="post-body">
+    <a class="back-link" href="../index.html#blog">← 返回博客列表</a>
+    <h1>学习笔记｜BFPS：把 zigzag 的非连续块先「折叠」成连续两 chunk 区间，再双向并行前缀扫描——线性注意力 CP 用 O(log P) 轮与 O(D) 临时显存，256 卡 KDA 快过 KCP 2.36×</h1>
+    <p class="post-meta">2026-12-31 · 收藏夹：算法 / Infra · 学习笔记<br />
+      来源：Ruiyu Qiu、Weiqiang Wu（通讯）、Peng Guo、Zhi Li、Jiangben Wang（Huawei Technologies Co. Ltd.）· <em>BFPS: A Bidirectional Folded Prefix Scan Context Parallelism for Linear Attention</em>（<a href="https://arxiv.org/abs/2612.46190" target="_blank" rel="noopener">arXiv:2612.46190</a> v1，2026-12-29，cs.AI）。
+      论文数字均按原文表格/正文；「box 小实验」一节为本文在 box 上写的纯 Python 仿射摘要与 BFPS 算法精确复现。
+      交叉：
+      <a href="daily-2026-10-29-algo-sequence-parallel.html">序列 / 上下文并行</a>、
+      <a href="daily-2026-10-30-algo-pipeline-parallel.html">流水线并行</a>、
+      <a href="daily-2026-11-20-algo-gated-deltanet.html">Gated DeltaNet</a>、
+      <a href="daily-2026-12-07-algo-linear-attention-lie.html">非归一化线性注意力 Lie 代数</a>、
+      <a href="daily-2026-12-14-algo-pipetempo.html">PipeTempo</a>、
+      <a href="daily-2026-12-23-algo-coverpipe.html">CoverPipe</a>。</p>
+
+    <h2>背景与动机</h2>
+    <p>
+      线性注意力把历史压进固定大小的循环状态 <code>S_t ∈ ℝ^{d_k×d_v}</code>，复杂度从 <code>O(L²)</code> 降到 <code>O(L d²)</code>；但训练超长上下文仍要把序列切到 <code>P</code> 张卡上做上下文并行（Context Parallelism，CP），每张卡的第一个 chunk 都需要一个「 summarizing 全部前驱 token 」的入边界状态。混合架构（若干线性注意力层 + 若干 MLA / full attention 层）还有额外约束：full attention 层在因果掩码下后段查询看更长前缀，连续切分会让负载严重失衡，所以通常用 <a href="https://arxiv.org/abs/2407.21783" target="_blank" rel="noopener">Llama 3</a> / <a href="https://arxiv.org/abs/2309.14509" target="_blank" rel="noopener">DeepSpeed-Ulysses</a> 系采用的 <strong>zigzag 分区</strong>：把序列切成 <code>2P</code> 个等长 chunk <code>C_0,…,C_{2P−1}</code>，rank <code>r</code> 拿 <code>(C_r, C_{2P−1−r})</code> 这一早一晚两块来配平。
+    </p>
+    <p>
+      麻烦由此而来：<strong>同一张卡上的两个 chunk 在逻辑序列上不连续</strong>，因此需要两个不同的前缀状态；而 Gated DeltaNet、Kimi Delta Attention（KDA）这类新变体的状态转移矩阵 <code>M_t</code> 是<strong>非对角</strong>的，状态各行耦合，不能像 GLA 那样按 key 维度拆开独立流水。于是 CP 算法落进两难：要么串行传状态（通信轮数 <code>O(P)</code>），要么 AllGather 收齐所有摘要（每卡通信量与临时显存 <code>O(PD)</code>）。BFPS 的目标是同时拿 zigzag 负载均衡、非对角转移、<code>O(log P)</code> 通信深度与 <code>O(D)</code> 临时存储。
+    </p>
+
+    <h2>机制拆解</h2>
+    <h3>① 从 token 递推到 chunk 级「仿射摘要」</h3>
+    <p>以 KDA 单头为例，token 级状态递推为：</p>
+    <pre><code>S_t = M_t S_{t−1} + β_t k_t v_tᵀ
+M_t = (I − β_t k_t k_tᵀ) Diag(α_t)      # 非对角 delta-rule 转移 + 通道衰减
+α_t ∈ [0,1)^{d_k},  β_t ∈ [0,1]</code></pre>
+    <p>按长度 <code>C</code> 切 chunk 并展开（<code>S_[i] = S_{iC}</code>）：</p>
+    <pre><code>S_[i] = M_[i] S_[i−1] + B_[i]
+M_[i] = ∏_{t=iC}^{(i−1)C+1} M_t ,   B_[i] = 从 S_[i−1]=0 出发的块内贡献
+⟹ 每个 chunk 的局部摘要 T_i = (M_[i], B_[i]),  D = d_k² + d_k d_v  (每头)</code></pre>
+    <p>两块连续 chunk <code>C_a</code> 后接 <code>C_b</code> 的复合摘要定义为：</p>
+    <pre><code>T_a ⊗ T_b = (M_[a], B_[a]) ⊗ (M_[b], B_[b])
+          = (M_[b] M_[a],  M_[b] B_[a] + B_[b])      (Eq.3)</code></pre>
+    <p>这是一个<strong>结合但不交换、也不可逆</strong>的半群运算：结合律允许 Kogge–Stone 式递归加倍做并行前缀扫描，不交换则要求所有复合严格保持逻辑序列顺序。记 <code>H_i = T_[0:i−1]</code> 为 <code>C_i</code> 的排他前缀（<code>H_0 = I = (I, 0)</code>），则 <code>S_i^in = H_i(S_init)</code>；rank <code>r</code> 需要算出 <code>H_r</code> 与 <code>H_{2P−1−r}</code> 两份前缀。</p>
+
+    <h3>② 三阶段 BFPS：折叠 → 双域并行扫描 → 一轮分发</h3>
+    <p>以 <code>P=8</code>（<code>m=log₂P=3</code>）为例，rank <code>2k</code> 持 <code>(C_{2k}, C_{2j+1})</code>、rank <code>2k+1</code> 持 <code>(C_{2k+1}, C_{2j})</code>，其中 <code>j = P−1−k</code>。</p>
+    <ol>
+      <li><strong>Stage 1 · Pairwise Folding（1 轮 P2P）</strong>：相邻 rank <code>2k</code> 与 <code>2k+1</code> 各交换一份摘要：<code>2k → 2k+1</code> 发 <code>T_{2k}</code>，<code>2k+1 → 2k</code> 发 <code>T_{2j}</code>。于是奇 rank 折出 <code>G_k = T_{2k}⊗T_{2k+1} = T_[2k:2k+1]</code>，偶 rank 折出 <code>E_j = T_{2j}⊗T_{2j+1} = T_[2j:2j+1]</code>；同时各自保留收到的单 chunk 摘要供 Stage 3 本地复原。折完后，<strong>奇 rank 按升序持有前半序列的 P/2 个连续两 chunk 区间，偶 rank 按降序持有后半序列的 P/2 个区间</strong>——原本 zigzag 的非连续块被「折」成了两个连续半段。</li>
+      <li><strong>Stage 2 · Dual-Domain Parallel Prefix Scans（log₂P − 1 轮 P2P）</strong>：奇、偶 rank 各成 <code>P/2</code> 个互不相交的域，<strong>同时</strong>扫描各自半段。奇域用双向 P2P 递归加倍：第 <code>s</code> 轮 <code>d=2^s</code>，<code>k</code> 与 <code>q=k XOR d</code> 交换 <code>G</code>，按小索引在前合成 <code>G_small ⊗ G_large</code>，并在 <code>q&lt;k</code> 时更新 <code>H_k^odd ← G_q ⊗ H_k^odd</code>（Eq.5）；因为后半段所有 chunk 都需要共同前缀 <code>G = T_[0:P−1]</code>，奇域必须把这份总前缀也算出来。偶域则在后半段按降序做单向 P2P 转发：<code>E_j ← E_{j−2^s} ⊗ E_j</code>、<code>H_j^even ← E_{j−2^s} ⊗ H_j^even</code>（Eq.6），不需要前半段数据，因而可与奇域完全并行。结束时所有奇 rank 收敛到同一个 <code>G = T_[0:P−1]</code> 与自己的 <code>H_k^odd = T_[0:2k−1]</code>，偶 rank 持有 <code>E_j = T_[P:2j+1]</code>、<code>H_j^even = T_[P:2j−1]</code>。</li>
+      <li><strong>Stage 3 · Prefix Distribution + Local Recovery（1 轮 P2P）</strong>：每个 <code>r&gt;0</code> 只向左邻 <code>r−1</code> 发一条消息：奇 rank <code>2k+1</code> 发 <code>(G, H_k^odd)</code> 给 <code>2k</code>，偶 rank <code>2k</code>（<code>k&gt;0</code>）发 <code>E_j</code> 给 <code>2k−1</code>（恰好等于对方缺的 <code>H_j^even = E_{j−1}</code>；边界 rank <code>P−1</code> 用 <code>I</code>）。随后每卡本地拼出两份排他前缀（Eq.7）：</li>
+    </ol>
+    <pre><code>偶 rank 2k:   H_{2k}   = H_k^odd
+              H_{2j+1} = G ⊗ H_j^even ⊗ T_{2j}
+奇 rank 2k+1: H_{2k+1} = H_k^odd ⊗ T_{2k}
+              H_{2j}   = G ⊗ H_j^even
+最后 S_i^in = H_i(S_init)，再算本地输出</code></pre>
+    <p>反向传播中 chunk <code>C_i</code> 在逆序序列的位置是 <code>2P−1−i</code>，zigzag 的反转对称性使每卡只需交换两份局部反向摘要，然后复用同一套 BFPS 扫描与通信伙伴。</p>
+
+    <h3>③ 复杂度对比与计算/通信重叠</h3>
+    <table>
+      <thead><tr><th>方法</th><th>通信轮数</th><th>每卡通信量</th><th>每卡临时存储</th><th>非对角转移</th><th>zigzag</th></tr></thead>
+      <tbody>
+        <tr><td>LASP</td><td>O(P)</td><td>O(D)</td><td>O(D)</td><td>✓</td><td>✗</td></tr>
+        <tr><td>LASP-2</td><td>O(1)</td><td>O(PD)</td><td>O(PD)</td><td>✗</td><td>✗</td></tr>
+        <tr><td>ZeCO</td><td>O(P)</td><td>O(D)</td><td>O(D)</td><td>✗</td><td>✗</td></tr>
+        <tr><td>KCP / FLA-CP</td><td>O(1)</td><td>O(PD)</td><td>O(PD)</td><td>✓</td><td>✓</td></tr>
+        <tr><td><strong>BFPS</strong></td><td><strong>O(log P)</strong>（精确 log₂P+1）</td><td><strong>O(D log P)</strong></td><td><strong>O(D)</strong></td><td>✓</td><td>✓</td></tr>
+      </tbody>
+    </table>
+    <p>通信轮数拆账非常干净：Stage 1 用 1 轮，Stage 2 用 <code>log₂P−1</code> 轮，Stage 3 用 1 轮，合计 <code>log₂P+1</code>；每轮每卡只交换常数份摘要，收到即与本地部分聚合复合并丢掉旧摘要，故峰值临时存储恒为 <code>O(D)</code>。相比之下 KCP 的 AllGather 必须同时缓冲全部 <code>2P</code> 份摘要，在 256 卡上临时显存爆到 12.9 GB。重叠分两层：Stage 1 先算要发的第一份摘要、异步发出后立刻算第二份；Stage 2/3 把头分成两组（如 96 头拆成 2×48），一组的 P2P 与另一组的摘要复合流水，最后再合起来做边界状态恢复与输出 kernel。</p>
+
+    <h2>实验与数字</h2>
+    <p>硬件：32 节点 × 8 张 Ascend 950DT NPU（共 256 卡），CANN 9.2.T550 / PyTorch 2.10.0 / torch_npu 2.10.0.post8；KDA 基准用 Flash Linear Attention，端到端用 FSDPTurbo。模型是 Kimi K3 变体的 1B 混合模型：4 层（3 层 KDA + 1 层 MLA，MoE 换 dense）、hidden 3072、FFN 6144、96 个 KDA 头（头维 128）、24 个 MLA 头、BF16 训练 / FP32 摘要、总参数 1.025B。计时取 3 次 warm-up 后 7 次迭代在各 rank 上的最大均值；吞吐用总 token 数除以最慢 rank 的 step time。</p>
+
+    <h3>① KDA 算子前后向：8→256 卡几乎不涨</h3>
+    <table>
+      <thead><tr><th>每卡长度</th><th>方法</th><th>8</th><th>16</th><th>32</th><th>64</th><th>128</th><th>256 NPU</th></tr></thead>
+      <tbody>
+        <tr><td>16K</td><td>LASP</td><td>35.28</td><td>39.57</td><td>47.91</td><td>65.00</td><td>99.80</td><td>168.10 ms</td></tr>
+        <tr><td>16K</td><td>KCP</td><td>32.43</td><td>35.55</td><td>38.57</td><td>46.35</td><td>61.99</td><td>83.56 ms</td></tr>
+        <tr><td>16K</td><td>KCP-P2P</td><td>34.70</td><td>35.85</td><td>37.06</td><td>38.14</td><td>39.36</td><td>40.58 ms</td></tr>
+        <tr><td>16K</td><td><strong>BFPS</strong></td><td>33.41</td><td>33.75</td><td>34.11</td><td>34.47</td><td>34.90</td><td><strong>35.38 ms</strong></td></tr>
+        <tr><td>32K</td><td>LASP</td><td>66.58</td><td>71.07</td><td>79.28</td><td>96.24</td><td>130.55</td><td>198.58 ms</td></tr>
+        <tr><td>32K</td><td>KCP</td><td>63.20</td><td>65.42</td><td>68.24</td><td>75.84</td><td>91.89</td><td>113.59 ms</td></tr>
+        <tr><td>32K</td><td><strong>BFPS</strong></td><td>64.88</td><td>65.25</td><td>65.65</td><td>66.02</td><td>66.48</td><td><strong>67.08 ms</strong></td></tr>
+      </tbody>
+    </table>
+    <p>No-CP 参考为 21.00 ms（16K）与 42.08 ms（32K）。BFPS 从 8 到 256 卡仅增长 <strong>5.9%（16K）</strong>与 <strong>3.4%（32K）</strong>；256 卡、16K 每卡时相对 LASP <strong>4.75×</strong>、相对 KCP <strong>2.36×</strong>（32K 时 2.96× / 1.69×）。</p>
+
+    <h3>② 端到端训练吞吐与临时显存</h3>
+    <table>
+      <thead><tr><th>每卡长度</th><th>方法</th><th>8</th><th>32</th><th>64</th><th>128</th><th>256 NPU</th></tr></thead>
+      <tbody>
+        <tr><td>1K</td><td>LASP / KCP / BFPS</td><td>100,650 / 105,169 / 103,045</td><td>230,871 / 318,662 / 324,313</td><td>294,413 / 451,784 / 533,124</td><td>344,933 / 573,360 / 788,401</td><td>378,271 / 720,361 / <strong>1,078,215</strong></td></tr>
+        <tr><td>2K</td><td>LASP / KCP / BFPS</td><td>144,351 / 157,159 / 151,951</td><td>330,754 / 415,871 / 431,241</td><td>425,639 / 575,283 / 636,598</td><td>495,213 / 695,385 / 856,739</td><td>540,382 / 816,645 / <strong>1,016,839</strong></td></tr>
+      </tbody>
+    </table>
+    <p>单位 tokens/s；256 卡、1K 每卡时 BFPS 达 LASP 的 <strong>2.85×</strong>、KCP 的 <strong>1.50×</strong>（2K 时 1.88× / 1.25×）。注意小 CP（8 卡）时 BFPS 并不总是最快（1K 下 103,045 略低于 KCP 的 105,169），优势随 CP 规模拉开，符合 <code>O(log P)</code> vs <code>O(PD)</code> 的渐近分析。</p>
+    <p>KDA 扫描的峰值临时显存（2K 每卡，MB/NPU，取各 rank/层/前后向最大）：LASP 恒为 136.4；KCP 从 8 卡 444.7 涨到 256 卡 <strong>12,927.9</strong>（超过 12 GB）；KCP-P2P 恒为 167.8；BFPS 在 142.6–143.7 之间几乎不动，256 卡为 143.3 MB，比 KCP <strong>省 98.9%</strong>。</p>
+
+    <h3>③ 消融：同样 log₂P+1 轮，为什么还比 KCP-P2P 快？</h3>
+    <p>把 KCP 的 AllGather 换成 2P chunk 上的递归加倍得到 KCP-P2P，两者通信轮数同为 <code>log₂P+1</code>。差别在<strong>单轮发的摘要条数</strong>：zigzag 下 KCP-P2P 一轮里同一 rank 可能要同时为前后两个半段各发一份，同步 <code>HcclSend</code> 要等第一份完成再发第二份（约 <code>2τ</code>）；BFPS 折叠后每卡只在一个半段里扫描，一轮只发一份（约 <code>τ</code>）。<code>P=8</code> 的某一轮全卡发送摘要数从 14 降到 7。实测 256 卡下 BFPS 相对 KCP-P2P 的算子加速随规模从 1.04× 升到 <strong>1.15×（16K）</strong>与 <strong>1.07×（32K）</strong>。计算/通信重叠在 256 卡、16K 降低 4.4% 算子时间（37.00→35.38 ms），32K 只降 1.1%（67.83→67.08 ms）——序列变长后本地计算占比上升，通信成了更小的一块。</p>
+
+    <h2>box 小实验（纯 Python 复算与算法验证，非论文实测）</h2>
+    <p>在 box 上写了 <code>/tmp/box_20261231.py</code>（seed 20261231，无 numpy 依赖）：用标量仿射摘要 <code>T=(M,B)</code> 严格实现 Algorithm A1 的 P=8（16 chunks）三阶段流程，与顺序前缀参考逐 chunk 比对的实跑结果如下；这是算法正确性的独立复现，<strong>不是 256 卡 NPU 性能复现</strong>。</p>
+    <pre><code>Associativity err=0.00e+00, non-commutativity gap=0.1686 (order matters)
+BFPS P=8, 16 chunks: max prefix reconstruction error = 1.110e-16
+  per-chunk errors: C0:0.0e+00, C1:0.0e+00, C2:0.0e+00, C3:0.0e+00,
+                    C4:1.1e-16, C5:0.0e+00, C6:0.0e+00, C7:0.0e+00,
+                    C8:3.5e-18, C9:1.7e-18, C10:0.0e+00, C11:0.0e+00,
+                    C12:0.0e+00, C13:0.0e+00, C14:5.6e-17, C15:5.6e-17
+Rounds log2(P)+1 at P=8,16,256: [4, 5, 9]
+KCP temp mem 12927.9 vs BFPS 143.3 MB: saving 98.89% (paper 98.9%)
+256 NPU 16K: 168.10/35.38=4.75x vs LASP, 83.56/35.38=2.36x vs KCP
+256 NPU 1K throughput: 1078215/720361=1.50x vs KCP, 1078215/378271=2.85x vs LASP
+BFPS runtime growth 8->256 NPUs: 16K 5.90%, 32K 3.39%</code></pre>
+    <p>第一次实现把 Stage 3 偶 rank 的 <code>H_j^even</code> 错当成从邻居收到的 <code>E_{j−1}</code>，导致 <code>j=4</code> 缺键；按论文 Eq.(7) 与 Algorithm A1 分清「偶 rank 用自己 Stage 2 的 <code>H_j^even</code>、奇 rank 用邻居发来的 <code>E_{j−1}</code>」后，16 个 chunk 的排他前缀全部与顺序参考吻合到浮点精度（最大误差 1.11e−16）。这也侧面说明为什么 <code>⊗</code> 的顺序必须严格保序：非交换差在标量玩具里已达 0.1686。</p>
+
+    <h2>几个值得追问的问题</h2>
+    <details>
+      <summary>1. 为什么 ZeCO 的 O(D) 流水不能直接用，而 KCP 的 AllGather 又太贵？</summary>
+      <p><a href="https://arxiv.org/abs/2502.07563" target="_blank" rel="noopener">LASP-2</a> 的 AllGather 求和与 ZeCO 沿 key 维度的 All-Scan 都依赖<strong>对角状态转移</strong>（各 key 通道独立衰减），因此可以把 <code>D</code> 维状态拆成互不耦合的块在各 rank 间流水。而 <a href="https://arxiv.org/abs/2412.06464" target="_blank" rel="noopener">Gated DeltaNet</a> / KDA 的 <code>M_t = (I − β_t k_t k_tᵀ)Diag(α_t)</code> 是秩一修正乘对角阵，状态行被 <code>k_t k_tᵀ</code> 耦合，行块之间不能独立传递。KCP 用 <code>(M_[i], B_[i])</code> 这份仿射摘要诚实保留了耦合，代价是把所有摘要聚到每卡，形成 <code>O(PD)</code> 通信与缓冲；BFPS 则把「全聚」改成「保序的分布式前缀扫描」。</p>
+    </details>
+    <details>
+      <summary>2. 这个 <code>⊗</code> 与经典并行前缀扫描（Blelloch / Kogge–Stone）是什么关系？</summary>
+      <p>只要二元运算满足结合律，扫描算法就不依赖它是不是加法。这里 <code>T_a ⊗ T_b = (M_b M_a, M_b B_a + B_b)</code> 是仿射变换的复合，满足结合律但不交换（矩阵乘法顺序决定结果）；<code>D = d_k² + d_k d_v</code> 是每头摘要大小，对应 <code>M</code> 的 <code>d_k²</code> 与 <code>B</code> 的 <code>d_k d_v</code>。BFPS 的实现正是 Kogge–Stone 递归加倍在「zigzag 折叠后的两个连续半段」上的变体：Stage 2 奇域双向交换以同时得到总前缀与各排他前缀，偶域单向转发以得到后半段内部前缀，Stage 3 一轮左向分发补齐交叉依赖。与 <a href="daily-2026-12-07-algo-linear-attention-lie.html">非归一化线性注意力的 Lie 代数</a> 那篇一样，核心都是「先找对代数结构，再套并行原语」。</p>
+    </details>
+    <details>
+      <summary>3. 为什么 Stage 1 的「折叠」能把每轮消息数减半？</summary>
+      <p>在未折叠的 zigzag 递归加倍（KCP-P2P）里，每个 rank 同时持有序列前半和后半各一个 chunk，一轮扫描往往要为两个半段各发一份摘要，且同步 <code>HcclSend</code> 串行化后约耗 <code>2τ</code>。折叠让相邻两卡互换一份单 chunk 摘要，把「前半的两个相邻 chunk」合成一个连续区间交给奇 rank、「后半的两个相邻 chunk」合成一个连续区间交给偶 rank；此后每卡只属于一个半段域，一轮只发一份，<code>P=8</code> 的该轮全卡消息数 14→7。这是用 1 轮额外通信换取后续 <code>log₂P−1</code> 轮消息减半，且顺带把每卡持有摘要数压回常数。</p>
+    </details>
+    <details>
+      <summary>4. 还有哪些未解决的问题？</summary>
+      <p>论文结论部分明确列了两点：跨超节点（supernode）扩展、以及拓扑感知 rank 放置与分层扫描。本文实验的每个 CP group 最多跨 32 节点（256 卡、机内 8 卡全互联），且 8 卡小规模时 BFPS 吞吐并不总是最高；此外重叠收益随每卡序列长度从 16K 到 32K 由 4.4% 降到 1.1%，作者计划按每卡长度与 CP 规模自适应调整头组数量。把 BFPS 与 <a href="daily-2026-12-14-algo-pipetempo.html">PipeTempo</a>、<a href="daily-2026-12-23-algo-coverpipe.html">CoverPipe</a> 放在同一张并行策略图里看：前者优化流水线时序，后者优化低带宽通信编码，BFPS 补上的是「线性注意力 + zigzag + 非对角转移」这一格的边界状态恢复。</p>
+    </details>
+
+    <h2>参考链接</h2>
+    <ul>
+      <li><a href="https://arxiv.org/abs/2612.46190" target="_blank" rel="noopener">arXiv:2612.46190 · BFPS: A Bidirectional Folded Prefix Scan Context Parallelism for Linear Attention（Ruiyu Qiu、Weiqiang Wu、Peng Guo、Zhi Li、Jiangben Wang；Huawei Technologies Co. Ltd.）</a></li>
+      <li>原文引用的相关方法：<a href="https://arxiv.org/abs/2502.07563" target="_blank" rel="noopener">LASP-2 (2502.07563)</a> · <a href="https://arxiv.org/abs/2412.06464" target="_blank" rel="noopener">Gated Delta Networks (2412.06464)</a> · <a href="https://arxiv.org/abs/2510.26692" target="_blank" rel="noopener">Kimi Linear / KDA (2510.26692)</a> · <a href="https://arxiv.org/abs/2607.24653" target="_blank" rel="noopener">Kimi K3 (2607.24653)</a> · <a href="https://arxiv.org/abs/2310.01889" target="_blank" rel="noopener">Ring Attention (2310.01889)</a> · <a href="https://arxiv.org/abs/2309.14509" target="_blank" rel="noopener">DeepSpeed-Ulysses (2309.14509)</a> · <a href="https://arxiv.org/abs/2405.07719" target="_blank" rel="noopener">USP (2405.07719)</a> · <a href="https://arxiv.org/abs/2311.09431" target="_blank" rel="noopener">Striped Attention (2311.09431)</a> · <a href="https://arxiv.org/abs/2307.08621" target="_blank" rel="noopener">Retentive Network (2307.08621)</a> · <a href="https://arxiv.org/abs/2407.21783" target="_blank" rel="noopener">Llama 3 (2407.21783)</a> · <a href="https://arxiv.org/abs/2612.28227" target="_blank" rel="noopener">Composable and Exact Context Parallelism (2612.28227)</a>（LASP、ZeCO、FLA-CP 按原文引用，未核实编号不挂链）。</li>
+      <li>站内：
+        <a href="daily-2026-10-29-algo-sequence-parallel.html">序列 / 上下文并行</a> ·
+        <a href="daily-2026-10-30-algo-pipeline-parallel.html">流水线并行</a> ·
+        <a href="daily-2026-11-20-algo-gated-deltanet.html">Gated DeltaNet</a> ·
+        <a href="daily-2026-12-07-algo-linear-attention-lie.html">线性注意力 Lie 代数</a> ·
+        <a href="daily-2026-12-14-algo-pipetempo.html">PipeTempo</a> ·
+        <a href="daily-2026-12-23-algo-coverpipe.html">CoverPipe</a> ·
+        <a href="daily-2026-12-31-frontline-privileged-critics.html">今日一线：Privileged PPO</a> ·
+        <a href="daily-2026-12-31-harness-interrupted-tool-calls.html">今日 Harness：中断工具调用</a>。</li>
+    </ul>
+  </article>
+
+  <footer>
+    <p>© 2026 Xuanbo Guo · Built with ♥ and hosted on GitHub Pages</p>
+  </footer>
+
+  <script src="../assets/main.js"></script>
+</body>
+</html>
